@@ -193,6 +193,19 @@
       if(payload.exitContext&&typeof payload.exitContext==='object'&&typeof payload.exitContext.countryCode==='string'&&typeof payload.exitContext.timezone==='string'){
         output.exitContext={countryCode:payload.exitContext.countryCode,timezone:payload.exitContext.timezone,locale:typeof payload.exitContext.locale==='string'?payload.exitContext.locale:'en-US',regionLabel:typeof payload.exitContext.regionLabel==='string'?payload.exitContext.regionLabel:null};
       }
+      if(payload.traffic!==undefined){
+        const tr=payload.traffic;
+        const trafficKeys=['status','limitBytes','usedBytes','remainingBytes','period','resetAt','lastReportedAt'];
+        if(!tr||typeof tr!=='object'||Array.isArray(tr)||Object.keys(tr).some(key=>!trafficKeys.includes(key))
+          ||!['known','unknown'].includes(tr.status)
+          ||!count(tr.limitBytes)||!count(tr.usedBytes)||!count(tr.remainingBytes)
+          ||!['monthly','lifetime',null].includes(tr.period)
+          ||!(tr.resetAt===null||date(tr.resetAt))
+          ||!(tr.lastReportedAt===null||date(tr.lastReportedAt))
+          ||(tr.status==='unknown'&&(tr.usedBytes!==null||tr.remainingBytes!==null))
+          ||(payload.customer.role==='member'&&(tr.status!=='unknown'||tr.limitBytes!==null||tr.usedBytes!==null||tr.remainingBytes!==null)))throw fail(200,'INVALID_RESPONSE');
+        output.traffic={status:tr.status,limitBytes:tr.limitBytes,usedBytes:tr.usedBytes,remainingBytes:tr.remainingBytes,period:tr.period,resetAt:tr.resetAt===null?null:new Date(tr.resetAt).toISOString(),lastReportedAt:tr.lastReportedAt===null?null:new Date(tr.lastReportedAt).toISOString()};
+      }
       return output;
     }
     async function overview(){if(!clientApiReady)throw fail(0,'NOT_INTEGRATED');return overviewPayload(await api(REAL_PATHS.assistantOverview));}
@@ -219,13 +232,24 @@
     function entitlementPayload(payload){
       const text=value=>typeof value==='string'&&value.length>0&&value.length<=200;
       const dateOrNull=value=>value===null|| (typeof value==='string'&&Number.isFinite(Date.parse(value)));
+      const optDateOrNull=value=>value===undefined||dateOrNull(value);
       const bytes=value=>value===null|| (Number.isSafeInteger(value)&&value>=0);
+      const optBytes=value=>value===undefined||bytes(value);
       const customer=payload?.customer, ent=payload?.entitlement;
       if(payload?.data_source!==undefined&&payload.data_source!=='real')throw fail(200,'INVALID_RESPONSE');
       if(!customer||!text(customer.id)||!['personal','enterprise'].includes(customer.type)||![null,'silver','gold'].includes(customer.level??null)||!['owner','admin','member'].includes(customer.memberRole)&&customer.memberRole!==null)throw fail(200,'INVALID_RESPONSE');
-      if(ent!==null&&(!ent||!bytes(ent.trafficQuotaBytes)||!['monthly',null].includes(ent.trafficResetPeriod)||!bytes(ent.effectiveTrafficQuotaBytes)||!dateOrNull(ent.expiresAt)))throw fail(200,'INVALID_RESPONSE');
+      if(ent!==null&&(!ent||typeof ent!=='object'||Array.isArray(ent)||!bytes(ent.trafficQuotaBytes)||!['monthly','lifetime',null].includes(ent.trafficResetPeriod)||!bytes(ent.effectiveTrafficQuotaBytes)||!dateOrNull(ent.expiresAt)||!optBytes(ent.usedTrafficBytes)||!optBytes(ent.remainingTrafficBytes)||!optDateOrNull(ent.trafficResetAt)||(ent.trafficMetered!==undefined&&typeof ent.trafficMetered!=='boolean')||!optDateOrNull(ent.trafficLastReportedAt)))throw fail(200,'INVALID_RESPONSE');
       if(customer.memberRole==='member'&&ent!==null)throw fail(200,'INVALID_RESPONSE');
-      return {data_source:'real',customer:{id:customer.id,type:customer.type,level:customer.level??null,memberRole:customer.memberRole??null},entitlement:ent===null?null:{trafficQuotaBytes:ent.trafficQuotaBytes,trafficResetPeriod:ent.trafficResetPeriod,effectiveTrafficQuotaBytes:ent.effectiveTrafficQuotaBytes,expiresAt:ent.expiresAt}};
+      let projectedEnt=null;
+      if(ent!==null){
+        projectedEnt={trafficQuotaBytes:ent.trafficQuotaBytes,trafficResetPeriod:ent.trafficResetPeriod,effectiveTrafficQuotaBytes:ent.effectiveTrafficQuotaBytes,expiresAt:ent.expiresAt};
+        if(ent.usedTrafficBytes!==undefined)projectedEnt.usedTrafficBytes=ent.usedTrafficBytes;
+        if(ent.remainingTrafficBytes!==undefined)projectedEnt.remainingTrafficBytes=ent.remainingTrafficBytes;
+        if(ent.trafficResetAt!==undefined)projectedEnt.trafficResetAt=ent.trafficResetAt===null?null:new Date(ent.trafficResetAt).toISOString();
+        if(ent.trafficMetered!==undefined)projectedEnt.trafficMetered=ent.trafficMetered;
+        if(ent.trafficLastReportedAt!==undefined)projectedEnt.trafficLastReportedAt=ent.trafficLastReportedAt===null?null:new Date(ent.trafficLastReportedAt).toISOString();
+      }
+      return {data_source:'real',customer:{id:customer.id,type:customer.type,level:customer.level??null,memberRole:customer.memberRole??null},entitlement:projectedEnt};
     }
     async function entitlements(){return entitlementPayload(await api(REAL_PATHS.entitlements));}
     async function catalog(platform){

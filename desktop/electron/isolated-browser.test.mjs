@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { createIsolatedBrowserHost, BROWSER_APPLICATIONS } from './isolated-browser.mjs';
+import { mkdtempSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createIsolatedBrowserHost, BROWSER_APPLICATIONS, safeResource } from './isolated-browser.mjs';
 
 function fixture() {
   const events = [], sessions = new Map(), windows = [];
@@ -40,7 +43,7 @@ test('browser applies fixed 17899 proxy before opening a fixed official entry', 
   const f = fixture();
   const result = await f.host.open({ appId: 'claude', instanceId: 'claude1' });
   const win = f.windows[0], ses = win.options.webPreferences.session;
-  assert.deepEqual(result, { appId: 'claude', instanceId: 'claude1', status: 'opened' });
+  assert.deepEqual(result, { appId: 'claude', instanceId: 'claude1', engine: 'electron', status: 'opened' });
   assert.equal(win.url, 'https://claude.com/');
   assert.ok(f.events.indexOf('proxy') < f.events.indexOf('window'));
   assert.deepEqual(ses.proxy, { mode: 'fixed_servers', proxyRules: 'http://127.0.0.1:17899', proxyBypassRules: '<-loopback>' });
@@ -316,4 +319,152 @@ test('isolated-browser strips Electron UA, enforces en-US headers, shows window 
   await new Promise(r => setTimeout(r, 20));
   assert.equal(popup.options.webPreferences.session, ses);
   assert.equal(popup.options.webPreferences.nodeIntegration, false);
+});
+
+test('safeResource allows data:/blob:https:// while blocking local/LAN blobs, deduplicates capture polling, migrates/seeds cookies, and launches Chrome/Edge App Mode without geo spoofing', async () => {
+  assert.equal(safeResource('https://claude.ai/chat'), true);
+  assert.equal(safeResource('wss://claude.ai/ws'), true);
+  assert.equal(safeResource('data:image/png;base64,iVBORw0KGgo='), true);
+  assert.equal(safeResource('blob:https://claude.ai/11111111-2222-3333-4444-555555555555'), true);
+  assert.equal(safeResource('blob:http://claude.ai/11111111-2222-3333-4444-555555555555'), false);
+  assert.equal(safeResource('blob:https://127.0.0.1:7890/1111'), false);
+  assert.equal(safeResource('blob:https://192.168.1.1/1111'), false);
+  assert.equal(safeResource('file:///C:/Windows/win.ini'), false);
+  assert.equal(safeResource('javascript:alert(1)'), false);
+
+  const windows = [];
+  const sessions = new Map();
+  let execJsCount = 0;
+  const capturedSessions = [];
+  const cookiesByPartition = new Map();
+
+  class Contents extends EventEmitter {
+    constructor() { super(); this.currentUrl = 'about:blank'; }
+    getURL() { return this.currentUrl; }
+    setUserAgent() {}
+    setWindowOpenHandler(fn) { this.openHandler = fn; }
+    async executeJavaScript() {
+      execJsCount += 1;
+      return { email: 'claude-user@example.com', plan: 'Pro', usageData: null };
+    }
+    stop() {}
+  }
+
+  class Window extends EventEmitter {
+    constructor(options) {
+      super();
+      this.options = options;
+      this.webContents = new Contents();
+      this.destroyed = false;
+      windows.push(this);
+    }
+    show() {}
+    focus() {}
+    async loadURL(url) {
+      this.webContents.currentUrl = url;
+      if (url.startsWith('https://')) this.webContents.emit('did-finish-load');
+    }
+    isDestroyed() { return this.destroyed; }
+    destroy() { this.destroyed = true; this.emit('closed'); }
+  }
+
+  const session = {
+    fromPartition(partition) {
+      if (!sessions.has(partition)) {
+        const list = cookiesByPartition.get(partition) || [];
+        cookiesByPartition.set(partition, list);
+        const ses = new EventEmitter();
+        ses.partition = partition;
+        ses.getUserAgent = () => 'Mozilla/5.0 Electron/37.0.0 Safari/537.36';
+        ses.setUserAgent = () => {};
+        ses.setPermissionRequestHandler = () => {};
+        ses.setPermissionCheckHandler = () => {};
+        ses.setProxy = async () => {};
+        ses.closeAllConnections = async () => {};
+        ses.webRequest = { onBeforeRequest(fn) { ses.requestHandler = fn; } };
+        ses.cookies = {
+          get: async () => cookiesByPartition.get(partition) || [],
+          set: async item => {
+            const arr = cookiesByPartition.get(partition) || [];
+            arr.push({ domain: '.claude.ai', name: item.name, value: item.value });
+            cookiesByPartition.set(partition, arr);
+          },
+        };
+        sessions.set(partition, ses);
+      }
+      return sessions.get(partition);
+    },
+  };
+
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'dingtu-chrome-oss-'));
+  const spawned = [];
+  try {
+    const host = createIsolatedBrowserHost({
+      BrowserWindow: Window,
+      session,
+      isAuthenticated: () => true,
+      isProxyReady: () => true,
+      scopeProvider: () => 'cust-1:usr-1',
+      exitGeoProvider: () => ({ countryCode: 'JP', timezone: 'Asia/Tokyo', locale: 'ja-JP' }),
+      slotCookieSeedProvider: ({ appId }) => (
+        appId === 'claude' ? { cookieName: 'sessionKey', cookieValue: 'sk-ant-sid01-seeded-cookie-value-123456' } : null
+      ),
+      profileRootDir: tmpRoot,
+      findChromium: () => ({ browser: 'chrome', executablePath: 'C:/Program Files/Google/Chrome/Application/chrome.exe' }),
+      spawnImpl: (exe, args, opts) => {
+        const child = new EventEmitter();
+        child.killed = false;
+        child.kill = () => { child.killed = true; child.emit('exit', 0, null); };
+        spawned.push({ exe, args, opts, child });
+        return child;
+      },
+      onAuthorizedSession: async payload => { capturedSessions.push(payload); },
+    });
+
+    await host.open({ appId: 'claude', instanceId: 'main', appShell: true });
+    await new Promise(r => setTimeout(r, 30));
+    const claudeWin = windows[0];
+    const claudeSes = claudeWin.options.webPreferences.session;
+
+    let dec;
+    claudeSes.requestHandler({ url: 'data:text/plain;base64,SGk=' }, r => { dec = r; });
+    assert.deepEqual(dec, { cancel: false });
+    claudeSes.requestHandler({ url: 'blob:https://claude.ai/abcd-1234' }, r => { dec = r; });
+    assert.deepEqual(dec, { cancel: false });
+    claudeSes.requestHandler({ url: 'blob:https://127.0.0.1:7890/abcd' }, r => { dec = r; });
+    assert.deepEqual(dec, { cancel: true });
+
+    assert.equal(capturedSessions.length, 1);
+    assert.equal(execJsCount, 1);
+    claudeWin.webContents.emit('did-finish-load');
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(execJsCount, 1, 'unchanged cookie digest must not re-poll executeJavaScript');
+
+    cookiesByPartition.set(claudeSes.partition, [{ domain: '.claude.ai', name: 'sessionKey', value: 'sk-ant-sid01-rotated-cookie-value-999999' }]);
+    claudeWin.webContents.emit('did-finish-load');
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(execJsCount, 2);
+    assert.equal(capturedSessions.length, 2);
+
+    const extRes = await host.open({ appId: 'claude', instanceId: 'work', appShell: true, engine: 'chrome_app' });
+    assert.deepEqual(extRes, { appId: 'claude', instanceId: 'work', appShell: true, engine: 'chrome_app', browser: 'chrome', status: 'opened' });
+    assert.equal(spawned.length, 1);
+    assert.ok(spawned[0].args.includes('--app=https://claude.com/'));
+    assert.ok(spawned[0].args.includes('--proxy-server=http://127.0.0.1:17899'));
+    assert.ok(spawned[0].args.includes('--proxy-bypass-list=<-loopback>'));
+    assert.equal(spawned[0].args.some(a => a.startsWith('--host-resolver-rules=')), false);
+    assert.equal(spawned[0].args.some(a => a.startsWith('--lang=')), false);
+    assert.equal(spawned[0].opts.env.TZ, process.env.TZ);
+    assert.notEqual(spawned[0].opts.env.TZ, 'Asia/Tokyo');
+    assert.equal(spawned[0].args.some(a => a.includes('--remote-debugging')), false);
+
+    const listed = host.list();
+    assert.ok(listed.some(item => item.appId === 'claude' && item.instanceId === 'work' && item.engine === 'chrome_app' && item.browser === 'chrome'));
+
+    await host.closeInstance({ appId: 'claude', instanceId: 'work' });
+    assert.equal(spawned[0].child.killed, true);
+    await host.closeAll();
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });

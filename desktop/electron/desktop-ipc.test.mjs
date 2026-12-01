@@ -821,3 +821,150 @@ test('accounts.oauthCopyUrl copies trusted HTTPS OAuth URL in main process witho
   assert.equal(resInject.ok, false);
   assert.equal(resInject.error.code, 'IPC_MESSAGE_INVALID');
 });
+
+test('desktop-ipc supports browser.open engine:chrome_app, accounts.settingsUpdate webContainerEngine, and accountScope hydration', async () => {
+  const h = harness();
+  const openedInputs = [];
+  const storedSettings = { autoRefreshMinutes: 5, webContainerEngine: 'electron', customDataDirs: {} };
+  const observedReads = [];
+  let hydratedNeeded = true;
+  let scopeCleared = 0;
+
+  registerDesktopIpc({
+    ...h,
+    portalUrl: 'https://noyapi.cn/assistant/',
+    host: {
+      snapshot: () => ({ status: 'authenticated', user: { id: 'usr-ipc-1' }, device: { id: 'dev-ipc-1' } }),
+      login: async () => ({ status: 'authenticated', device: { id: 'dev-ipc-1' } }),
+      cancelLogin: () => true,
+      logout: async () => ({ status: 'anonymous', device: null }),
+      read: async kind => {
+        if (kind === 'me') {
+          return {
+            user: { id: 'usr-ipc-1', email: 'u@example.test', displayName: 'Demo', customerType: 'personal', level: 'gold', memberRole: 'owner', role: 'customer', emailVerified: true, status: 'active' },
+            csrfToken: null,
+            expiresAt: '2027-01-01T00:00:00.000Z',
+          };
+        }
+        return {
+          data_source: 'real',
+          generatedAt: '2026-11-24T10:00:00.000Z',
+          customer: { id: 'cust-ipc-1', type: 'personal', role: 'owner' },
+          subscription: { status: 'known', primaryIpQuota: 1, standbyIpQuota: 0, expiresAt: '2027-01-01T00:00:00Z' },
+          devices: { status: 'known', authorized: 1, online: 1, limit: 2 },
+          egress: { status: 'known', binding: 'server', primaryAllocated: 1, standbyAllocated: 0 },
+          identities: [],
+          identitiesTotal: 0,
+          identitiesTruncated: false,
+          exitContext: { countryCode: 'US', timezone: 'America/Los_Angeles', locale: 'en-US' },
+        };
+      },
+      productionConfig: async () => ({}),
+    },
+    accountScope: {
+      needsHydration: () => hydratedNeeded,
+      observeProjectedRead: (kind, val) => {
+        observedReads.push({ kind, id: val?.user?.id || val?.customer?.id });
+        if (kind === 'overview') hydratedNeeded = false;
+      },
+      clearActiveSession: () => { scopeCleared += 1; },
+    },
+    browser: {
+      open: async input => {
+        openedInputs.push(input);
+        return { ...input, engine: input.engine || 'electron', ...(input.engine === 'chrome_app' ? { browser: 'chrome' } : {}), status: 'opened' };
+      },
+      list: async () => [{ appId: 'claude', name: 'Claude', instanceId: 'main', appShell: true, engine: 'chrome_app', browser: 'chrome', mode: 'safe_tunnel', status: 'opened' }],
+      closeAll: async () => {},
+    },
+    accounts: {
+      settingsGet: async () => ({ ...storedSettings }),
+      settingsUpdate: async patch => {
+        if (patch.autoRefreshMinutes !== undefined) storedSettings.autoRefreshMinutes = patch.autoRefreshMinutes;
+        if (patch.webContainerEngine !== undefined) storedSettings.webContainerEngine = patch.webContainerEngine;
+        return { ...storedSettings };
+      },
+    },
+  });
+  const invoke = h.handlers.get(DESKTOP_CHANNEL);
+
+  const opened = await invoke(h.event(), { operation: 'browser.open', appId: 'claude', instanceId: 'main', appShell: true, engine: 'chrome_app' });
+  assert.equal(opened.ok, true);
+  assert.equal(opened.value.engine, 'chrome_app');
+  assert.equal(opened.value.browser, 'chrome');
+  assert.deepEqual(openedInputs[0], { appId: 'claude', instanceId: 'main', appShell: true, engine: 'chrome_app' });
+  assert.ok(observedReads.some(r => r.kind === 'me' && r.id === 'usr-ipc-1'));
+  assert.ok(observedReads.some(r => r.kind === 'overview' && r.id === 'cust-ipc-1'));
+
+  const listed = await invoke(h.event(), { operation: 'browser.list' });
+  assert.equal(listed.ok, true);
+  assert.equal(listed.value.instances[0].engine, 'chrome_app');
+  assert.equal(listed.value.instances[0].browser, 'chrome');
+
+  const badOpen = await invoke(h.event(), { operation: 'browser.open', appId: 'claude', instanceId: 'main', engine: 'firefox' });
+  assert.equal(badOpen.ok, false);
+  assert.equal(badOpen.error.code, 'IPC_MESSAGE_INVALID');
+
+  const upd1 = await invoke(h.event(), { operation: 'accounts.settingsUpdate', webContainerEngine: 'chrome_app' });
+  assert.equal(upd1.ok, true);
+  assert.equal(upd1.value.webContainerEngine, 'chrome_app');
+
+  const badUpd = await invoke(h.event(), { operation: 'accounts.settingsUpdate', webContainerEngine: 'webkit' });
+  assert.equal(badUpd.ok, false);
+  assert.equal(badUpd.error.code, 'IPC_MESSAGE_INVALID');
+
+  await invoke(h.event(), { operation: 'auth.logout' });
+  assert.equal(scopeCleared, 1);
+});
+
+test('portal.open only opens main-process allowlisted portal paths and rejects arbitrary URLs or insecure production bases', async () => {
+  const h = harness();
+  const openedUrls = [];
+  registerDesktopIpc({
+    ...h,
+    portalUrl: 'https://noyapi.cn/assistant/',
+    portalBaseUrl: 'https://dingtu.noyapi.cn',
+    production: true,
+    openExternalUrl: async url => { openedUrls.push(url); },
+  });
+  const invoke = h.handlers.get(DESKTOP_CHANNEL);
+
+  const r1 = await invoke(h.event(), { operation: 'portal.open', target: 'recharge' });
+  assert.equal(r1.ok, true);
+  assert.deepEqual(r1.value, { target: 'recharge', opened: true });
+
+  const r2 = await invoke(h.event(), { operation: 'portal.open', target: 'pricing' });
+  assert.equal(r2.ok, true);
+  const r3 = await invoke(h.event(), { operation: 'portal.open', target: 'console' });
+  assert.equal(r3.ok, true);
+  assert.deepEqual(openedUrls, [
+    'https://dingtu.noyapi.cn/console?tab=orders',
+    'https://dingtu.noyapi.cn/pricing',
+    'https://dingtu.noyapi.cn/console',
+  ]);
+
+  for (const badMsg of [
+    { operation: 'portal.open', target: 'https://evil.example.test/steal' },
+    { operation: 'portal.open', target: 'billing' },
+    { operation: 'portal.open', target: 'recharge', url: 'https://evil.example.test/' },
+    { operation: 'portal.open' },
+  ]) {
+    const res = await invoke(h.event(), badMsg);
+    assert.equal(res.ok, false);
+    assert.equal(res.error.code, 'IPC_MESSAGE_INVALID');
+  }
+  assert.equal(openedUrls.length, 3);
+
+  const h2 = harness();
+  registerDesktopIpc({
+    ...h2,
+    portalUrl: 'https://noyapi.cn/assistant/',
+    portalBaseUrl: 'http://127.0.0.1:4174',
+    production: true,
+    openExternalUrl: async () => { assert.fail('must never open http URL in production'); },
+  });
+  const invoke2 = h2.handlers.get(DESKTOP_CHANNEL);
+  const prodHttp = await invoke2(h2.event(), { operation: 'portal.open', target: 'recharge' });
+  assert.equal(prodHttp.ok, false);
+  assert.equal(prodHttp.error.code, 'PORTAL_OPEN_FAILED');
+});

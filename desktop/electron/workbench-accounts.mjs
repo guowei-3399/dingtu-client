@@ -651,6 +651,7 @@ export function createWorkbenchAccountManager({
     groups: [],
     autoRefreshMinutes: 0,
     customDataDirs: {},
+    webContainerEngine: 'electron',
   };
 
   const currentMs = () => (typeof now === 'function' ? now() : Number(now) || Date.now());
@@ -678,8 +679,9 @@ export function createWorkbenchAccountManager({
     }
     state.activeByApp = nextActive;
     state.groups = Array.isArray(state.groups) ? state.groups : [];
-    state.autoRefreshMinutes = [0, 2, 5, 10].includes(state.autoRefreshMinutes) ? state.autoRefreshMinutes : 0;
+    state.autoRefreshMinutes = [0, 2, 5, 10, 15, 30, 60].includes(state.autoRefreshMinutes) ? state.autoRefreshMinutes : 0;
     state.customDataDirs = state.customDataDirs && typeof state.customDataDirs === 'object' ? state.customDataDirs : {};
+    state.webContainerEngine = ['electron', 'chrome_app'].includes(state.webContainerEngine) ? state.webContainerEngine : 'electron';
   }
 
   function decodeIdTokenEmailSync(idToken) {
@@ -783,6 +785,7 @@ export function createWorkbenchAccountManager({
           groups: Array.isArray(parsed.groups) ? parsed.groups : [],
           autoRefreshMinutes: Number.isInteger(parsed.autoRefreshMinutes) ? parsed.autoRefreshMinutes : 0,
           customDataDirs: parsed.customDataDirs && typeof parsed.customDataDirs === 'object' ? parsed.customDataDirs : {},
+          webContainerEngine: ['electron', 'chrome_app'].includes(parsed.webContainerEngine) ? parsed.webContainerEngine : 'electron',
         };
         pruneDroppedApps();
         hydratePlaceholderIdentities();
@@ -798,6 +801,7 @@ export function createWorkbenchAccountManager({
         groups: [],
         autoRefreshMinutes: 0,
         customDataDirs: {},
+        webContainerEngine: 'electron',
       };
       loaded = true;
     }
@@ -4012,10 +4016,11 @@ export function createWorkbenchAccountManager({
     return Object.freeze({
       autoRefreshMinutes: state.autoRefreshMinutes || 0,
       customDataDirs: Object.freeze({ ...(state.customDataDirs || {}) }),
+      webContainerEngine: state.webContainerEngine === 'chrome_app' ? 'chrome_app' : 'electron',
     });
   }
 
-  function settingsUpdate({ autoRefreshMinutes, customDataDir = null } = {}) {
+  function settingsUpdate({ autoRefreshMinutes, customDataDir = null, webContainerEngine } = {}) {
     ensureLoaded();
     if (autoRefreshMinutes !== undefined) {
       const mins = Number(autoRefreshMinutes);
@@ -4029,8 +4034,47 @@ export function createWorkbenchAccountManager({
         delete state.customDataDirs[normApp];
       }
     }
+    if (webContainerEngine !== undefined) {
+      if (!['electron', 'chrome_app'].includes(webContainerEngine)) {
+        throw fail('ACCOUNT_ALIAS_INVALID', 'Web 容器引擎仅支持内置安全容器或隔离 Chrome/Edge。');
+      }
+      state.webContainerEngine = webContainerEngine;
+    }
     saveVault();
     return settingsGet();
+  }
+
+  function getSlotCookieSeed({ appId, alias = 'main' } = {}) {
+    ensureLoaded();
+    const mappedApp = appId === 'gemini' ? 'gemini-web' : canonicalAppId(appId);
+    if (!supportedAppSet.has(mappedApp)) return null;
+    const matching = state.accounts.filter(item => item && item.appId === mappedApp);
+    if (!matching.length) return null;
+    const normAlias = typeof alias === 'string' && alias.trim() ? alias.trim() : 'main';
+    const activeId = state.activeByApp[mappedApp] || null;
+    const candidates = [
+      matching.find(item => item.id === normAlias),
+      normAlias === 'main' && activeId ? matching.find(item => item.id === activeId) : null,
+      normAlias === 'main' ? matching.find(item => item.extraMeta?.sessionCookie || item.extraMeta?.cookieHeader) : null,
+    ].filter(Boolean);
+    for (const rec of candidates) {
+      const cookieValue = typeof rec.extraMeta?.sessionCookie === 'string' && rec.extraMeta.sessionCookie.trim()
+        ? rec.extraMeta.sessionCookie.trim()
+        : null;
+      const cookieHeader = typeof rec.extraMeta?.cookieHeader === 'string' && rec.extraMeta.cookieHeader.trim()
+        ? rec.extraMeta.cookieHeader.trim()
+        : null;
+      if (cookieValue || cookieHeader) {
+        return Object.freeze({
+          cookieName: typeof rec.extraMeta?.cookieName === 'string' && rec.extraMeta.cookieName.trim()
+            ? rec.extraMeta.cookieName.trim()
+            : (mappedApp === 'claude' ? 'sessionKey' : null),
+          cookieValue,
+          cookieHeader,
+        });
+      }
+    }
+    return null;
   }
 
   function totpList() {
@@ -4190,6 +4234,7 @@ export function createWorkbenchAccountManager({
     groupsAssign,
     settingsGet,
     settingsUpdate,
+    getSlotCookieSeed,
     totpList,
     totpCompute,
     totpSave,

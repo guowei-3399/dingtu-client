@@ -18,6 +18,7 @@ import { createAgentInstanceHost } from './agent-instance-host.mjs';
 import { createLocalProxySupervisor } from './local-proxy.mjs';
 import { createAuthAuditLogger } from './auth-audit.mjs';
 import { createIsolatedBrowserHost } from './isolated-browser.mjs';
+import { createStableAccountScopeStore } from './safe-environment.mjs';
 import { createEnvironmentModeController, isTunnelEnvironmentMode } from './environment-mode.mjs';
 import { createRelayDirectoryCache } from './relay-directory.mjs';
 import { createConcurrencyPolicy } from './concurrency-policy.mjs';
@@ -49,6 +50,7 @@ let isolatedBrowser = null;
 let environmentController = null;
 let relayDirectoryCache = null;
 let concurrencyPolicy = null;
+let accountScopeStore = null;
 let workbenchAccounts = null;
 let oauthFlowManager = null;
 let externalOAuthBrowser = null;
@@ -186,11 +188,16 @@ async function createWindow() {
       onAudit: authAudit.write,
       onTelemetryEvent: payload => { try { telemetrySyncer?.recordEvent?.(payload); } catch {} },
       onLatencySample: sample => { try { telemetrySyncer?.recordLatencySample?.(sample); } catch {} },
-      onSessionInvalid: () => { relayDirectoryCache?.clear(); concurrencyPolicy?.clear(); environmentController?.updateExitGeo(null); proxyController?.stop(); telemetrySyncer?.notifyProxyStateChange?.({ state: 'stopped' }); },
+      onSessionInvalid: () => { relayDirectoryCache?.clear(); concurrencyPolicy?.clear(); accountScopeStore?.clearActiveSession?.(); environmentController?.updateExitGeo(null); proxyController?.stop(); telemetrySyncer?.notifyProxyStateChange?.({ state: 'stopped' }); },
       onSessionRefreshed: () => { proxyController?.notifySessionRefreshed(); telemetrySyncer?.notifySessionReady?.(); } });
+    accountScopeStore = createStableAccountScopeStore({
+      filePath: path.join(app.getPath('userData'), 'noya-account-scope-v1.json'),
+      fallbackDeviceIdProvider: () => authHost?.snapshot?.().device?.id ?? null,
+    });
     concurrencyPolicy = createConcurrencyPolicy({
       resolveCustomerType: async () => {
         const me = projectClientRead('me', await authHost.read('me', {}));
+        accountScopeStore?.observeProjectedRead?.('me', me, authHost?.snapshot?.().device?.id ?? null);
         return me.user.customerType;
       },
     });
@@ -236,19 +243,24 @@ async function createWindow() {
       isProxyReady: () => localProxy.status().state === 'running',
       environmentModeProvider: () => environmentController.getMode(),
       relayResolver: relayId => relayDirectoryCache.resolveActiveRelay(relayId),
-      scopeProvider: () => authHost.snapshot().device?.id ?? null,
+      scopeProvider: () => accountScopeStore.resolveScope(),
       profileRootDir: app.getPath('userData'),
     });
     isolatedBrowser = createIsolatedBrowserHost({
       BrowserWindow, session,
       isAuthenticated: () => authHost.snapshot().status === 'authenticated',
       isProxyReady: () => localProxy.status().state === 'running',
-      scopeProvider: () => authHost.snapshot().device?.id,
+      scopeProvider: () => accountScopeStore.resolveScope(),
+      legacyScopesProvider: () => accountScopeStore.resolveLegacyScopes(),
+      slotCookieSeedProvider: opts => workbenchAccounts?.getSlotCookieSeed?.(opts) || null,
+      profileRootDir: app.getPath('userData'),
+      defaultEngineProvider: () => workbenchAccounts?.settingsGet?.()?.webContainerEngine || 'electron',
       environmentModeProvider: () => environmentController.getMode(),
       onAuthorizedSession: async payload => {
         if (!workbenchAccounts || typeof workbenchAccounts.upsertAuthorizedAccount !== 'function') return;
+        const targetAppId = payload.appId === 'gemini' ? 'gemini-web' : payload.appId;
         const saved = await workbenchAccounts.upsertAuthorizedAccount({
-          appId: payload.appId,
+          appId: targetAppId,
           alias: payload.alias || 'main',
           email: payload.email || null,
           label: payload.label || '',
@@ -259,12 +271,13 @@ async function createWindow() {
           extraMeta: {
             cookieName: payload.cookieName || null,
             sessionCookie: payload.cookieValue || null,
+            ...(payload.cookieHeader ? { cookieHeader: payload.cookieHeader } : {}),
             ...(payload.extraMeta || {}),
           },
         });
         if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
           mainWindow.webContents.send('noya:accounts-updated', {
-            appId: payload.appId,
+            appId: targetAppId,
             accountId: saved?.id || payload.alias || 'main',
           });
         }
@@ -330,6 +343,7 @@ async function createWindow() {
       host: authHost, agents: agentHost, proxy: proxyController,
       browser: isolatedBrowser, environment: environmentController,
       relayCache: relayDirectoryCache, concurrency: concurrencyPolicy,
+      accountScope: accountScopeStore,
       accounts: workbenchAccounts,
       oauth: oauthFlowManager,
       usageScanner: localUsageScanner,
@@ -337,6 +351,9 @@ async function createWindow() {
       pickDirectory,
       telemetry: telemetrySyncer,
       processRestarter,
+      portalBaseUrl: baseUrl,
+      production: app.isPackaged || process.env.NODE_ENV === 'production',
+      openExternalUrl: url => shell.openExternal(url),
       writeClipboardText: text => clipboard.writeText(String(text || '')),
       onAudit: authAudit.write,
     });

@@ -325,9 +325,64 @@ test('customer entitlement is read from the customer API in bytes and keeps memb
     {...good,entitlement:{...good.entitlement,trafficQuotaBytes:-1}},
     {...good,entitlement:{...good.entitlement,trafficResetPeriod:'weekly'}},
     {...good,entitlement:{...good.entitlement,expiresAt:'bad-date'}},
+    {...good,entitlement:{...good.entitlement,usedTrafficBytes:-1}},
+    {...good,entitlement:{...good.entitlement,remainingTrafficBytes:'100'}},
+    {...good,entitlement:{...good.entitlement,trafficMetered:'true'}},
+    {...good,entitlement:{...good.entitlement,trafficResetAt:'bad-date'}},
+    {...good,entitlement:{...good.entitlement,trafficLastReportedAt:'bad-date'}},
   ]){
     const failing=createAssistantData({mainSite:true,fetch:fakeFetch({'GET /api/v1/tenants/me':response(200,bad)}).fetch});
     await assert.rejects(failing.entitlements(),error=>error.code==='INVALID_RESPONSE');
+  }
+  const v129={
+    customer:good.customer,
+    entitlement:{
+      ...good.entitlement,
+      trafficResetPeriod:'lifetime',
+      usedTrafficBytes:1073741824,
+      remainingTrafficBytes:117037858816,
+      trafficResetAt:'2030-01-01T00:00:00.000Z',
+      trafficMetered:true,
+      trafficLastReportedAt:'2026-11-24T12:00:00.000Z',
+    },
+  };
+  const v129Data=createAssistantData({mainSite:true,fetch:fakeFetch({'GET /api/v1/tenants/me':response(200,v129)}).fetch});
+  assert.deepEqual(plain(await v129Data.entitlements()),{data_source:'real',...v129});
+});
+
+test('v1.29 overview preserves optional traffic balance and guards status unknown', async () => {
+  const base={
+    data_source:'real',
+    generatedAt:'2026-11-24T12:00:00.000Z',
+    customer:{id:'customer-1',type:'personal',role:'owner'},
+    subscription:{status:'known',primaryIpQuota:1,standbyIpQuota:1,expiresAt:'2030-01-01T00:00:00.000Z'},
+    devices:{status:'known',authorized:1,online:1,limit:2},
+    egress:{status:'known',binding:'server',primaryAllocated:1,standbyAllocated:1},
+    identities:[],
+    identitiesTotal:0,
+    identitiesTruncated:false,
+  };
+  const withTraffic={
+    ...base,
+    traffic:{status:'known',limitBytes:107374182400,usedBytes:10737418240,remainingBytes:96636764160,period:'monthly',resetAt:'2026-12-01T00:00:00.000Z',lastReportedAt:'2026-11-24T12:00:00.000Z'},
+  };
+  const okData=createAssistantData({mainSite:true,clientApiReady:true,fetch:fakeFetch({'GET /api/v1/assistant/overview':response(200,withTraffic)}).fetch});
+  assert.deepEqual(plain((await okData.overview()).traffic),withTraffic.traffic);
+
+  const unknownTraffic={
+    ...base,
+    customer:{id:'customer-1',type:'enterprise',role:'member'},
+    traffic:{status:'unknown',limitBytes:null,usedBytes:null,remainingBytes:null,period:null,resetAt:null,lastReportedAt:null},
+  };
+  const unknownData=createAssistantData({mainSite:true,clientApiReady:true,fetch:fakeFetch({'GET /api/v1/assistant/overview':response(200,unknownTraffic)}).fetch});
+  assert.deepEqual(plain((await unknownData.overview()).traffic),unknownTraffic.traffic);
+
+  for(const bad of [
+    {...base,traffic:{status:'unknown',limitBytes:null,usedBytes:0,remainingBytes:0,period:null,resetAt:null,lastReportedAt:null}},
+    {...base,traffic:{status:'known',limitBytes:100,usedBytes:0,remainingBytes:100,period:'monthly',resetAt:null,lastReportedAt:null,secret:'bad'}},
+  ]){
+    const failing=createAssistantData({mainSite:true,clientApiReady:true,fetch:fakeFetch({'GET /api/v1/assistant/overview':response(200,bad)}).fetch});
+    await assert.rejects(failing.overview(),error=>error.code==='INVALID_RESPONSE');
   }
 });
 

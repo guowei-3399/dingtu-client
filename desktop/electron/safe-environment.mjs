@@ -1,4 +1,7 @@
 import { createHash } from 'node:crypto';
+import { getServers as getSystemDnsServers } from 'node:dns';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { isIP } from 'node:net';
 import path from 'node:path';
 import { LOCAL_PROXY } from './runtime-contract.mjs';
 
@@ -192,5 +195,210 @@ export function buildSafeLaunchAugmentation({
     envPatch: Object.freeze(envPatch),
     stripEnvKeys: Object.freeze(stripEnvKeys),
     exitGeo: null,
+  });
+}
+
+const FALLBACK_PHYSICAL_DNS_IPV4 = '223.5.5.5';
+
+export function isSafePhysicalDnsIpv4(ip) {
+  if (typeof ip !== 'string') return false;
+  const clean = ip.trim();
+  if (isIP(clean) !== 4) return false;
+  const parts = clean.split('.').map(Number);
+  if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const [a, b] = parts;
+  if (a === 0 || a === 127 || a >= 224) return false;
+  if (a === 169 && b === 254) return false;
+  if (a === 172 && b === 19) return false;
+  if (a === 198 && (b === 18 || b === 19)) return false;
+  if (a === 100 && b >= 64 && b <= 127) return false;
+  return true;
+}
+
+export function resolvePhysicalHostDns({ dnsServers = null } = {}) {
+  let candidates = [];
+  if (Array.isArray(dnsServers)) {
+    candidates = dnsServers;
+  } else {
+    try {
+      candidates = getSystemDnsServers();
+    } catch {
+      candidates = [];
+    }
+  }
+  for (const raw of candidates) {
+    if (typeof raw !== 'string') continue;
+    const clean = raw.trim().replace(/^\[|\]$/g, '').split(':')[0];
+    if (isSafePhysicalDnsIpv4(clean)) return clean;
+  }
+  return FALLBACK_PHYSICAL_DNS_IPV4;
+}
+
+function sanitizeOpaqueId(value) {
+  if (typeof value !== 'string') return null;
+  const clean = value.trim();
+  if (!clean || clean.length > 200 || /[\u0000-\u001f\u007f]/.test(clean)) return null;
+  return clean;
+}
+
+/**
+ * Maintains a stable Dingtu user-account isolation scope (`customerId:userId`) across
+ * re-logins, device replacements, and upgrades so persistent Web containers and profile
+ * directories do not orphan on `device.id` rotation, while isolating distinct Dingtu users.
+ * Persists strictly opaque IDs only (zero emails, tokens, or cookies).
+ */
+export function createStableAccountScopeStore({
+  filePath = null,
+  fallbackDeviceIdProvider = () => null,
+} = {}) {
+  const persisted = {
+    version: 1,
+    deviceToAccount: {},
+    accountLegacyScopes: {},
+  };
+  let activeUserId = null;
+  let activeCustomerId = null;
+
+  if (typeof filePath === 'string' && filePath.trim() && existsSync(filePath)) {
+    try {
+      const raw = JSON.parse(readFileSync(filePath, 'utf8'));
+      if (raw && typeof raw === 'object') {
+        if (raw.deviceToAccount && typeof raw.deviceToAccount === 'object') {
+          for (const [k, v] of Object.entries(raw.deviceToAccount)) {
+            const dk = sanitizeOpaqueId(k);
+            const ak = sanitizeOpaqueId(v);
+            if (dk && ak) persisted.deviceToAccount[dk] = ak;
+          }
+        }
+        if (raw.accountLegacyScopes && typeof raw.accountLegacyScopes === 'object') {
+          for (const [k, list] of Object.entries(raw.accountLegacyScopes)) {
+            const ak = sanitizeOpaqueId(k);
+            if (!ak || !Array.isArray(list)) continue;
+            const cleanList = [...new Set(list.map(sanitizeOpaqueId).filter(Boolean))].slice(-16);
+            if (cleanList.length) persisted.accountLegacyScopes[ak] = cleanList;
+          }
+        }
+      }
+    } catch {}
+  }
+
+  function save() {
+    if (typeof filePath !== 'string' || !filePath.trim()) return;
+    try {
+      mkdirSync(path.dirname(filePath), { recursive: true });
+      const tmp = `${filePath}.${process.pid}.tmp`;
+      writeFileSync(tmp, JSON.stringify(persisted, null, 2), { encoding: 'utf8', mode: 0o600 });
+      renameSync(tmp, filePath);
+    } catch {}
+  }
+
+  function recordLegacy(accountKey, legacyKey) {
+    if (!accountKey || !legacyKey || accountKey === legacyKey) return false;
+    const prev = Array.isArray(persisted.accountLegacyScopes[accountKey])
+      ? persisted.accountLegacyScopes[accountKey]
+      : [];
+    if (prev.includes(legacyKey)) return false;
+    persisted.accountLegacyScopes[accountKey] = [...prev, legacyKey].slice(-16);
+    return true;
+  }
+
+  function currentDeviceId() {
+    try {
+      return sanitizeOpaqueId(fallbackDeviceIdProvider());
+    } catch {
+      return null;
+    }
+  }
+
+  function resolveScope() {
+    if (activeCustomerId && activeUserId) {
+      return `${activeCustomerId}:${activeUserId}`;
+    }
+    const devId = currentDeviceId();
+    if (devId && persisted.deviceToAccount[devId]) {
+      const mapped = persisted.deviceToAccount[devId];
+      if (!activeUserId || mapped.endsWith(`:${activeUserId}`)) {
+        return mapped;
+      }
+    }
+    if (activeUserId) {
+      const suffix = `:${activeUserId}`;
+      const knownFull = Object.values(persisted.deviceToAccount).find(v => v.endsWith(suffix) && !v.startsWith('user:'));
+      if (knownFull) return knownFull;
+      return `user:${activeUserId}`;
+    }
+    return devId;
+  }
+
+  function resolveLegacyScopes() {
+    const active = resolveScope();
+    if (!active) return [];
+    const seen = new Set([active]);
+    const out = [];
+    const push = candidate => {
+      const clean = sanitizeOpaqueId(candidate);
+      if (clean && !seen.has(clean)) {
+        seen.add(clean);
+        out.push(clean);
+      }
+    };
+    const devId = currentDeviceId();
+    if (devId) push(devId);
+    if (activeUserId) push(`user:${activeUserId}`);
+    const recorded = persisted.accountLegacyScopes[active];
+    if (Array.isArray(recorded)) {
+      for (const item of [...recorded].reverse()) push(item);
+    }
+    for (const [mappedDev, mappedAcct] of Object.entries(persisted.deviceToAccount)) {
+      if (mappedAcct === active) push(mappedDev);
+    }
+    return out;
+  }
+
+  function observeProjectedRead(kind, value, explicitDeviceId = null) {
+    let dirty = false;
+    if (kind === 'me') {
+      const nextUid = sanitizeOpaqueId(value?.user?.id);
+      if (nextUid && nextUid !== activeUserId) {
+        activeUserId = nextUid;
+        activeCustomerId = null;
+      }
+    } else if (kind === 'overview' || kind === 'entitlements') {
+      const nextCid = sanitizeOpaqueId(value?.customer?.id);
+      if (nextCid) activeCustomerId = nextCid;
+    }
+    const devId = sanitizeOpaqueId(explicitDeviceId) || currentDeviceId();
+    const resolved = resolveScope();
+    if (resolved && (activeUserId || activeCustomerId)) {
+      if (devId && persisted.deviceToAccount[devId] !== resolved) {
+        const previousMapped = persisted.deviceToAccount[devId];
+        persisted.deviceToAccount[devId] = resolved;
+        dirty = true;
+        if (previousMapped && previousMapped !== resolved && (!activeUserId || previousMapped === `user:${activeUserId}`)) {
+          if (recordLegacy(resolved, previousMapped)) dirty = true;
+        }
+      }
+      if (devId && recordLegacy(resolved, devId)) dirty = true;
+      if (activeUserId && recordLegacy(resolved, `user:${activeUserId}`)) dirty = true;
+    }
+    if (dirty) save();
+    return resolved;
+  }
+
+  function needsHydration() {
+    return !(activeCustomerId && activeUserId);
+  }
+
+  function clearActiveSession() {
+    activeUserId = null;
+    activeCustomerId = null;
+  }
+
+  return Object.freeze({
+    resolveScope,
+    resolveLegacyScopes,
+    observeProjectedRead,
+    needsHydration,
+    clearActiveSession,
   });
 }

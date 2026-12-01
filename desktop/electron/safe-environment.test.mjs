@@ -1,12 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   LOCAL_HTTP_PROXY,
   REMOTE_SOCKS5H_PROXY,
+  createStableAccountScopeStore,
+  isSafePhysicalDnsIpv4,
   isValidIanaTimezone,
   normalizeLocaleTag,
   normalizeExitGeoContext,
   resolveInstanceProfileDir,
+  resolvePhysicalHostDns,
   buildSafeLaunchAugmentation,
 } from './safe-environment.mjs';
 
@@ -87,4 +93,62 @@ test('buildSafeLaunchAugmentation injects basic 17899 proxy and isolated profile
     () => buildSafeLaunchAugmentation({ mode: 'strong_tun', adapter: 'electron-launch', appId: 'cursor', profileDir }),
     { code: 'SAFE_ENV_MODE_INVALID' },
   );
+});
+
+test('isSafePhysicalDnsIpv4 and resolvePhysicalHostDns skip virtual/fake-ip DNS servers and fall back safely', () => {
+  assert.equal(isSafePhysicalDnsIpv4('198.18.0.2'), false);
+  assert.equal(isSafePhysicalDnsIpv4('198.19.0.1'), false);
+  assert.equal(isSafePhysicalDnsIpv4('127.0.0.1'), false);
+  assert.equal(isSafePhysicalDnsIpv4('192.168.1.1'), true);
+  assert.equal(resolvePhysicalHostDns({ dnsServers: ['198.18.0.2', '100.100.100.100', '192.168.1.1'] }), '192.168.1.1');
+  assert.equal(resolvePhysicalHostDns({ dnsServers: ['198.18.0.2', '127.0.0.1'] }), '223.5.5.5');
+});
+
+test('createStableAccountScopeStore keeps stable customerId:userId across device ID rotation and isolates distinct accounts', () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-scope-'));
+  const scopeFile = path.join(tmp, 'noya-account-scope-v1.json');
+  try {
+    let deviceId = 'dev-old-111';
+    const store1 = createStableAccountScopeStore({
+      filePath: scopeFile,
+      fallbackDeviceIdProvider: () => deviceId,
+    });
+    assert.equal(store1.needsHydration(), true);
+    assert.equal(store1.resolveScope(), 'dev-old-111');
+
+    store1.observeProjectedRead('me', { user: { id: 'usr-alpha' } }, deviceId);
+    assert.equal(store1.resolveScope(), 'user:usr-alpha');
+    assert.equal(store1.needsHydration(), true);
+
+    store1.observeProjectedRead('overview', { customer: { id: 'cust-acme' } }, deviceId);
+    assert.equal(store1.resolveScope(), 'cust-acme:usr-alpha');
+    assert.equal(store1.needsHydration(), false);
+    assert.ok(store1.resolveLegacyScopes().includes('dev-old-111'));
+    assert.ok(store1.resolveLegacyScopes().includes('user:usr-alpha'));
+
+    const store2 = createStableAccountScopeStore({
+      filePath: scopeFile,
+      fallbackDeviceIdProvider: () => deviceId,
+    });
+    assert.equal(store2.resolveScope(), 'cust-acme:usr-alpha');
+
+    deviceId = 'dev-new-222';
+    store2.clearActiveSession();
+    store2.observeProjectedRead('me', { user: { id: 'usr-alpha' } }, deviceId);
+    assert.equal(store2.resolveScope(), 'cust-acme:usr-alpha');
+    store2.observeProjectedRead('overview', { customer: { id: 'cust-acme' } }, deviceId);
+    assert.equal(store2.resolveScope(), 'cust-acme:usr-alpha');
+    const legacy = store2.resolveLegacyScopes();
+    assert.ok(legacy.includes('dev-old-111'));
+    assert.ok(legacy.includes('dev-new-222'));
+
+    deviceId = 'dev-other-333';
+    store2.clearActiveSession();
+    store2.observeProjectedRead('me', { user: { id: 'usr-beta' } }, deviceId);
+    store2.observeProjectedRead('overview', { customer: { id: 'cust-other' } }, deviceId);
+    assert.equal(store2.resolveScope(), 'cust-other:usr-beta');
+    assert.equal(store2.resolveLegacyScopes().includes('dev-old-111'), false);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

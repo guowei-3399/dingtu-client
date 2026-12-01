@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createProductionProxyController } from './production-proxy.mjs';
+import {
+  createProductionProxyController,
+  defaultResolveHostIps,
+  isSafeBootstrapHostIp,
+} from './production-proxy.mjs';
 import { sanitizeAuthAudit } from './auth-audit.mjs';
 
 function fixture(overrides = {}) {
@@ -422,4 +426,34 @@ test('safe_tunnel hardening: starting-state deferral, wall-clock watchdog/resume
   assert.equal(timers.size, 0, 'all orphaned lease timers must be cleared on unexpected process exit');
   assert.equal(intervals.size, 0, 'watchdog interval must be cleared on unexpected process exit');
   assert.ok(audited.some(e => e?.event === 'proxy_process_exited' && e?.code === 'PROXY_PORT_IN_USE'));
+});
+
+test('isSafeBootstrapHostIp and defaultResolveHostIps reject Clash Fake-IP / private IPs and fall back to physical DNS resolver', async () => {
+  for (const bad of ['198.18.0.63', '198.19.12.34', '127.0.0.1', '169.254.169.254', '100.64.0.1', '10.0.0.1', '172.16.5.1', '192.168.1.1', '::1', 'fe80::1', 'fc00::1']) {
+    assert.equal(isSafeBootstrapHostIp(bad), false, `Expected bootstrap IP rejected: ${bad}`);
+  }
+  for (const good of ['104.21.48.10', '203.0.113.10', '8.8.8.8', '198.20.0.1', '2606:4700:4700::1111']) {
+    assert.equal(isSafeBootstrapHostIp(good), true, `Expected public bootstrap IP accepted: ${good}`);
+  }
+
+  let configuredServers = null;
+  const resolved = await defaultResolveHostIps('edge.noyapi.cn', {
+    lookupImpl: async () => [{ address: '198.18.0.63', family: 4 }],
+    resolvePhysicalDns: () => '192.168.1.1',
+    createResolver: () => ({
+      setServers(servers) { configuredServers = servers; },
+      resolve4: async () => ['198.18.0.99', '203.0.113.42'],
+      resolve6: async () => [],
+    }),
+  });
+  assert.deepEqual(configuredServers, ['192.168.1.1']);
+  assert.deepEqual(resolved, ['203.0.113.42']);
+
+  let resolverCreated = false;
+  const mixed = await defaultResolveHostIps('dingtu.noyapi.cn', {
+    lookupImpl: async () => [{ address: '198.18.0.12', family: 4 }, { address: '198.51.100.88', family: 4 }],
+    createResolver: () => { resolverCreated = true; return {}; },
+  });
+  assert.deepEqual(mixed, ['198.51.100.88']);
+  assert.equal(resolverCreated, false);
 });

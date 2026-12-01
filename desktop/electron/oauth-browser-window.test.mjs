@@ -4,6 +4,7 @@ import {
   buildCleanChromeUserAgent,
   createInAppAuthBrowser,
   isAllowedAuthNavigation,
+  isGoogleAuthUrl,
 } from './oauth-browser-window.mjs';
 
 function createMockElectron({ ua = 'Mozilla/5.0 Chrome/137.0.0.0 Electron/37.10.3 dingtu-desktop/0.2.0 定途/0.2.0 Safari/537.36', cookies = [] } = {}) {
@@ -224,5 +225,38 @@ test('openWebLoginWindow enforces HTTPS-only guard and captures matching session
   await new Promise(r => setTimeout(r, 20));
   assert.equal(captured?.cookieName, 'WorkosCursorSessionToken');
   assert.equal(captured?.cookieValue, 'user_1%3A%3Atok');
+  handle.close();
+});
+
+test('isGoogleAuthUrl recognizes Google auth hosts and webRequest permits safe data:/blob:https:// resources', async () => {
+  assert.equal(isGoogleAuthUrl('https://accounts.google.com/o/oauth2/v2/auth'), true);
+  assert.equal(isGoogleAuthUrl('https://accounts.youtube.com/accounts/SetSID'), true);
+  assert.equal(isGoogleAuthUrl('https://accounts.google.com.evil.test/login'), false);
+
+  const env = createMockElectron();
+  const browser = createInAppAuthBrowser({
+    BrowserWindow: env.BrowserWindow,
+    session: env.session,
+    environmentModeProvider: () => 'safe_tunnel',
+    proxyReadyProvider: () => true,
+  });
+
+  const handle = await browser.openOAuthWindow({
+    appId: 'antigravity',
+    url: 'https://accounts.google.com/o/oauth2/v2/auth?client_id=test',
+    allowedLoopbackOrigins: ['http://127.0.0.1:49200'],
+    useSafeTunnelProxy: true,
+  });
+  await new Promise(r => setTimeout(r, 20));
+  const ses = [...env.sessions.values()][0];
+
+  let dec;
+  ses.beforeRequest({ url: 'data:image/svg+xml;base64,PHN2Zz4=' }, r => { dec = r; });
+  assert.deepEqual(dec, { cancel: false });
+  ses.beforeRequest({ url: 'blob:https://accounts.google.com/worker-1' }, r => { dec = r; });
+  assert.deepEqual(dec, { cancel: false });
+  ses.beforeRequest({ url: 'blob:https://127.0.0.1:7890/worker-1' }, r => { dec = r; });
+  assert.deepEqual(dec, { cancel: true });
+
   handle.close();
 });

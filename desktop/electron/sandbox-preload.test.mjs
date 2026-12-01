@@ -53,6 +53,7 @@ test('packaged preload executes in the restricted sandbox and exposes only immut
     accounts: {},
     telemetry: {},
     tickets: {},
+    portal: {},
     browser: {},
   });
   assert.equal(Object.isFrozen(api), true);
@@ -61,6 +62,7 @@ test('packaged preload executes in the restricted sandbox and exposes only immut
   assert.equal(Object.isFrozen(api.accounts), true);
   assert.equal(Object.isFrozen(api.telemetry), true);
   assert.equal(Object.isFrozen(api.tickets), true);
+  assert.equal(Object.isFrozen(api.portal), true);
   assert.equal(Object.isFrozen(api.browser), true);
   for (const op of [
     'accounts.list', 'accounts.importLocal', 'accounts.add', 'accounts.switch', 'accounts.refreshQuota', 'accounts.remove', 'accounts.detectAll',
@@ -74,6 +76,18 @@ test('packaged preload executes in the restricted sandbox and exposes only immut
   assert.throws(() => api.accounts.invoke('accounts.exec'));
   assert.throws(()=>api.browser.open('https://evil.test','browser-1'));
   assert.throws(()=>api.browser.open('claude','../escape'));
+  assert.doesNotThrow(() => api.browser.open('claude', 'main', { appShell: true, engine: 'chrome_app' }));
+  assert.doesNotThrow(() => api.browser.open('claude', 'main', { engine: 'electron' }));
+  assert.throws(() => api.browser.open('claude', 'main', {}));
+  assert.throws(() => api.browser.open('claude', 'main', { engine: 'safari' }));
+  assert.throws(() => api.browser.open('claude', 'main', { appShell: true, evil: 1 }));
+  for (const target of ['recharge', 'pricing', 'console']) {
+    const pRes = await api.portal.open(target);
+    assert.equal(pRes.ok, true, `Expected portal target ${target} to pass preload allowlist`);
+  }
+  assert.throws(() => api.portal.open('https://evil.example.test/phish'));
+  assert.throws(() => api.portal.open('admin'));
+  assert.throws(() => api.portal.open(''));
   assert.throws(() => { api.localProxy.port = 7890; }, { name: 'TypeError' });
   assert.throws(() => { api.apiBase = 'https://evil.example.test'; }, { name: 'TypeError' });
 });
@@ -173,12 +187,14 @@ test('main configuration and the real preload support every desktop platform and
   assert.doesNotThrow(() => api.agent.invoke('agent.closeApp', { appId: 'codex' }).catch(() => null));
   assert.doesNotThrow(() => api.agent.invoke('agent.isRunning', { appId: 'antigravity' }).catch(() => null));
   assert.equal(api.browser.fingerprintCheck, undefined);
+  assert.doesNotThrow(() => api.portal.open('recharge').catch(() => null));
   for (const proxyOp of ['proxy.environment', 'proxy.mode.set']) {
     assert.doesNotThrow(() => api.proxy.invoke(proxyOp, {}).catch(() => null));
   }
-  for (const removedOp of ['proxy.elevation.status', 'proxy.tun.relaunchElevated', 'proxy.exec']) {
+  for (const removedOp of ['proxy.elevation.status', 'proxy.tun.relaunchElevated']) {
     assert.throws(() => api.proxy.invoke(removedOp, {}));
   }
+  assert.throws(() => api.proxy.invoke('proxy.exec', {}));
   assert.equal(typeof api.accounts.onUpdated, 'function');
   assert.equal(typeof api.accounts.onUpdated(() => {}), 'function');
 });

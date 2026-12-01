@@ -178,7 +178,7 @@ test('v1.26 projectTelemetrySyncResult accepts both 3-key and 4-key responses an
     acceptedBuckets: 2,
     acceptedEvents: 5,
     acceptedLatencySamples: 0,
-    syncedAt: '2026-11-24T05:01:00.000Z'.replace('01:', '00:'),
+    syncedAt: '2026-11-24T05:00:00.000Z',
   });
 
   const v126 = projectTelemetrySyncResult({
@@ -205,7 +205,7 @@ test('v1.26 projectTelemetrySyncResult accepts both 3-key and 4-key responses an
   const detail = projectTicketDetail({
     data_source: 'real',
     ticket: {
-      ticketId: tktId, subject: '代理联通异常', category: 'connection', priority: 'high', status: 'submitted',
+      ticketId: tktId, subject: '强代理异常', category: 'connection', priority: 'high', status: 'submitted',
       incidentId: null, deviceId: 'dev-1', userReportId: null, unreadByCustomer: false,
       lastMessageAt: null, createdAt: '2026-11-24T05:00:00Z', updatedAt: '2026-11-24T05:00:00Z',
     },
@@ -216,18 +216,159 @@ test('v1.26 projectTelemetrySyncResult accepts both 3-key and 4-key responses an
     messages: [],
   });
   assert.equal(detail.diagnosticSnapshot.environmentMode, 'safe_tunnel');
+});
 
-  assert.throws(() => projectTicketDetail({
+test('v1.29 projectEntitlements supports new real-time traffic fields, lifetime period, and legacy 4-field responses', () => {
+  const customer = { id: 'cust-1', type: 'personal', level: 'gold', memberRole: 'owner' };
+  const legacy = projectClientRead('entitlements', {
     data_source: 'real',
-    ticket: {
-      ticketId: tktId, subject: '代理联通异常', category: 'connection', priority: 'high', status: 'submitted',
-      incidentId: null, deviceId: 'dev-1', userReportId: null, unreadByCustomer: false,
-      lastMessageAt: null, createdAt: '2026-11-24T05:00:00Z', updatedAt: '2026-11-24T05:00:00Z',
+    customer,
+    entitlement: {
+      trafficQuotaBytes: 107374182400,
+      trafficResetPeriod: 'monthly',
+      effectiveTrafficQuotaBytes: 107374182400,
+      expiresAt: '2027-01-31T00:00:00.000Z',
     },
-    diagnosticSnapshot: {
-      appVersion: '0.2.0', platform: 'windows', environmentMode: 'strong_tun',
-      proxyState: 'failed', recentErrorCodes: ['PROXY_TIMEOUT'], recentRequestIds: ['req_proxy_1'],
+  });
+  assert.deepEqual(legacy.entitlement, {
+    trafficQuotaBytes: 107374182400,
+    trafficResetPeriod: 'monthly',
+    effectiveTrafficQuotaBytes: 107374182400,
+    expiresAt: '2027-01-31T00:00:00.000Z',
+  });
+  assert.equal('usedTrafficBytes' in legacy.entitlement, false);
+
+  const metered = projectClientRead('entitlements', {
+    data_source: 'real',
+    customer,
+    entitlement: {
+      trafficQuotaBytes: 107374182400,
+      trafficResetPeriod: 'monthly',
+      effectiveTrafficQuotaBytes: 107374182400,
+      expiresAt: '2027-01-31T00:00:00.000Z',
+      usedTrafficBytes: 13421772800,
+      remainingTrafficBytes: 93952409600,
+      trafficResetAt: '2026-12-01T00:00:00Z',
+      trafficMetered: true,
+      trafficLastReportedAt: '2026-11-24T12:00:00Z',
     },
-    messages: [],
-  }), { code: 'INVALID_RESPONSE' });
+  });
+  assert.deepEqual(metered.entitlement, {
+    trafficQuotaBytes: 107374182400,
+    trafficResetPeriod: 'monthly',
+    effectiveTrafficQuotaBytes: 107374182400,
+    expiresAt: '2027-01-31T00:00:00.000Z',
+    usedTrafficBytes: 13421772800,
+    remainingTrafficBytes: 93952409600,
+    trafficResetAt: '2026-12-01T00:00:00.000Z',
+    trafficMetered: true,
+    trafficLastReportedAt: '2026-11-24T12:00:00.000Z',
+  });
+
+  const lifetime = projectClientRead('entitlements', {
+    data_source: 'real',
+    customer,
+    entitlement: {
+      trafficQuotaBytes: 1073741824,
+      trafficResetPeriod: 'lifetime',
+      effectiveTrafficQuotaBytes: 1073741824,
+      expiresAt: '2027-01-31T00:00:00.000Z',
+      usedTrafficBytes: null,
+      remainingTrafficBytes: null,
+      trafficResetAt: null,
+      trafficMetered: false,
+      trafficLastReportedAt: null,
+    },
+  });
+  assert.equal(lifetime.entitlement.trafficResetPeriod, 'lifetime');
+  assert.equal(lifetime.entitlement.remainingTrafficBytes, null);
+  assert.equal(lifetime.entitlement.trafficMetered, false);
+
+  for (const badEnt of [
+    { trafficQuotaBytes: 100, trafficResetPeriod: 'weekly', effectiveTrafficQuotaBytes: 100, expiresAt: null },
+    { trafficQuotaBytes: 100, trafficResetPeriod: 'monthly', effectiveTrafficQuotaBytes: 100, expiresAt: null, usedTrafficBytes: -1 },
+    { trafficQuotaBytes: 100, trafficResetPeriod: 'monthly', effectiveTrafficQuotaBytes: 100, expiresAt: null, remainingTrafficBytes: 12.5 },
+    { trafficQuotaBytes: 100, trafficResetPeriod: 'monthly', effectiveTrafficQuotaBytes: 100, expiresAt: null, trafficResetAt: 'not-a-date' },
+    { trafficQuotaBytes: 100, trafficResetPeriod: 'monthly', effectiveTrafficQuotaBytes: 100, expiresAt: null, trafficMetered: 'yes' },
+    { trafficQuotaBytes: 100, trafficResetPeriod: 'monthly', effectiveTrafficQuotaBytes: 100, expiresAt: null, trafficLastReportedAt: 12345 },
+    { trafficQuotaBytes: 100, trafficResetPeriod: 'monthly', effectiveTrafficQuotaBytes: 100, expiresAt: null, secret: 'leak' },
+  ]) {
+    assert.throws(() => projectClientRead('entitlements', { data_source: 'real', customer, entitlement: badEnt }), { code: 'INVALID_RESPONSE' });
+  }
+});
+
+test('v1.29 projectOverview supports optional traffic projection, enforces unknown protection, and rejects invalid shapes', () => {
+  const baseOverview = {
+    data_source: 'real',
+    generatedAt: '2026-11-24T12:00:00.000Z',
+    customer: { id: 'cust-1', type: 'personal', role: 'owner' },
+    subscription: { status: 'known', primaryIpQuota: 1, standbyIpQuota: 1, expiresAt: '2027-01-31T00:00:00.000Z' },
+    devices: { status: 'known', authorized: 1, online: 1, limit: 2 },
+    egress: { status: 'known', binding: 'server', primaryAllocated: 1, standbyAllocated: 1 },
+    identities: [],
+    identitiesTotal: 0,
+    identitiesTruncated: false,
+  };
+
+  const legacy = projectClientRead('overview', baseOverview);
+  assert.equal(legacy.traffic, undefined);
+
+  const known = projectClientRead('overview', {
+    ...baseOverview,
+    traffic: {
+      status: 'known',
+      limitBytes: 107374182400,
+      usedBytes: 5368709120,
+      remainingBytes: 102005473280,
+      period: 'monthly',
+      resetAt: '2026-12-01T00:00:00Z',
+      lastReportedAt: '2026-11-24T11:59:00Z',
+    },
+  });
+  assert.deepEqual(known.traffic, {
+    status: 'known',
+    limitBytes: 107374182400,
+    usedBytes: 5368709120,
+    remainingBytes: 102005473280,
+    period: 'monthly',
+    resetAt: '2026-12-01T00:00:00.000Z',
+    lastReportedAt: '2026-11-24T11:59:00.000Z',
+  });
+
+  const unknown = projectClientRead('overview', {
+    ...baseOverview,
+    customer: { id: 'cust-1', type: 'enterprise', role: 'member' },
+    traffic: {
+      status: 'unknown',
+      limitBytes: null,
+      usedBytes: null,
+      remainingBytes: null,
+      period: null,
+      resetAt: null,
+      lastReportedAt: null,
+    },
+  });
+  assert.deepEqual(unknown.traffic, {
+    status: 'unknown',
+    limitBytes: null,
+    usedBytes: null,
+    remainingBytes: null,
+    period: null,
+    resetAt: null,
+    lastReportedAt: null,
+  });
+
+  // Guard status: 'unknown' from forging 0 or leaking member quota, and reject invalid types / extra keys
+  for (const badPayload of [
+    { ...baseOverview, traffic: null },
+    { ...baseOverview, traffic: { status: 'unknown', limitBytes: null, usedBytes: 0, remainingBytes: 0, period: null, resetAt: null, lastReportedAt: null } },
+    { ...baseOverview, customer: { id: 'cust-1', type: 'enterprise', role: 'member' }, traffic: { status: 'known', limitBytes: 100, usedBytes: 0, remainingBytes: 100, period: 'monthly', resetAt: null, lastReportedAt: null } },
+    { ...baseOverview, traffic: { status: 'unlimited', limitBytes: null, usedBytes: null, remainingBytes: null, period: null, resetAt: null, lastReportedAt: null } },
+    { ...baseOverview, traffic: { status: 'known', limitBytes: -1, usedBytes: 0, remainingBytes: 0, period: 'monthly', resetAt: null, lastReportedAt: null } },
+    { ...baseOverview, traffic: { status: 'known', limitBytes: 100, usedBytes: 0, remainingBytes: 100, period: 'weekly', resetAt: null, lastReportedAt: null } },
+    { ...baseOverview, traffic: { status: 'known', limitBytes: 100, usedBytes: 0, remainingBytes: 100, period: 'monthly', resetAt: 'bad-date', lastReportedAt: null } },
+    { ...baseOverview, traffic: { status: 'known', limitBytes: 100, usedBytes: 0, remainingBytes: 100, period: 'monthly', resetAt: null, lastReportedAt: null, extraKey: true } },
+  ]) {
+    assert.throws(() => projectClientRead('overview', badPayload), { code: 'INVALID_RESPONSE' });
+  }
 });

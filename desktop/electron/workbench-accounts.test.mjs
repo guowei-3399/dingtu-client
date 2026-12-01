@@ -523,9 +523,25 @@ test('workbench-accounts supports auto-reprobe, multi-app quota APIs, SQLite/dua
     const gid = gSave.groups[0].id;
     mgr.groupsAssign({ groupId: gid, appId: 'cursor', accountId: 'cur-1', member: true });
     assert.ok(mgr.list('cursor').accounts[0].groups.includes(gid));
-    const sett = mgr.settingsUpdate({ autoRefreshMinutes: 30, customDataDir: { appId: 'antigravity', dirPath: 'D:\\ag-custom' } });
+    const sett = mgr.settingsUpdate({ autoRefreshMinutes: 30, customDataDir: { appId: 'antigravity', dirPath: 'D:\\ag-custom' }, webContainerEngine: 'chrome_app' });
     assert.equal(sett.autoRefreshMinutes, 30);
     assert.equal(sett.customDataDirs.antigravity, 'D:\\ag-custom');
+    assert.equal(sett.webContainerEngine, 'chrome_app');
+    assert.equal(mgr.settingsUpdate({ webContainerEngine: 'electron' }).webContainerEngine, 'electron');
+
+    // Vault cookie seed helper returns encrypted sessionCookie for matching Web container slot
+    mgr.upsertAuthorizedAccount({
+      appId: 'claude',
+      alias: 'main',
+      email: 'claude-seed@example.com',
+      label: 'claude-seed@example.com',
+      source: 'isolated-container',
+      extraMeta: { cookieName: 'sessionKey', sessionCookie: 'sk-ant-sid01-vault-seed', cookieHeader: 'sessionKey=sk-ant-sid01-vault-seed' },
+    });
+    const seed = mgr.getSlotCookieSeed({ appId: 'claude', alias: 'main' });
+    assert.equal(seed?.cookieName, 'sessionKey');
+    assert.equal(seed?.cookieValue, 'sk-ant-sid01-vault-seed');
+    assert.equal(seed?.cookieHeader, 'sessionKey=sk-ant-sid01-vault-seed');
 
     const tSave = mgr.totpSave({ input: 'otpauth://totp/Dingtu:mig@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Dingtu', name: 'Mig' });
     const tid = tSave.saved[0].id;

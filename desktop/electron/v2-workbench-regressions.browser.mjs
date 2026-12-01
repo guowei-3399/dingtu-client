@@ -45,8 +45,6 @@ try {
       signedIn: true,
       customerType: 'personal',
       envMode: 'safe_tunnel',
-      isElevated: false,
-      uacAction: 'cancel',
       proxyState: 'stopped',
       exitGeo: { countryCode: 'US', timezone: 'America/Los_Angeles', locale: 'en-US', regionLabel: 'US · Los Angeles' },
       openBrowsers: [],
@@ -56,6 +54,10 @@ try {
       wakeupTasks: [],
       wakeupHistory: [],
       autoRefreshMinutes: 15,
+      webContainerEngine: 'electron',
+      trafficScenario: 'metered',
+      browserOpenCalls: [],
+      portalOpenCalls: [],
       telemetryState: {
         lastSyncedAt: null,
         lastSyncStatus: 'idle',
@@ -151,7 +153,7 @@ try {
                 displayName: v2Control.customerType === 'enterprise' ? '定途企业管理员' : '定途个人用户',
                 customerType: v2Control.customerType,
                 level: 'gold',
-                memberRole: v2Control.customerType === 'enterprise' ? 'owner' : null,
+                memberRole: 'owner',
                 role: 'customer',
                 emailVerified: true,
                 status: 'active',
@@ -176,6 +178,99 @@ try {
             },
           };
         }
+        if (kind === 'overview') {
+          const isEnt = v2Control.customerType === 'enterprise';
+          const scenario = v2Control.trafficScenario || 'metered';
+          const base = {
+            data_source: 'real',
+            generatedAt: '2026-11-24T00:00:00.000Z',
+            customer: { id: isEnt ? 'cust-ent-1' : 'cust-per-1', type: v2Control.customerType, role: 'owner' },
+            subscription: { status: 'known', primaryIpQuota: 1, standbyIpQuota: 1, expiresAt: '2027-01-31T00:00:00.000Z' },
+            egress: { status: 'known', binding: 'server', primaryAllocated: 1, standbyAllocated: 1 },
+            devices: { status: 'known', authorized: 1, online: 1, limit: 2 },
+            identitiesTotal: 0,
+            identitiesTruncated: false,
+            identities: [],
+            exitContext: v2Control.exitGeo,
+          };
+          if (scenario === 'metered') {
+            base.traffic = {
+              status: 'known',
+              limitBytes: 100 * 1024 * 1024 * 1024,
+              usedBytes: Math.round(12.5 * 1024 * 1024 * 1024),
+              remainingBytes: Math.round(87.5 * 1024 * 1024 * 1024),
+              period: 'monthly',
+              resetAt: '2026-12-01T00:00:00.000Z',
+              lastReportedAt: '2026-11-24T12:00:00.000Z',
+            };
+          } else if (scenario === 'unsubscribed') {
+            base.traffic = {
+              status: 'unknown',
+              limitBytes: null,
+              usedBytes: null,
+              remainingBytes: null,
+              period: null,
+              resetAt: null,
+              lastReportedAt: null,
+            };
+          } else if (scenario === 'lifetime') {
+            base.traffic = {
+              status: 'known',
+              limitBytes: 1024 * 1024 * 1024,
+              usedBytes: 512 * 1024 * 1024,
+              remainingBytes: 512 * 1024 * 1024,
+              period: 'lifetime',
+              resetAt: '2027-01-31T00:00:00.000Z',
+              lastReportedAt: '2026-11-24T12:00:00.000Z',
+            };
+          }
+          return { ok: true, value: base };
+        }
+        if (kind === 'entitlements') {
+          const isEnt = v2Control.customerType === 'enterprise';
+          const scenario = v2Control.trafficScenario || 'metered';
+          let entitlement = {
+            trafficQuotaBytes: 100 * 1024 * 1024 * 1024,
+            effectiveTrafficQuotaBytes: 100 * 1024 * 1024 * 1024,
+            trafficResetPeriod: 'monthly',
+            expiresAt: '2027-01-31T00:00:00.000Z',
+            usedTrafficBytes: Math.round(12.5 * 1024 * 1024 * 1024),
+            remainingTrafficBytes: Math.round(87.5 * 1024 * 1024 * 1024),
+            trafficResetAt: '2026-12-01T00:00:00.000Z',
+            trafficMetered: true,
+            trafficLastReportedAt: '2026-11-24T12:00:00.000Z',
+          };
+          if (scenario === 'legacy_unmetered') {
+            entitlement = {
+              trafficQuotaBytes: 100 * 1024 * 1024 * 1024,
+              effectiveTrafficQuotaBytes: 100 * 1024 * 1024 * 1024,
+              trafficResetPeriod: 'monthly',
+              expiresAt: '2027-01-31T00:00:00.000Z',
+            };
+          } else if (scenario === 'unsubscribed') {
+            entitlement = null;
+          } else if (scenario === 'lifetime') {
+            entitlement = {
+              trafficQuotaBytes: 1024 * 1024 * 1024,
+              effectiveTrafficQuotaBytes: 1024 * 1024 * 1024,
+              trafficResetPeriod: 'lifetime',
+              expiresAt: '2027-01-31T00:00:00.000Z',
+              usedTrafficBytes: 512 * 1024 * 1024,
+              remainingTrafficBytes: 512 * 1024 * 1024,
+              trafficResetAt: '2027-01-31T00:00:00.000Z',
+              trafficMetered: true,
+              trafficLastReportedAt: '2026-11-24T12:00:00.000Z',
+            };
+          }
+          return {
+            ok: true,
+            value: {
+              data_source: 'real',
+              customer: { id: isEnt ? 'cust-ent-1' : 'cust-per-1', type: v2Control.customerType, level: 'gold', memberRole: 'owner' },
+              entitlement,
+            },
+          };
+        }
         return { ok: false, error: { code: 'REQUEST_FAILED', status: 503 } };
       },
       proxy: {
@@ -185,17 +280,11 @@ try {
               ok: true,
               value: {
                 mode: v2Control.envMode,
-                tunInterface: v2Control.envMode === 'strong_tun' ? 'dingtu-tun0' : null,
-                isElevated: v2Control.isElevated,
-                canRelaunchElevated: !v2Control.isElevated,
                 exitGeo: v2Control.envMode === 'own_network' ? null : v2Control.exitGeo,
               },
             };
           }
           if (op === 'proxy.mode.set') {
-            if (args.mode === 'strong_tun' && !v2Control.isElevated) {
-              return { ok: false, error: { code: 'TUN_ELEVATION_REQUIRED', message: '开启强代理 TUN 需要管理员权限，请以管理员身份重启定途。' } };
-            }
             v2Control.envMode = args.mode;
             v2Control.openBrowsers = [];
             v2Control.proxyState = 'stopped';
@@ -203,31 +292,9 @@ try {
               ok: true,
               value: {
                 mode: v2Control.envMode,
-                tunInterface: v2Control.envMode === 'strong_tun' ? 'dingtu-tun0' : null,
-                isElevated: v2Control.isElevated,
-                canRelaunchElevated: !v2Control.isElevated,
                 exitGeo: v2Control.envMode === 'own_network' ? null : v2Control.exitGeo,
               },
             };
-          }
-          if (op === 'proxy.elevation.status') {
-            return {
-              ok: true,
-              value: {
-                isElevated: v2Control.isElevated,
-                platform: 'windows',
-                method: 'fltmc',
-                tunInterface: 'dingtu-tun0',
-                canRelaunchElevated: !v2Control.isElevated,
-              },
-            };
-          }
-          if (op === 'proxy.tun.relaunchElevated') {
-            if (v2Control.uacAction === 'cancel') {
-              v2Control.envMode = 'safe_tunnel';
-              return { ok: true, value: { relaunching: false, cancelled: true, fallbackMode: 'safe_tunnel' } };
-            }
-            return { ok: true, value: { relaunching: true, cancelled: false } };
           }
           if (op === 'proxy.start') {
             if (v2Control.envMode === 'own_network') v2Control.envMode = 'safe_tunnel';
@@ -242,59 +309,38 @@ try {
           return { ok: true, value: { state: v2Control.proxyState, host: '127.0.0.1', port: 17899, lastExit: null } };
         },
       },
+      portal: {
+        open: async target => {
+          v2Control.portalOpenCalls.push(target);
+          return { ok: true, value: { target, opened: true } };
+        },
+      },
       browser: {
-        fingerprintCheck: async (appId, instanceId) => ({
-          ok: true,
-          value: {
-            checkedAt: '2026-11-22T00:00:00.000Z',
-            mode: v2Control.envMode,
-            tunInterface: v2Control.envMode === 'strong_tun' ? 'dingtu-tun0' : null,
-            tunInterfaceActive: v2Control.envMode === 'strong_tun',
-            proxyReady: true,
-            networkIsolationMode: v2Control.envMode === 'strong_tun'
-              ? 'dingtu-tun0 内核级按进程接管 + 127.0.0.1:17899 代理 + 远端 DoH + QUIC 阻断'
-              : (v2Control.envMode === 'own_network'
-                ? '自有网络（系统直连）'
-                : '127.0.0.1:17899 专属代理沙箱 + 远端 DNS 锁定（应用层）'),
-            remoteDnsLocked: true,
-            localPortScanGuard: true,
-            chineseFontGuard: true,
-            chineseFontMaskedVerified: true,
-            geolocation: { latitude: 34.052211, longitude: -118.243705, accuracy: 35, cityLabel: 'Los Angeles' },
-            exitIp: '203.0.113.88',
-            countryCode: 'US',
-            colo: 'LAX',
-            expectedGeo: { countryCode: 'US', timezone: 'America/Los_Angeles', locale: 'en-US' },
-            observedTimezone: 'America/Los_Angeles',
-            observedLocale: 'en-US',
-            observedLanguages: ['en-US', 'en'],
-            webrtcPolicy: 'disable_non_proxied_udp',
-            clientHints: {
-              secChUa: '"Not/A)Brand";v="24", "Chromium";v="137", "Google Chrome";v="137"',
-              platform: 'Windows',
-              mobile: '?0',
-              fullVersion: '137.0.0.0',
-            },
-            hardwareFingerprint: {
-              slotKey: `${appId || 'metamuse'}:${instanceId || 'main'}`,
-              slotSeedId: 'a1b2c3d4e5f6',
-              gpuSummary: 'NVIDIA RTX 4060',
-              hardwareConcurrency: 12,
-              deviceMemory: 16,
-              canvasSeed: 'c1d2e3f4',
-              audioSeed: 'a9b8c7d6',
-              webdriver: false,
-            },
-            userAgent: 'Mozilla/5.0 Chromium',
-            cleanChromeUa: true,
-            allGreen: true
-          }
-        }),
-        open: async (appId, instanceId) => {
+        open: async (appId, instanceId, options) => {
+          const effectiveEngine = options?.engine || v2Control.webContainerEngine || 'electron';
+          v2Control.browserOpenCalls.push({ appId, instanceId, options: options || null, engine: effectiveEngine });
           if (!v2Control.openBrowsers.some(b => b.appId === appId && b.instanceId === instanceId)) {
-            v2Control.openBrowsers.push({ appId, name: appId === 'metamuse' ? 'Meta Muse' : appId, instanceId, appShell: true, mode: v2Control.envMode, status: 'opened' });
+            v2Control.openBrowsers.push({
+              appId,
+              name: appId === 'metamuse' ? 'Meta Muse' : appId,
+              instanceId,
+              appShell: true,
+              engine: effectiveEngine,
+              ...(effectiveEngine === 'chrome_app' ? { browser: 'chrome' } : {}),
+              mode: v2Control.envMode,
+              status: 'opened',
+            });
           }
-          return { ok: true, value: { appId, instanceId, status: 'opened' } };
+          return {
+            ok: true,
+            value: {
+              appId,
+              instanceId,
+              engine: effectiveEngine,
+              ...(effectiveEngine === 'chrome_app' ? { browser: 'chrome' } : {}),
+              status: 'opened',
+            },
+          };
         },
         list: async () => ({ ok: true, value: { instances: [...v2Control.openBrowsers] } }),
         close: async (appId, instanceId) => {
@@ -535,11 +581,14 @@ try {
             return { ok: true, value: { tasks: [...v2Control.wakeupTasks], history: [...v2Control.wakeupHistory] } };
           }
           if (op === 'accounts.settingsGet') {
-            return { ok: true, value: { autoRefreshMinutes: v2Control.autoRefreshMinutes } };
+            return { ok: true, value: { autoRefreshMinutes: v2Control.autoRefreshMinutes, webContainerEngine: v2Control.webContainerEngine } };
           }
           if (op === 'accounts.settingsUpdate') {
             if (Number.isFinite(args.autoRefreshMinutes)) v2Control.autoRefreshMinutes = Number(args.autoRefreshMinutes);
-            return { ok: true, value: { autoRefreshMinutes: v2Control.autoRefreshMinutes } };
+            if (args.webContainerEngine === 'electron' || args.webContainerEngine === 'chrome_app') {
+              v2Control.webContainerEngine = args.webContainerEngine;
+            }
+            return { ok: true, value: { autoRefreshMinutes: v2Control.autoRefreshMinutes, webContainerEngine: v2Control.webContainerEngine } };
           }
           if (op === 'accounts.totpMigrationPayload') {
             const entries = (v2Control.totpSaved || []).map(x => ({ name: x.name || 'Saved 2FA', issuer: x.issuer || 'Dingtu', secret: 'JBSWY3DPEHPK3PXP', digits: 6, period: 30 }));
@@ -709,42 +758,18 @@ try {
   await page.locator('#browser-instance-form [type="submit"]').click();
   await page.waitForFunction(() => !document.getElementById('browser-instance-dialog')?.open);
   assert.ok(await page.evaluate(() => window.v2Control.openBrowsers.some(b => b.appId === 'claude' && b.instanceId === 'claude-work')));
-  await page.locator('[data-action="fingerprint-check"]').first().click();
-  await page.waitForFunction(() => document.body.innerText.includes('203.0.113.88')
-    && document.body.innerText.includes('America/Los_Angeles')
-    && document.body.innerText.includes('指纹自检通过')
-    && document.body.innerText.includes('Seed #a1b2c3d4e5f6')
-    && document.body.innerText.includes('Google Chrome')
-    && document.body.innerText.includes('已拦截本机/内网端口扫描')
-    && document.body.innerText.includes('已掩蔽中文 Windows 系统字体')
-    && document.body.innerText.includes('127.0.0.1:17899 专属代理沙箱 + 远端 DNS 锁定（应用层）'));
   assert.doesNotMatch(await page.locator('#main-content').innerText(), /防风控沙箱|socks5h|按进程 TUN|与 7890|中转站/);
   assert.equal(await page.locator('.safe-env-card').count(), 0);
-  assertionsPassed += 4;
+  assertionsPassed += 3;
 
-  // 4. Go to 我的 -> verify .safe-env-card is REMOVED and no internal sandbox/relay jargon leaks, verify 3-state strong_tun UAC fallback + elevated strong_tun + own_network
+  // 4. Go to 我的 -> verify .safe-env-card is REMOVED and no internal sandbox/relay jargon leaks, verify 2-state mode switching + own_network modal guard
   await page.locator('.rail-navigation [data-page="settings"]').click();
   assert.equal(await page.locator('.safe-env-card').count(), 0, 'Internal safe-env sandbox card must be hidden from settings UI');
   assert.doesNotMatch(await page.locator('#main-content').innerText(), /防风控沙箱|socks5h|按进程 TUN|与 7890|中转站/);
-  assert.equal(await page.locator('[data-env-mode]').count(), 3);
+  assert.equal(await page.locator('[data-env-mode]').count(), 2);
 
-  // Non-elevated strong_tun attempt shows UAC banner and UAC cancel cleanly keeps safe_tunnel
-  await page.locator('[data-env-mode="strong_tun"]').click();
-  await page.waitForSelector('[data-action="relaunch-elevated-tun"]', { timeout: 3000 });
-  assert.doesNotMatch(await page.locator('#main-content').innerText(), /防风控沙箱|socks5h|按进程 TUN|与 7890|中转站/);
-  await page.locator('[data-action="relaunch-elevated-tun"]').click();
-  await page.waitForFunction(() => document.querySelector('[data-env-mode="safe_tunnel"]')?.getAttribute('aria-pressed') === 'true'
-    && !document.querySelector('[data-action="relaunch-elevated-tun"]'));
-
-  // Elevated strong_tun switch + reconnect + fingerprint verification shows dingtu-tun0
-  await page.evaluate(() => { window.v2Control.isElevated = true; });
-  await page.locator('[data-env-mode="strong_tun"]').click();
-  await page.waitForFunction(() => document.querySelector('[data-env-mode="strong_tun"]')?.getAttribute('aria-pressed') === 'true');
-  assert.doesNotMatch(await page.locator('#main-content').innerText(), /防风控沙箱|socks5h|按进程 TUN|与 7890|中转站/);
   await page.locator('#dock-connect').click();
   await page.waitForFunction(() => document.getElementById('dock-connect').dataset.status === 'connected');
-  await page.locator('[data-action="fingerprint-check"]').first().click();
-  await page.waitForFunction(() => document.body.innerText.includes('dingtu-tun0 内核级按进程接管 + 127.0.0.1:17899 代理 + 远端 DoH + QUIC 阻断'));
 
   // Clicking 自有网络 must open risk confirmation dialog first; cancelling preserves current mode & connection!
   await page.locator('[data-env-mode="own_network"]').click();
@@ -760,7 +785,7 @@ try {
   );
   await page.locator('#own-network-confirm-dialog [data-action="cancel-own-network-switch"]').click();
   await page.waitForFunction(() => !document.getElementById('own-network-confirm-dialog')?.open);
-  assert.equal(await page.locator('[data-env-mode="strong_tun"]').getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.locator('[data-env-mode="safe_tunnel"]').getAttribute('aria-pressed'), 'true');
   assert.equal(await page.locator('#dock-connect').getAttribute('data-status'), 'connected');
 
   // Clicking 自有网络 again and explicitly confirming switches mode & disconnects tunnel
@@ -771,7 +796,7 @@ try {
     && document.getElementById('dock-connect').dataset.status === 'disconnected'
     && document.querySelector('[data-env-mode="own_network"]')?.getAttribute('aria-pressed') === 'true');
   assert.equal(await page.locator('[data-toggle-acceleration]').getAttribute('aria-checked'), 'true');
-  assertionsPassed += 13;
+  assertionsPassed += 10;
 
   // 5. Upgrade to Enterprise -> adds 2nd Claude Code account & executes one-click account switch + silent background relay + multi-open Meta Muse!
   await page.evaluate(async () => {
@@ -946,20 +971,8 @@ try {
   assert.equal(await page.locator('.subapp-switcher .subapp-btn').count(), 3);
   await page.locator('.subapp-switcher [data-select-workspace-platform="claude"]').click();
   await page.waitForFunction(() => document.querySelector('.app-workspace-header h1')?.textContent === 'Claude Web');
-  await page.locator('.app-workspace-header-actions [data-action="fingerprint-check"]').click();
-  await page.waitForSelector('.fingerprint-mini-strip [data-action="toggle-fingerprint-collapse"]', { timeout: 5000 });
-  assert.equal(await page.locator('.fingerprint-mini-strip .fingerprint-grid').count(), 1);
-  await page.locator('.fingerprint-mini-strip [data-action="toggle-fingerprint-collapse"]').click();
-  await page.waitForFunction(() => document.querySelectorAll('.fingerprint-mini-strip .fingerprint-grid').length === 0);
-  await page.locator('.fingerprint-mini-strip [data-action="toggle-fingerprint-collapse"]').click();
-  await page.waitForFunction(() => document.querySelectorAll('.fingerprint-mini-strip .fingerprint-grid').length === 1);
   await page.locator('.subapp-switcher [data-select-workspace-platform="claude-desktop"]').click();
   await page.waitForFunction(() => document.querySelector('.app-workspace-header h1')?.textContent === 'Claude Desktop');
-  assert.equal(await page.locator('.fingerprint-mini-strip').count(), 0, 'Claude Web fingerprint strip must not remain stuck under Claude Desktop');
-  await page.locator('.subapp-switcher [data-select-workspace-platform="claude"]').click();
-  await page.waitForSelector('.fingerprint-mini-strip [data-action="dismiss-fingerprint-report"]', { timeout: 3000 });
-  await page.locator('.fingerprint-mini-strip [data-action="dismiss-fingerprint-report"]').click();
-  await page.waitForFunction(() => document.querySelectorAll('.fingerprint-mini-strip').length === 0);
   await page.locator('.subapp-switcher [data-select-workspace-platform="claude-code"]').click();
   await page.waitForFunction(() => document.querySelector('.app-workspace-header h1')?.textContent === 'Claude Code');
 
@@ -1216,6 +1229,229 @@ try {
   await page.waitForFunction(() => !document.getElementById('launch-promotion-dialog')?.open && !document.documentElement.classList.contains('splash-active'));
   assertionsPassed += 17;
 
+  // Verify v0.2.1 fluid widescreen expansion & 2~4 column adaptive layout across narrow / medium / wide / ultrawide viewports
+  await page.evaluate(async () => {
+    const existingAg = window.v2Control.accounts.filter(a => a.appId === 'antigravity');
+    const need = Math.max(0, 6 - existingAg.length);
+    for (let i = 1; i <= need; i++) {
+      window.v2Control.accounts.push({
+        id: `ag-layout-${i}`,
+        appId: 'antigravity',
+        label: `ag-layout-${i}@dingtu.test`,
+        email: `ag-layout-${i}@dingtu.test`,
+        plan: i % 2 === 0 ? 'PRO' : 'ULTRA',
+        source: 'oauth',
+        isActive: false,
+        status: 'ready',
+        quotaState: 'synced',
+        quotas: [
+          { id: 'gemini-5h', label: 'Gemini · 5h', remainingPct: 80 - i * 5, usedText: `${80 - i * 5}%`, resetAt: new Date(Date.now() + 3600_000).toISOString(), tone: 'high' },
+          { id: 'claude-5h', label: 'Claude · 5h', remainingPct: 65, usedText: '65%', resetAt: new Date(Date.now() + 7200_000).toISOString(), tone: 'high' },
+        ],
+      });
+    }
+    await syncDesktopWorkbench();
+  });
+
+  const measureGrid = async (gridSelector, itemSelector) => page.evaluate(({ gs, is }) => {
+    const grid = document.querySelector(gs);
+    if (!grid) return null;
+    const cs = getComputedStyle(grid);
+    const trackCount = cs.gridTemplateColumns.trim().split(/\s+/).filter(Boolean).length;
+    const items = Array.from(grid.querySelectorAll(is));
+    const distinctCols = new Set(items.map(el => Math.round(el.getBoundingClientRect().left))).size;
+    const mainEl = document.getElementById('main-content');
+    const mainWidth = mainEl ? Math.round(mainEl.getBoundingClientRect().width) : 0;
+    const maxItemRight = items.reduce((m, el) => Math.max(m, el.getBoundingClientRect().right), 0);
+    return {
+      trackCount,
+      distinctCols,
+      itemCount: items.length,
+      mainWidth,
+      innerWidth: window.innerWidth,
+      scrollWidth: document.documentElement.scrollWidth,
+      noOverflow: document.documentElement.scrollWidth <= window.innerWidth,
+      withinViewport: maxItemRight <= window.innerWidth + 1,
+    };
+  }, { gs: gridSelector, is: itemSelector });
+
+  const responsiveTiers = [
+    { name: 'narrow-1024', width: 1024, height: 860, expectedCols: 2, minMainWidth: 780 },
+    { name: 'narrow-1180', width: 1180, height: 860, expectedCols: 2, minMainWidth: 880 },
+    { name: 'medium-1280', width: 1280, height: 860, expectedCols: 3, minMainWidth: 980 },
+    { name: 'medium-1360', width: 1360, height: 920, expectedCols: 3, minMainWidth: 1060 },
+    { name: 'wide-1600', width: 1600, height: 960, expectedCols: 4, minMainWidth: 1300 },
+    { name: 'fullscreen-1920', width: 1920, height: 1080, expectedCols: 4, minMainWidth: 1600 },
+    { name: 'ultrawide-2560', width: 2560, height: 1440, expectedCols: 4, minMainWidth: 1750 },
+  ];
+
+  // Check Antigravity account-grid & version pill
+  await page.locator('#pinned-app-rail [data-open-workspace="antigravity"]').click();
+  await page.waitForSelector('.account-grid .account-card', { timeout: 5000 });
+  assert.match(await page.locator('.cockpit-version-pill').innerText(), /v0\.2\.2/);
+  assertionsPassed += 1;
+
+  for (const tier of responsiveTiers) {
+    await page.setViewportSize({ width: tier.width, height: tier.height });
+    const m = await measureGrid('.account-grid', '.account-card');
+    assert.ok(m && m.itemCount >= 4, `${tier.name}: account-grid must render >= 4 cards`);
+    assert.equal(m.trackCount, tier.expectedCols, `${tier.name}: account-grid tracks should be ${tier.expectedCols}, got ${m.trackCount}`);
+    assert.equal(m.distinctCols, tier.expectedCols, `${tier.name}: account-grid visual columns should be ${tier.expectedCols}, got ${m.distinctCols}`);
+    assert.ok(m.mainWidth >= tier.minMainWidth, `${tier.name}: mainWidth ${m.mainWidth} < ${tier.minMainWidth}`);
+    assert.equal(m.noOverflow, true, `${tier.name}: account-grid caused horizontal overflow (${m.scrollWidth} > ${m.innerWidth})`);
+    assert.equal(m.withinViewport, true, `${tier.name}: account-grid card clipped beyond viewport`);
+  }
+
+  // Check Cockpit overview grid (.cockpit-overview-grid) across 2 / 3 / 4 column tiers
+  await page.locator('[data-action="back-overview"]').click();
+  await page.waitForSelector('.cockpit-overview-grid .platform-card', { timeout: 5000 });
+  for (const tier of [responsiveTiers[0], responsiveTiers[3], responsiveTiers[5], responsiveTiers[6]]) {
+    await page.setViewportSize({ width: tier.width, height: tier.height });
+    const m = await measureGrid('.cockpit-overview-grid', '.platform-card');
+    assert.ok(m && m.itemCount >= 4, `${tier.name}: overview grid must render >= 4 cards`);
+    assert.equal(m.trackCount, tier.expectedCols, `${tier.name}: overview tracks should be ${tier.expectedCols}, got ${m.trackCount}`);
+    assert.equal(m.distinctCols, tier.expectedCols, `${tier.name}: overview visual columns should be ${tier.expectedCols}, got ${m.distinctCols}`);
+    assert.equal(m.noOverflow, true, `${tier.name}: overview caused horizontal overflow (${m.scrollWidth} > ${m.innerWidth})`);
+  }
+
+  // Check App Plaza grid (.plaza-grid) across 2 / 3 / 4 column tiers (strictly capped at 4, never 5+)
+  await page.locator('.rail-navigation [data-action="toggle-app-library"]').click();
+  await page.waitForSelector('#app-library .plaza-grid .plaza-card', { timeout: 5000 });
+  for (const tier of [responsiveTiers[0], responsiveTiers[3], responsiveTiers[5], responsiveTiers[6]]) {
+    await page.setViewportSize({ width: tier.width, height: tier.height });
+    const m = await measureGrid('#app-library .plaza-grid', '.plaza-card');
+    assert.ok(m && m.itemCount >= 4, `${tier.name}: plaza grid must render >= 4 cards`);
+    assert.equal(m.trackCount, tier.expectedCols, `${tier.name}: plaza tracks should be ${tier.expectedCols}, got ${m.trackCount}`);
+    assert.equal(m.distinctCols, tier.expectedCols, `${tier.name}: plaza visual columns should be ${tier.expectedCols}, got ${m.distinctCols}`);
+    assert.equal(m.noOverflow, true, `${tier.name}: plaza caused horizontal overflow (${m.scrollWidth} > ${m.innerWidth})`);
+  }
+
+  // Check non-connection page (#settings) expands cleanly beyond old 948px cap at 1920px without overflow,
+  // AND verify redesigned 「我的」 Account Overview card (2-column layout, real entitlement metrics, zero duplicate 账号详情)
+  // AND Web Container default engine toggle + Chrome/Edge App one-click launcher.
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  await page.locator('.rail-navigation [data-page="settings"]').click();
+  await page.waitForSelector('.settings-section', { timeout: 5000 });
+  await page.waitForSelector('.auth-account .account-overview-grid', { timeout: 5000 });
+  const settingsMetrics = await page.evaluate(() => {
+    const mainEl = document.getElementById('main-content');
+    const card = document.querySelector('.auth-account');
+    const grid = document.querySelector('.account-overview-grid');
+    const leftCol = grid?.querySelector('.account-overview-left');
+    const rightCol = grid?.querySelector('.account-entitlement-highlight');
+    const leftRect = leftCol?.getBoundingClientRect();
+    const rightRect = rightCol?.getBoundingClientRect();
+    const metricCards = rightCol ? rightCol.querySelectorAll('.account-metric-card').length : 0;
+    const copyBtns = card ? card.querySelectorAll('[data-action="copy-account-field"]').length : 0;
+    const rechargeBtn = rightCol?.querySelector('.account-highlight-actions .account-recharge-cta[data-action="open-portal-recharge"]');
+    const refreshCta = rightCol?.querySelector('.account-highlight-actions .account-highlight-cta[data-action="refresh-overview"]');
+    const rechargeBg = rechargeBtn ? getComputedStyle(rechargeBtn).backgroundImage : '';
+    const trafficCard = rightCol?.querySelector('.account-metric-card[data-metric="remaining-traffic"]');
+    const dupToggleCount = document.querySelectorAll('.account-details-toggle, [data-action="toggle-account-details"]').length;
+    const text = card ? card.innerText : '';
+    return {
+      mainWidth: mainEl ? Math.round(mainEl.getBoundingClientRect().width) : 0,
+      noOverflow: document.documentElement.scrollWidth <= window.innerWidth,
+      aboutVersion: document.body.innerText.includes('v0.2.2'),
+      hasTwoColumnsSideBySide: Boolean(leftRect && rightRect && rightRect.left > leftRect.left + 100 && Math.abs(leftRect.top - rightRect.top) < 40),
+      metricCards,
+      copyBtns,
+      hasRechargeBtn: Boolean(rechargeBtn && refreshCta && rechargeBtn.innerText.includes('立即充值')),
+      rechargeOrangeGradient: /249,\s*115,\s*22/.test(rechargeBg) && /234,\s*88,\s*12/.test(rechargeBg),
+      dupToggleCount,
+      hasHeaderTitle: text.includes('账户概览'),
+      hasEntitlementTitle: text.includes('流量与权益概览'),
+      trafficLabel: trafficCard?.querySelector('span')?.innerText?.trim() || '',
+      trafficValue: trafficCard?.querySelector('.account-metric-value')?.innerText?.trim() || '',
+      trafficSub: trafficCard?.querySelector('.account-metric-sub')?.innerText?.trim() || '',
+      hasNoDupDetailText: !text.includes('账号详情'),
+      defaultEngineElectron: document.querySelector('[data-web-container-engine="electron"]')?.getAttribute('aria-pressed') === 'true',
+      chromeEngineUnselected: document.querySelector('[data-web-container-engine="chrome_app"]')?.getAttribute('aria-pressed') === 'false',
+    };
+  });
+  assert.ok(settingsMetrics.mainWidth >= 1600, `settings mainWidth ${settingsMetrics.mainWidth} should exceed 1600 at 1920px`);
+  assert.equal(settingsMetrics.noOverflow, true);
+  assert.equal(settingsMetrics.aboutVersion, true);
+  assert.equal(settingsMetrics.hasTwoColumnsSideBySide, true, 'Account overview card must render 2 side-by-side columns on desktop');
+  assert.equal(settingsMetrics.metricCards, 2);
+  assert.equal(settingsMetrics.copyBtns, 2);
+  assert.equal(settingsMetrics.hasRechargeBtn, true, 'Entitlement card must display orange 立即充值 CTA next to refresh CTA');
+  assert.equal(settingsMetrics.rechargeOrangeGradient, true, 'Recharge CTA must use warm orange gradient');
+  assert.equal(settingsMetrics.dupToggleCount, 0);
+  assert.equal(settingsMetrics.hasHeaderTitle, true);
+  assert.equal(settingsMetrics.hasEntitlementTitle, true);
+  assert.equal(settingsMetrics.trafficLabel, '剩余流量');
+  assert.equal(settingsMetrics.trafficValue, '87.5 GiB');
+  assert.equal(settingsMetrics.trafficSub, '已用 12.5 GiB / 总额 100 GiB');
+  assert.equal(settingsMetrics.hasNoDupDetailText, true);
+  assert.equal(settingsMetrics.defaultEngineElectron, true, 'Default Web container engine must be Electron (Option 2)');
+  assert.equal(settingsMetrics.chromeEngineUnselected, true);
+
+  // Verify v1.29 backward compatibility & edge states on the remaining traffic metric card:
+  // (a) Legacy 4-field entitlement (pre-073): falls back to limit with honest 实时计量同步中 subline
+  await page.evaluate(() => { window.v2Control.trafficScenario = 'legacy_unmetered'; });
+  await page.locator('.account-highlight-cta[data-action="refresh-overview"]').click();
+  await page.waitForFunction(() => document.querySelector('[data-metric="remaining-traffic"] .account-metric-sub')?.innerText?.includes('实时计量同步中'), { timeout: 4000 });
+  const legacyTraffic = await page.evaluate(() => ({
+    val: document.querySelector('[data-metric="remaining-traffic"] .account-metric-value')?.innerText?.trim(),
+    sub: document.querySelector('[data-metric="remaining-traffic"] .account-metric-sub')?.innerText?.trim(),
+  }));
+  assert.equal(legacyTraffic.val, '100 GiB');
+  assert.equal(legacyTraffic.sub, '实时计量同步中');
+
+  // (b) Unsubscribed / status: 'unknown': renders — and 未开通 (never 0)
+  await page.evaluate(() => { window.v2Control.trafficScenario = 'unsubscribed'; });
+  await page.locator('.account-highlight-cta[data-action="refresh-overview"]').click();
+  await page.waitForFunction(() => document.querySelector('[data-metric="remaining-traffic"] .account-metric-sub')?.innerText?.includes('未开通'), { timeout: 4000 });
+  const unsubTraffic = await page.evaluate(() => ({
+    val: document.querySelector('[data-metric="remaining-traffic"] .account-metric-value')?.innerText?.trim(),
+    sub: document.querySelector('[data-metric="remaining-traffic"] .account-metric-sub')?.innerText?.trim(),
+  }));
+  assert.equal(unsubTraffic.val, '—');
+  assert.equal(unsubTraffic.sub, '未开通');
+
+  // (c) Lifetime period + MiB adaptive display: renders 512 MiB, 已用 512 MiB / 总额 1 GiB, and 到期前有效
+  await page.evaluate(() => { window.v2Control.trafficScenario = 'lifetime'; });
+  await page.locator('.account-highlight-cta[data-action="refresh-overview"]').click();
+  await page.waitForFunction(() => document.querySelector('[data-metric="remaining-traffic"] .account-metric-value')?.innerText?.includes('512 MiB'), { timeout: 4000 });
+  const lifetimeTraffic = await page.evaluate(() => ({
+    val: document.querySelector('[data-metric="remaining-traffic"] .account-metric-value')?.innerText?.trim(),
+    sub: document.querySelector('[data-metric="remaining-traffic"] .account-metric-sub')?.innerText?.trim(),
+    cardText: document.querySelector('.account-entitlement-highlight')?.innerText || '',
+  }));
+  assert.equal(lifetimeTraffic.val, '512 MiB');
+  assert.equal(lifetimeTraffic.sub, '已用 512 MiB / 总额 1 GiB');
+  assert.equal(lifetimeTraffic.cardText.includes('到期前有效'), true);
+
+  // Restore metered state
+  await page.evaluate(() => { window.v2Control.trafficScenario = 'metered'; });
+  await page.locator('.account-highlight-cta[data-action="refresh-overview"]').click();
+  await page.waitForFunction(() => document.querySelector('[data-metric="remaining-traffic"] .account-metric-value')?.innerText?.includes('87.5 GiB'), { timeout: 4000 });
+
+  // Clicking orange 立即充值 button invokes allowlisted NoyaDesktop.portal.open('recharge')
+  await page.locator('.account-recharge-cta[data-action="open-portal-recharge"]').click();
+  await page.waitForFunction(() => window.v2Control.portalOpenCalls.includes('recharge'), { timeout: 3000 });
+
+  // Switch Web container default engine to chrome_app and back to electron
+  await page.locator('[data-web-container-engine="chrome_app"]').click();
+  await page.waitForFunction(() => window.v2Control.webContainerEngine === 'chrome_app', { timeout: 3000 });
+  await page.locator('[data-web-container-engine="electron"]').click();
+  await page.waitForFunction(() => window.v2Control.webContainerEngine === 'electron', { timeout: 3000 });
+
+  // Open Meta Muse web container workspace, connect safe tunnel if needed, and trigger one-click 「用隔离 Chrome/Edge 打开（支持 Google 登录）」
+  await page.setViewportSize({ width: 1360, height: 920 });
+  if (await page.locator('#dock-connect').getAttribute('data-status') !== 'connected') {
+    await page.locator('#dock-connect').click();
+    await page.waitForFunction(() => document.getElementById('dock-connect')?.dataset.status === 'connected', { timeout: 5000 });
+  }
+  await page.locator('#pinned-app-rail [data-open-workspace="metamuse"]').click();
+  await page.waitForSelector('[data-action="launch-chrome-app"][data-app-id="metamuse"]:not(.is-disabled)', { timeout: 5000 });
+  const chromeBtnText = await page.locator('[data-action="launch-chrome-app"][data-app-id="metamuse"]').first().innerText();
+  assert.match(chromeBtnText, /用隔离 Chrome\/Edge 打开/);
+  await page.locator('[data-action="launch-chrome-app"][data-app-id="metamuse"]').first().click();
+  await page.waitForFunction(() => window.v2Control.browserOpenCalls.some(c => c.appId === 'metamuse' && c.options?.engine === 'chrome_app'), { timeout: 4000 });
+  assertionsPassed += 37;
+
   assert.deepEqual(pageErrors, []);
   await ctx.close();
 
@@ -1231,6 +1467,7 @@ try {
       agent: { invoke: async () => ({ ok: false, error: { code: 'AUTH_REQUIRED', status: 401 } }) },
       telemetry: { invoke: async () => ({ ok: false, error: { code: 'AUTH_REQUIRED', status: 401 } }) },
       tickets: { invoke: async () => ({ ok: false, error: { code: 'AUTH_REQUIRED', status: 401 } }) },
+      portal: { open: async target => ({ ok: true, value: { target, opened: true } }) },
       browser: {
         open: async () => ({ ok: false, error: { code: 'AUTH_REQUIRED', status: 401 } }),
         list: async () => ({ ok: false, error: { code: 'AUTH_REQUIRED', status: 401 } }),

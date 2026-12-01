@@ -23,7 +23,8 @@ function dedupePaths(candidates) {
 }
 
 /**
- * Locate a system Chromium browser (Chrome first, then Edge) for RFC 8252 OAuth.
+ * Locate a signed system Chromium browser (Chrome first, then Edge) for RFC 8252 OAuth.
+ * Never spawns Electron/WebView or attaches CDP remote debugging.
  */
 export function findSystemChromiumBrowser({
   platform = process.platform,
@@ -50,9 +51,9 @@ export function findSystemChromiumBrowser({
   } else if (platform === 'darwin') {
     candidates.push(
       { browser: 'chrome', executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' },
-      ...(homedir ? [{ browser: 'chrome', executablePath: path.posix.join(homedir, 'Applications', 'Google Chrome.app', 'Contents/MacOS/Google Chrome') }] : []),
+      ...(homedir ? [{ browser: 'chrome', executablePath: path.posix.join(homedir, 'Applications', 'Google Chrome.app', 'Contents', 'MacOS', 'Google Chrome') }] : []),
       { browser: 'edge', executablePath: '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge' },
-      ...(homedir ? [{ browser: 'edge', executablePath: path.posix.join(homedir, 'Applications', 'Microsoft Edge.app', 'Contents/MacOS/Microsoft Edge') }] : []),
+      ...(homedir ? [{ browser: 'edge', executablePath: path.posix.join(homedir, 'Applications', 'Microsoft Edge.app', 'Contents', 'MacOS', 'Microsoft Edge') }] : []),
     );
   } else {
     candidates.push(
@@ -76,13 +77,15 @@ export function findSystemChromiumBrowser({
 }
 
 /**
- * Build basic external Chrome/Edge launch arguments for RFC 8252 OAuth connectivity.
+ * Build isolated external Chrome/Edge launch arguments and environment for RFC 8252 OAuth.
+ * Guarantees zero CDP / automation flags and strict HTTPS URL allowlisting.
  */
 export function buildExternalOAuthLaunchSpec({
   url,
   userDataDir,
   environmentMode = 'safe_tunnel',
   proxyReady = false,
+  exitGeo = null,
   baseEnv = process.env,
 } = {}) {
   if (!isAllowedAuthNavigation(url, [])) {
@@ -93,6 +96,7 @@ export function buildExternalOAuthLaunchSpec({
   }
 
   const proxied = isTunnelEnvironmentMode(environmentMode) && proxyReady === true;
+
   const args = [
     `--user-data-dir=${userDataDir}`,
     '--no-first-run',
@@ -118,6 +122,55 @@ export function buildExternalOAuthLaunchSpec({
     args: Object.freeze(args),
     env,
     proxied,
+    geo: null,
+  });
+}
+
+/**
+ * Build isolated system Chrome/Edge App-Mode launch specification (`--app=<officialUrl>`)
+ * backed by a persistent user-account-level profile directory.
+ * Zero CDP / remote-debugging flags — genuine signed browser binary supporting Google OAuth & Passkeys.
+ */
+export function buildIsolatedChromeAppLaunchSpec({
+  url,
+  userDataDir,
+  environmentMode = 'safe_tunnel',
+  proxyReady = false,
+  exitGeo = null,
+  baseEnv = process.env,
+} = {}) {
+  if (!isAllowedAuthNavigation(url, [])) {
+    throw fail('BROWSER_URL_NOT_ALLOWED', '该隔离应用地址不被允许。');
+  }
+  if (typeof userDataDir !== 'string' || !userDataDir.trim() || /[\u0000\r\n]/.test(userDataDir)) {
+    throw fail('BROWSER_OPEN_FAILED', '隔离应用配置目录无效。');
+  }
+
+  const proxied = isTunnelEnvironmentMode(environmentMode) && proxyReady === true;
+
+  const args = [
+    `--app=${url.trim()}`,
+    `--user-data-dir=${userDataDir}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-sync',
+  ];
+
+  if (proxied) {
+    args.push(
+      '--proxy-server=http://127.0.0.1:17899',
+      '--proxy-bypass-list=<-loopback>',
+    );
+  }
+
+  const env = { ...(baseEnv || {}) };
+  delete env.ELECTRON_RUN_AS_NODE;
+
+  return Object.freeze({
+    args: Object.freeze(args),
+    env,
+    proxied,
+    geo: null,
   });
 }
 
@@ -134,9 +187,15 @@ async function removeTempDirWithRetry(fsApi, dirPath, { attempts = 5, retryDelay
   }
 }
 
+/**
+ * Launch third-party OAuth authorization in an isolated ephemeral system Chrome/Edge profile
+ * (RFC 8252 native-app best practice), avoiding Electron WebView / CDP detection and unsigned-binary
+ * Windows Hello conditional Passkey prompts. Falls back to openExternalFallback when unavailable.
+ */
 export function createExternalOAuthBrowser({
   environmentModeProvider = () => 'safe_tunnel',
   proxyReadyProvider = () => false,
+  exitGeoProvider = () => null,
   openExternalFallback = null,
   spawn = defaultSpawn,
   fs = fsPromises,
@@ -187,6 +246,9 @@ export function createExternalOAuthBrowser({
         userDataDir,
         environmentMode: environmentModeProvider(),
         proxyReady: proxyReadyProvider() === true,
+        exitGeo: (() => {
+          try { return exitGeoProvider(); } catch { return null; }
+        })(),
         baseEnv: env,
       });
     } catch (error) {
@@ -204,7 +266,7 @@ export function createExternalOAuthBrowser({
       });
     } catch {
       await removeTempDirWithRetry(fs, userDataDir, { attempts: 2, retryDelayMs: cleanupRetryDelayMs });
-      throw fail('AUTH_BROWSER_OPEN_FAILED', '无法启动外部授权浏览器，请复制授权链接手动打开。');
+      throw fail('AUTH_BROWSER_OPEN_FAILED', '无法启动外部隔离授权浏览器，请复制授权链接手动打开。');
     }
 
     let closedByCaller = false;
@@ -249,6 +311,7 @@ export function createExternalOAuthBrowser({
       exited = true;
       const aliveMs = Date.now() - startedAt;
       if (!closedByCaller && aliveMs >= 400 && typeof onClosed === 'function') {
+        // Delay slightly so a loopback callback received milliseconds before window close wins cleanly.
         closeNotifyTimer = setTimeout(() => {
           closeNotifyTimer = null;
           if (!closedByCaller) {

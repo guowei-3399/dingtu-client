@@ -362,24 +362,42 @@ function decodeJwtPayloadSafe(token) {
   }
 }
 
-export async function httpRequestWithProxy({
-  url,
-  method = 'GET',
-  headers = {},
-  body = null,
-  proxyUrl = null,
-  timeoutMs = 8_000,
-  fetchImpl = globalThis.fetch,
-}) {
-  const upperMethod = String(method || 'GET').toUpperCase();
-  const payload = body === null || body === undefined
-    ? null
-    : (typeof body === 'string' || Buffer.isBuffer(body)
-      ? body
-      : body instanceof URLSearchParams
-        ? body.toString()
-        : JSON.stringify(body));
+function isRetryableHttpRequest(url, upperMethod, payload, explicitRetryable) {
+  if (typeof explicitRetryable === 'boolean') return explicitRetryable;
+  if (upperMethod === 'GET' || upperMethod === 'HEAD') return true;
+  if (upperMethod === 'POST') {
+    const bodyStr = typeof payload === 'string'
+      ? payload
+      : (Buffer.isBuffer(payload) ? payload.toString('utf8') : '');
+    if (/(?:^|&)grant_type=refresh_token(?:&|$)/i.test(bodyStr) || /"grant_type"\s*:\s*"refresh_token"/i.test(bodyStr)) {
+      return true;
+    }
+    if (/(?:fetchAvailableModels|retrieveUserQuota|loadCodeAssist|\/usage\b|\/quota\b)/i.test(String(url || ''))) {
+      return true;
+    }
+  }
+  return false;
+}
 
+export function isTransientNetworkError(err) {
+  if (!err) return false;
+  const code = String(err.code || err.cause?.code || '').toUpperCase();
+  if (['ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'ECONNABORTED', 'ERR_SOCKET_CLOSED', 'UND_ERR_SOCKET'].includes(code)) {
+    return true;
+  }
+  const msg = `${err.message || ''} ${err.cause?.message || ''}`;
+  return /ECONNRESET|EPIPE|ETIMEDOUT|socket hang up|TLS socket disconnected|socket disconnected before secure TLS|Client network socket disconnected/i.test(msg);
+}
+
+async function httpRequestWithProxyOnce({
+  url,
+  upperMethod,
+  headers,
+  payload,
+  proxyUrl,
+  timeoutMs,
+  fetchImpl,
+}) {
   if (!proxyUrl) {
     let timer = null;
     const controller = new AbortController();
@@ -502,6 +520,55 @@ export async function httpRequestWithProxy({
     connectReq.on('error', finishErr);
     connectReq.end();
   });
+}
+
+export async function httpRequestWithProxy({
+  url,
+  method = 'GET',
+  headers = {},
+  body = null,
+  proxyUrl = null,
+  timeoutMs = 8_000,
+  fetchImpl = globalThis.fetch,
+  retryable = undefined,
+  retryDelaysMs = [300, 800],
+}) {
+  const upperMethod = String(method || 'GET').toUpperCase();
+  const payload = body === null || body === undefined
+    ? null
+    : (typeof body === 'string' || Buffer.isBuffer(body)
+      ? body
+      : body instanceof URLSearchParams
+        ? body.toString()
+        : JSON.stringify(body));
+
+  const allowRetry = isRetryableHttpRequest(url, upperMethod, payload, retryable);
+  const delays = allowRetry && Array.isArray(retryDelaysMs) ? retryDelaysMs.slice(0, 2) : [];
+
+  let lastError = null;
+  for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+    try {
+      return await httpRequestWithProxyOnce({
+        url,
+        upperMethod,
+        headers,
+        payload,
+        proxyUrl,
+        timeoutMs,
+        fetchImpl,
+      });
+    } catch (err) {
+      lastError = err;
+      if (attempt >= delays.length || !isTransientNetworkError(err)) {
+        throw err;
+      }
+      const delayMs = Math.max(0, Number(delays[attempt]) || 0);
+      if (delayMs > 0) {
+        await new Promise(resolve => setTimeout(resolve, delayMs));
+      }
+    }
+  }
+  throw lastError;
 }
 
 async function exchangeGoogleToken({

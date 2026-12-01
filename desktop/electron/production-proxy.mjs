@@ -1,5 +1,6 @@
-import { lookup } from 'node:dns/promises';
+import { Resolver, lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
+import { resolvePhysicalHostDns } from './safe-environment.mjs';
 
 const fail = (code, message) => Object.assign(new Error(message), { code });
 const allowedErrors = new Set([
@@ -21,19 +22,81 @@ const fatalRenewalErrors = new Set([
   'PROXY_CONTROL_FAILED',
 ]);
 
-async function defaultResolveHostIps(host) {
+/**
+ * Reject Clash / Dingtu Fake-IP (198.18.0.0/15), loopback, link-local, CGNAT, and RFC1918
+ * private addresses so host lookups never cache a fake or local IP for public domains.
+ */
+export function isSafeBootstrapHostIp(rawIp) {
+  if (typeof rawIp !== 'string') return false;
+  const clean = rawIp.trim().replace(/^\[|\]$/g, '').toLowerCase();
+  const fam = isIP(clean);
+  if (fam === 4) {
+    const parts = clean.split('.').map(Number);
+    if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127 || a >= 224) return false;
+    if (a === 100 && b >= 64 && b <= 127) return false;
+    if (a === 169 && b === 254) return false;
+    if (a === 172 && b >= 16 && b <= 31) return false;
+    if (a === 192 && b === 168) return false;
+    if (a === 198 && (b === 18 || b === 19)) return false;
+    return true;
+  }
+  if (fam === 6) {
+    if (clean === '::' || clean === '::1') return false;
+    if (clean.startsWith('::ffff:')) {
+      return isSafeBootstrapHostIp(clean.slice('::ffff:'.length));
+    }
+    if (/^fe[89ab][0-9a-f]:/i.test(clean)) return false;
+    if (/^f[cd][0-9a-f]{2}:/i.test(clean)) return false;
+    if (clean.startsWith('ff')) return false;
+    return true;
+  }
+  return false;
+}
+
+export async function defaultResolveHostIps(host, {
+  lookupImpl = lookup,
+  resolvePhysicalDns = () => resolvePhysicalHostDns(),
+  createResolver = () => new Resolver({ timeout: 4000, tries: 1 }),
+} = {}) {
   if (typeof host !== 'string' || !host.trim()) return [];
   const clean = host.trim().replace(/^\[|\]$/g, '');
   if (isIP(clean) !== 0) return [clean];
+  const pickPublic = list => [...new Set(
+    (Array.isArray(list) ? list : [])
+      .map(item => (typeof item === 'string' ? item : item?.address))
+      .filter(ip => isSafeBootstrapHostIp(ip)),
+  )].sort();
+
   try {
-    const v4 = await lookup(clean, { family: 4, all: true });
-    const addrs = v4.map(item => item?.address).filter(Boolean);
-    if (addrs.length > 0) return [...new Set(addrs)].sort();
+    const v4 = await lookupImpl(clean, { family: 4, all: true });
+    const safeV4 = pickPublic(v4);
+    if (safeV4.length > 0) return safeV4;
   } catch {}
+
   try {
-    const all = await lookup(clean, { all: true });
-    const addrs = all.map(item => item?.address).filter(Boolean);
-    if (addrs.length > 0) return [...new Set(addrs)].sort();
+    const physicalDns = typeof resolvePhysicalDns === 'function' ? resolvePhysicalDns() : resolvePhysicalHostDns();
+    if (typeof physicalDns === 'string' && physicalDns.trim()) {
+      const resolver = createResolver();
+      resolver.setServers([physicalDns.trim()]);
+      try {
+        const directV4 = await resolver.resolve4(clean);
+        const safeDirectV4 = pickPublic(directV4);
+        if (safeDirectV4.length > 0) return safeDirectV4;
+      } catch {}
+      try {
+        const directV6 = await resolver.resolve6(clean);
+        const safeDirectV6 = pickPublic(directV6);
+        if (safeDirectV6.length > 0) return safeDirectV6;
+      } catch {}
+    }
+  } catch {}
+
+  try {
+    const all = await lookupImpl(clean, { all: true });
+    const safeAll = pickPublic(all);
+    if (safeAll.length > 0) return safeAll;
   } catch {}
   return [];
 }
@@ -84,9 +147,11 @@ export function createProductionProxyController({
     if (!clean) return [];
     if (isIP(clean) !== 0) return [clean];
     try {
-      const resolved = await resolveHostIps(clean);
+      const resolved = resolveHostIps === defaultResolveHostIps
+        ? await defaultResolveHostIps(clean)
+        : await resolveHostIps(clean);
       if (Array.isArray(resolved) && resolved.length > 0) {
-        const canonical = [...new Set(resolved.filter(item => typeof item === 'string' && item.trim()))].sort();
+        const canonical = [...new Set(resolved.filter(item => typeof item === 'string' && isSafeBootstrapHostIp(item.trim())).map(item => item.trim()))].sort();
         if (canonical.length > 0) {
           cachedHostIps.set(clean, canonical);
           return canonical;

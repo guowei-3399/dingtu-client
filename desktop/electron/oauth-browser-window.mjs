@@ -4,7 +4,26 @@ import { buildWebSessionProfileScript, detectAuthorizedWebSession } from './oaut
 
 const DEFAULT_CHROME_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36';
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+const GOOGLE_AUTH_HOSTS = new Set([
+  'accounts.google.com',
+  'accounts.youtube.com',
+  'myaccount.google.com',
+  'oauth2.googleapis.com',
+  'gds.google.com',
+]);
 const fail = (code, message) => Object.assign(new Error(message), { code });
+
+export function isGoogleAuthUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return GOOGLE_AUTH_HOSTS.has(host) || host.endsWith('.accounts.google.com');
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Strip Electron/app tokens from the Chromium User-Agent so upstream IdPs
@@ -116,7 +135,14 @@ export function createInAppAuthBrowser({
     authSession.setPermissionCheckHandler?.(() => false);
     authSession.on?.('will-download', event => event.preventDefault());
     authSession.webRequest?.onBeforeRequest?.((details, callback) => {
-      callback({ cancel: isNonPublicLocalUrl(details.url, loopbackSet) });
+      const raw = typeof details?.url === 'string' ? details.url.trim() : '';
+      if (raw.startsWith('data:')) { callback({ cancel: false }); return; }
+      if (raw.startsWith('blob:')) {
+        const inner = raw.slice('blob:'.length);
+        callback({ cancel: !inner.startsWith('https://') || isNonPublicLocalUrl(inner, []) });
+        return;
+      }
+      callback({ cancel: isNonPublicLocalUrl(raw, loopbackSet) });
     });
 
     if (proxied) {

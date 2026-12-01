@@ -98,13 +98,30 @@ contextBridge.exposeInMainWorld('NoyaDesktop', Object.freeze({
       || !args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Invalid Noya desktop tickets operation');
     return ipcRenderer.invoke('noya:desktop', { ...args, operation });
   } }),
+  portal: Object.freeze({
+    open(target) {
+      if (typeof target !== 'string' || !['recharge', 'pricing', 'console'].includes(target)) {
+        throw new Error('Invalid Noya desktop portal target');
+      }
+      return ipcRenderer.invoke('noya:desktop', { operation: 'portal.open', target });
+    },
+  }),
   browser: Object.freeze({
     open(appId, instanceId, options) {
       if (!allowedBrowserApps.includes(appId) || typeof instanceId !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(instanceId)) throw new Error('Invalid browser instance');
       const payload = { operation: 'browser.open', appId, instanceId };
       if (options !== undefined) {
-        if (!options || typeof options !== 'object' || Array.isArray(options) || typeof options.appShell !== 'boolean') throw new Error('Invalid browser options');
-        payload.appShell = options.appShell;
+        if (!options || typeof options !== 'object' || Array.isArray(options)) throw new Error('Invalid browser options');
+        const optionKeys = Object.keys(options);
+        if (optionKeys.length === 0 || optionKeys.some(key => key !== 'appShell' && key !== 'engine')) throw new Error('Invalid browser options');
+        if (options.appShell !== undefined) {
+          if (typeof options.appShell !== 'boolean') throw new Error('Invalid browser options');
+          payload.appShell = options.appShell;
+        }
+        if (options.engine !== undefined) {
+          if (options.engine !== 'electron' && options.engine !== 'chrome_app') throw new Error('Invalid browser options');
+          payload.engine = options.engine;
+        }
       }
       return ipcRenderer.invoke('noya:desktop', payload);
     },

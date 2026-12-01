@@ -1,7 +1,11 @@
+import { spawn as defaultSpawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import path from 'node:path';
 import { isTunnelEnvironmentMode } from './environment-mode.mjs';
 import { buildCleanChromeUserAgent, isNonPublicLocalUrl } from './oauth-browser-window.mjs';
-import { buildWebSessionProfileScript, detectAuthorizedWebSession } from './oauth-account-flow.mjs';
+import { WEB_LOGIN_TARGETS, buildWebSessionProfileScript, detectAuthorizedWebSession } from './oauth-account-flow.mjs';
+import { buildIsolatedChromeAppLaunchSpec, findSystemChromiumBrowser } from './external-oauth-browser.mjs';
 
 export const BROWSER_APPLICATIONS = Object.freeze([
   { appId: 'claude', name: 'Claude', officialUrl: 'https://claude.com/' },
@@ -31,14 +35,22 @@ const safeHttps = raw => {
     return false;
   }
 };
-const safeResource = raw => {
+export const safeResource = raw => {
+  if (typeof raw !== 'string' || !raw.trim()) return false;
   try {
-    const url = new URL(raw);
-    return ['https:', 'wss:'].includes(url.protocol) && !url.username && !url.password && !isNonPublicLocalUrl(raw);
+    const trimmed = raw.trim();
+    const url = new URL(trimmed);
+    if (url.protocol === 'data:') return true;
+    if (url.protocol === 'blob:') {
+      const inner = trimmed.slice('blob:'.length);
+      return safeHttps(inner);
+    }
+    return ['https:', 'wss:'].includes(url.protocol) && !url.username && !url.password && !isNonPublicLocalUrl(trimmed);
   } catch {
     return false;
   }
 };
+const ALLOWED_BROWSER_ENGINES = new Set(['electron', 'chrome_app']);
 const safeTunnelProxyConfig = Object.freeze({ mode: 'fixed_servers', proxyRules: 'http://127.0.0.1:17899', proxyBypassRules: '<-loopback>' });
 const ownNetworkProxyConfig = Object.freeze({ mode: 'system' });
 
@@ -53,6 +65,12 @@ export function createIsolatedBrowserHost({
   isAuthenticated = () => false,
   isProxyReady = () => false,
   scopeProvider = () => null,
+  legacyScopesProvider = () => [],
+  slotCookieSeedProvider = null,
+  profileRootDir = null,
+  defaultEngineProvider = () => 'electron',
+  findChromium = findSystemChromiumBrowser,
+  spawnImpl = defaultSpawn,
   environmentModeProvider = () => 'safe_tunnel',
   onAuthorizedSession = null,
   loadTimeoutMs = 12_000,
@@ -62,6 +80,7 @@ export function createIsolatedBrowserHost({
     || typeof scopeProvider !== 'function' || typeof environmentModeProvider !== 'function'
     || !Number.isSafeInteger(loadTimeoutMs) || loadTimeoutMs < 50 || loadTimeoutMs > 120_000) throw fail('BROWSER_CONFIGURATION_INVALID', '隔离浏览器配置无效。');
   const records = new Map();
+  const chromeAppRecords = new Map();
   const downloadProtected = new WeakSet();
   let epoch = 0, currentScope = null, closeBarrier = Promise.resolve();
 
@@ -136,7 +155,7 @@ export function createIsolatedBrowserHost({
       downloadProtected.add(ses);
     }
     ses.webRequest.onBeforeRequest((details, callback) => {
-      callback({ cancel: !active(record) || isNonPublicLocalUrl(details.url) || !safeResource(details.url) });
+      callback({ cancel: !active(record) || !safeResource(details.url) });
     });
     const targetProxy = isTunnelEnvironmentMode(record.mode) ? safeTunnelProxyConfig : ownNetworkProxyConfig;
     return (async () => {
@@ -147,6 +166,99 @@ export function createIsolatedBrowserHost({
       assertActive(record);
     })();
   }
+  async function migrateOrSeedSessionCookies(ses, { appId, partitionSlot, scope, officialUrl }) {
+    if (typeof ses?.cookies?.get !== 'function' || typeof ses?.cookies?.set !== 'function') return false;
+    try {
+      const existing = await ses.cookies.get({});
+      if (detectAuthorizedWebSession({ appId, cookies: existing })) return false;
+
+      const targetOrigins = WEB_LOGIN_TARGETS[appId]?.origins || (officialUrl ? [new URL(officialUrl).origin] : []);
+      const targetHosts = targetOrigins.map(o => { try { return new URL(o).hostname.toLowerCase(); } catch { return ''; } }).filter(Boolean);
+      const matchesTargetHost = domain => {
+        const clean = String(domain || '').replace(/^\./, '').toLowerCase();
+        if (!clean) return false;
+        return targetHosts.some(h => clean === h || h.endsWith(`.${clean}`) || clean.endsWith(`.${h}`));
+      };
+
+      const legacyScopes = typeof legacyScopesProvider === 'function'
+        ? (Array.isArray(legacyScopesProvider()) ? legacyScopesProvider() : [])
+        : [];
+      for (const legacyScope of legacyScopes) {
+        if (!legacyScope || legacyScope === scope) continue;
+        try {
+          const legacyHash = createHash('sha256').update(JSON.stringify([legacyScope, appId, partitionSlot])).digest('hex');
+          const legacySes = session.fromPartition('persist:dingtu-browser-' + legacyHash);
+          if (typeof legacySes?.cookies?.get !== 'function') continue;
+          const legacyCookies = await legacySes.cookies.get({});
+          if (!detectAuthorizedWebSession({ appId, cookies: legacyCookies })) continue;
+          let copied = 0;
+          for (const c of legacyCookies) {
+            if (!c?.name || typeof c.value !== 'string' || !matchesTargetHost(c.domain)) continue;
+            const host = String(c.domain).replace(/^\./, '');
+            const cookieUrl = `https://${host}${c.path && c.path.startsWith('/') ? c.path : '/'}`;
+            try {
+              await ses.cookies.set({
+                url: cookieUrl,
+                name: c.name,
+                value: c.value,
+                ...(String(c.domain).startsWith('.') ? { domain: c.domain } : {}),
+                path: c.path || '/',
+                secure: c.secure !== false,
+                httpOnly: Boolean(c.httpOnly),
+                ...(Number.isFinite(c.expirationDate) ? { expirationDate: c.expirationDate } : {}),
+                ...(c.sameSite ? { sameSite: c.sameSite } : {}),
+              });
+              copied += 1;
+            } catch {}
+          }
+          if (copied > 0) return true;
+        } catch {}
+      }
+
+      if (typeof slotCookieSeedProvider === 'function') {
+        const seed = await Promise.resolve(slotCookieSeedProvider({ appId, alias: partitionSlot })).catch(() => null);
+        const primaryOrigin = targetOrigins[0] || (officialUrl ? new URL(officialUrl).origin : null);
+        if (seed && primaryOrigin) {
+          const pairs = [];
+          if (typeof seed.cookieHeader === 'string' && seed.cookieHeader.trim()) {
+            for (const part of seed.cookieHeader.split(';')) {
+              const eq = part.indexOf('=');
+              if (eq <= 0) continue;
+              const name = part.slice(0, eq).trim();
+              const value = part.slice(eq + 1).trim();
+              if (name && value) pairs.push([name, value]);
+            }
+          }
+          if (seed.cookieName && seed.cookieValue && !pairs.some(([n]) => n === seed.cookieName)) {
+            pairs.unshift([seed.cookieName, seed.cookieValue]);
+          }
+          let seeded = 0;
+          const primaryHost = new URL(primaryOrigin).hostname;
+          for (const [name, value] of pairs) {
+            try {
+              await ses.cookies.set({
+                url: `${primaryOrigin}/`,
+                name,
+                value,
+                domain: name.startsWith('__Host-') ? undefined : `.${primaryHost.replace(/^www\./, '')}`,
+                path: '/',
+                secure: true,
+                httpOnly: true,
+              });
+              seeded += 1;
+            } catch {
+              try {
+                await ses.cookies.set({ url: `${primaryOrigin}/`, name, value, path: '/', secure: true });
+                seeded += 1;
+              } catch {}
+            }
+          }
+          if (seeded > 0) return true;
+        }
+      }
+    } catch {}
+    return false;
+  }
   async function closeAll() {
     ++epoch;
     const pending = [];
@@ -155,7 +267,13 @@ export function createIsolatedBrowserHost({
       for (const win of [...record.windows]) { try { win.webContents.stop(); win.destroy(); } catch {} }
       try { pending.push(record.ses.closeAllConnections()); } catch {}
     }
-    records.clear(); currentScope = null;
+    records.clear();
+    for (const ext of chromeAppRecords.values()) {
+      ext.valid = false;
+      try { if (ext.child && !ext.exited) ext.child.kill(); } catch {}
+    }
+    chromeAppRecords.clear();
+    currentScope = null;
     const previous = closeBarrier;
     closeBarrier = Promise.allSettled([previous, ...pending]).then(() => {});
     await closeBarrier;
@@ -175,6 +293,14 @@ export function createIsolatedBrowserHost({
         closed = true;
       }
     }
+    for (const [key, ext] of chromeAppRecords.entries()) {
+      if (ext.appId === input.appId && ext.instanceId === input.instanceId) {
+        ext.valid = false;
+        chromeAppRecords.delete(key);
+        try { if (ext.child && !ext.exited) ext.child.kill(); } catch {}
+        closed = true;
+      }
+    }
     return { appId: input.appId, instanceId: input.instanceId, status: closed ? 'closed' : 'not_found' };
   }
   function list() {
@@ -186,16 +312,31 @@ export function createIsolatedBrowserHost({
         name: record.appName,
         instanceId: record.instanceId,
         appShell: record.appShell,
+        engine: 'electron',
         mode: record.mode,
+        status: 'opened',
+      });
+    }
+    for (const ext of chromeAppRecords.values()) {
+      if (!ext.valid || ext.exited) continue;
+      items.push({
+        appId: ext.appId,
+        name: ext.appName,
+        instanceId: ext.instanceId,
+        appShell: true,
+        engine: 'chrome_app',
+        browser: ext.browser,
+        mode: ext.mode,
         status: 'opened',
       });
     }
     return Object.freeze(items);
   }
   async function open(input = {}) {
-    if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key => !['appId', 'instanceId', 'appShell'].includes(key))
+    if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key => !['appId', 'instanceId', 'appShell', 'engine'].includes(key))
       || !entries.has(input.appId) || typeof input.instanceId !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(input.instanceId)
-      || (input.appShell !== undefined && typeof input.appShell !== 'boolean')) throw inputError();
+      || (input.appShell !== undefined && typeof input.appShell !== 'boolean')
+      || (input.engine !== undefined && !ALLOWED_BROWSER_ENGINES.has(input.engine))) throw inputError();
     const mode = currentMode();
     const scope = requireScope(mode);
     if (currentScope !== null && currentScope !== scope) await closeAll();
@@ -205,30 +346,119 @@ export function createIsolatedBrowserHost({
     currentScope = scope;
     const entry = entries.get(input.appId);
     const appShell = input.appShell !== undefined ? input.appShell : Boolean(entry.defaultAppShell);
+    const configuredDefault = typeof defaultEngineProvider === 'function' ? defaultEngineProvider() : 'electron';
+    const effectiveEngine = input.engine || (ALLOWED_BROWSER_ENGINES.has(configuredDefault) ? configuredDefault : 'electron');
     const partitionSlot = (
       input.instanceId === 'default'
       || input.instanceId === `${input.appId}-main`
       || input.instanceId === `${input.appId}-default`
     ) ? 'main' : input.instanceId;
     const partitionHash = createHash('sha256').update(JSON.stringify([scope, input.appId, partitionSlot])).digest('hex');
+
+    if (effectiveEngine === 'chrome_app') {
+      const extKey = `${mode}:${partitionHash}`;
+      const existingExt = chromeAppRecords.get(extKey);
+      if (existingExt && existingExt.valid && !existingExt.exited) {
+        return {
+          appId: input.appId,
+          instanceId: input.instanceId,
+          engine: 'chrome_app',
+          browser: existingExt.browser,
+          ...(input.appShell !== undefined ? { appShell } : {}),
+          status: 'opened',
+        };
+      }
+      if (records.size + chromeAppRecords.size >= 16) throw fail('BROWSER_LIMIT_REACHED', '打开的隔离浏览器实例已达到上限。');
+      const detected = findChromium();
+      if (!detected) {
+        throw fail('BROWSER_OPEN_FAILED', '未在本机检测到 Chrome 或 Edge 浏览器，请安装 Chrome/Edge 或改用内置安全容器。');
+      }
+      const rootDir = (typeof profileRootDir === 'string' && profileRootDir.trim())
+        ? profileRootDir.trim()
+        : path.join(process.env.LOCALAPPDATA || process.env.TMPDIR || process.cwd(), 'dingtu-chrome-profiles');
+      const userDataDir = path.join(rootDir, 'chrome-app-profiles', partitionHash.slice(0, 32));
+      try { mkdirSync(userDataDir, { recursive: true }); } catch {}
+      const launchSpec = buildIsolatedChromeAppLaunchSpec({
+        url: entry.officialUrl,
+        userDataDir,
+        environmentMode: mode,
+        proxyReady: isProxyReady() === true,
+      });
+      let child;
+      try {
+        child = spawnImpl(detected.executablePath, [...launchSpec.args], {
+          shell: false,
+          windowsHide: false,
+          stdio: 'ignore',
+          env: launchSpec.env,
+        });
+      } catch {
+        throw fail('BROWSER_OPEN_FAILED', '无法启动隔离 Chrome/Edge 应用窗口。');
+      }
+      const extRecord = {
+        scope,
+        epoch,
+        mode,
+        appId: input.appId,
+        appName: entry.name,
+        instanceId: input.instanceId,
+        browser: detected.browser,
+        userDataDir,
+        child,
+        valid: true,
+        exited: false,
+      };
+      chromeAppRecords.set(extKey, extRecord);
+      child?.once?.('exit', () => {
+        extRecord.exited = true;
+        extRecord.valid = false;
+        if (chromeAppRecords.get(extKey) === extRecord) chromeAppRecords.delete(extKey);
+      });
+      child?.once?.('error', () => {
+        extRecord.exited = true;
+        extRecord.valid = false;
+        if (chromeAppRecords.get(extKey) === extRecord) chromeAppRecords.delete(extKey);
+      });
+      return {
+        appId: input.appId,
+        instanceId: input.instanceId,
+        engine: 'chrome_app',
+        browser: detected.browser,
+        ...(input.appShell !== undefined ? { appShell } : {}),
+        status: 'opened',
+      };
+    }
+
     const recordKey = `${mode}:${partitionHash}`;
     let record = records.get(recordKey);
     if (!record) {
-      if (records.size >= 16) throw fail('BROWSER_LIMIT_REACHED', '打开的隔离浏览器实例已达到上限。');
+      if (records.size + chromeAppRecords.size >= 16) throw fail('BROWSER_LIMIT_REACHED', '打开的隔离浏览器实例已达到上限。');
       record = {
         scope, epoch, mode, appId: input.appId, appName: entry.name, instanceId: input.instanceId, appShell,
         valid: true, ses: session.fromPartition('persist:dingtu-browser-' + partitionHash),
-        windows: new Set(), main: null, pending: null, lastCapturedDigest: null,
+        windows: new Set(), main: null, pending: null,
+        lastCapturedDigest: null, lastProbedCookieDigest: null, lastProfileCaptured: false, lastProbedUrl: null,
       };
       records.set(recordKey, record);
       record.ready = configureSession(record);
     }
     try { await record.ready; } catch (error) { if (records.get(recordKey) === record) records.delete(recordKey); throw error; }
     assertActive(record);
+    await migrateOrSeedSessionCookies(record.ses, {
+      appId: input.appId,
+      partitionSlot,
+      scope,
+      officialUrl: entry.officialUrl,
+    });
+    assertActive(record);
     applySessionIdentity(record.ses);
-    const result = input.appShell !== undefined
-      ? { appId: input.appId, instanceId: input.instanceId, appShell, status: 'opened' }
-      : { appId: input.appId, instanceId: input.instanceId, status: 'opened' };
+    const result = {
+      appId: input.appId,
+      instanceId: input.instanceId,
+      ...(input.appShell !== undefined ? { appShell } : {}),
+      engine: 'electron',
+      status: 'opened',
+    };
     if (record.pending) { await record.pending; assertActive(record); return result; }
     if (record.main && !record.main.isDestroyed()) { record.main.show(); record.main.focus(); return result; }
     const titlePrefix = mode === 'own_network'
@@ -292,7 +522,7 @@ export function createIsolatedBrowserHost({
       }
       let captureTimer = null;
       let probing = false;
-      const probe = async () => {
+      const probe = async ({ fromNavigation = false } = {}) => {
         if (probing || !active(record) || targetWin.isDestroyed?.()) return;
         probing = true;
         try {
@@ -304,6 +534,13 @@ export function createIsolatedBrowserHost({
             currentUrl,
           });
           if (!preCheck) return;
+          const sameCookie = preCheck.digest === record.lastProbedCookieDigest;
+          if (sameCookie) {
+            if (record.lastProfileCaptured) return;
+            if (!fromNavigation || currentUrl === record.lastProbedUrl) return;
+          }
+          record.lastProbedCookieDigest = preCheck.digest;
+          record.lastProbedUrl = currentUrl;
           let profile = null;
           if (typeof targetWin.webContents?.executeJavaScript === 'function' && currentUrl && !currentUrl.startsWith('about:')) {
             try {
@@ -322,6 +559,9 @@ export function createIsolatedBrowserHost({
             pageEmail: profileEmail || null,
           });
           if (!detected) return;
+          if (profileEmail || rawProfile?.usageData || rawProfile?.sessionVerified) {
+            record.lastProfileCaptured = true;
+          }
           const captureKey = `${detected.digest}:${detected.email || ''}:${rawProfile?.plan || ''}:${rawProfile?.usageData ? '1' : '0'}`;
           if (captureKey === record.lastCapturedDigest) return;
           record.lastCapturedDigest = captureKey;
@@ -343,10 +583,11 @@ export function createIsolatedBrowserHost({
           probing = false;
         }
       };
-      targetWin.webContents.on?.('did-navigate', probe);
-      targetWin.webContents.on?.('did-finish-load', probe);
-      targetWin.webContents.on?.('did-navigate-in-page', probe);
-      captureTimer = setInterval(probe, 3000);
+      const onNav = () => { void probe({ fromNavigation: true }); };
+      targetWin.webContents.on?.('did-navigate', onNav);
+      targetWin.webContents.on?.('did-finish-load', onNav);
+      targetWin.webContents.on?.('did-navigate-in-page', onNav);
+      captureTimer = setInterval(() => { void probe({ fromNavigation: false }); }, 3000);
       captureTimer.unref?.();
       targetWin.on?.('closed', () => {
         if (captureTimer) { clearInterval(captureTimer); captureTimer = null; }

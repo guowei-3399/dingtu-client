@@ -24,6 +24,9 @@ function ownKeys(value, allowed) {
   if (!object(value) || Object.keys(value).some(key => !allowed.includes(key))) throw fail('INVALID_RESPONSE', '服务返回的数据格式无效。');
 }
 function nullableText(value, max = 512) { return value === null || text(value, max); }
+function nullableBytes(value) { return value === null || (integer(value) && value >= 0); }
+function optionalNullableBytes(value) { return value === undefined || nullableBytes(value); }
+function optionalNullableDate(value) { return value === undefined || value === null || (text(value, 100) && date(value)); }
 function projectionError() { throw fail('INVALID_RESPONSE', '服务返回的数据格式无效。'); }
 
 function projectUser(user) {
@@ -72,15 +75,41 @@ function projectEntitlements(payload) {
     || !['owner', 'admin', 'member', null].includes(customer.memberRole)) projectionError();
   const entitlement = payload.entitlement;
   if (entitlement !== null) {
-    ownKeys(entitlement, ['trafficQuotaBytes', 'trafficResetPeriod', 'effectiveTrafficQuotaBytes', 'expiresAt']);
-    if (!(entitlement.trafficQuotaBytes === null || (integer(entitlement.trafficQuotaBytes) && entitlement.trafficQuotaBytes >= 0)) || !['monthly', null].includes(entitlement.trafficResetPeriod)
-      || !(entitlement.effectiveTrafficQuotaBytes === null || (integer(entitlement.effectiveTrafficQuotaBytes) && entitlement.effectiveTrafficQuotaBytes >= 0))
-      || !nullableText(entitlement.expiresAt, 100) || (entitlement.expiresAt !== null && !date(entitlement.expiresAt))) projectionError();
+    ownKeys(entitlement, [
+      'trafficQuotaBytes', 'trafficResetPeriod', 'effectiveTrafficQuotaBytes', 'expiresAt',
+      'usedTrafficBytes', 'remainingTrafficBytes', 'trafficResetAt', 'trafficMetered', 'trafficLastReportedAt',
+    ]);
+    if (!nullableBytes(entitlement.trafficQuotaBytes)
+      || !['monthly', 'lifetime', null].includes(entitlement.trafficResetPeriod)
+      || !nullableBytes(entitlement.effectiveTrafficQuotaBytes)
+      || !nullableText(entitlement.expiresAt, 100) || (entitlement.expiresAt !== null && !date(entitlement.expiresAt))
+      || !optionalNullableBytes(entitlement.usedTrafficBytes)
+      || !optionalNullableBytes(entitlement.remainingTrafficBytes)
+      || !optionalNullableDate(entitlement.trafficResetAt)
+      || !(entitlement.trafficMetered === undefined || typeof entitlement.trafficMetered === 'boolean')
+      || !optionalNullableDate(entitlement.trafficLastReportedAt)) projectionError();
   }
   if (customer.memberRole === 'member' && entitlement !== null) projectionError();
+  let projectedEntitlement = null;
+  if (entitlement !== null) {
+    projectedEntitlement = {
+      trafficQuotaBytes: entitlement.trafficQuotaBytes,
+      trafficResetPeriod: entitlement.trafficResetPeriod,
+      effectiveTrafficQuotaBytes: entitlement.effectiveTrafficQuotaBytes,
+      expiresAt: entitlement.expiresAt,
+    };
+    if (entitlement.usedTrafficBytes !== undefined) projectedEntitlement.usedTrafficBytes = entitlement.usedTrafficBytes;
+    if (entitlement.remainingTrafficBytes !== undefined) projectedEntitlement.remainingTrafficBytes = entitlement.remainingTrafficBytes;
+    if (entitlement.trafficResetAt !== undefined) {
+      projectedEntitlement.trafficResetAt = entitlement.trafficResetAt === null ? null : new Date(entitlement.trafficResetAt).toISOString();
+    }
+    if (entitlement.trafficMetered !== undefined) projectedEntitlement.trafficMetered = entitlement.trafficMetered;
+    if (entitlement.trafficLastReportedAt !== undefined) {
+      projectedEntitlement.trafficLastReportedAt = entitlement.trafficLastReportedAt === null ? null : new Date(entitlement.trafficLastReportedAt).toISOString();
+    }
+  }
   const output = { data_source: 'real', customer: { id: customer.id, type: customer.type, level: customer.level ?? null, memberRole: customer.memberRole ?? null },
-    entitlement: entitlement === null ? null : { trafficQuotaBytes: entitlement.trafficQuotaBytes, trafficResetPeriod: entitlement.trafficResetPeriod,
-      effectiveTrafficQuotaBytes: entitlement.effectiveTrafficQuotaBytes, expiresAt: entitlement.expiresAt } };
+    entitlement: projectedEntitlement };
   if (payload.applicationAccountSlotLimit !== undefined) {
     if (!integer(payload.applicationAccountSlotLimit) || payload.applicationAccountSlotLimit < 0 || payload.applicationAccountSlotLimit > 1000) projectionError();
     output.applicationAccountSlotLimit = payload.applicationAccountSlotLimit;
@@ -289,8 +318,35 @@ function projectExitContext(raw) {
   }
 }
 
+function projectOverviewTraffic(raw, customerRole) {
+  if (raw === undefined) return undefined;
+  ownKeys(raw, ['status', 'limitBytes', 'usedBytes', 'remainingBytes', 'period', 'resetAt', 'lastReportedAt']);
+  if (!['known', 'unknown'].includes(raw.status)
+    || !nullableBytes(raw.limitBytes)
+    || !nullableBytes(raw.usedBytes)
+    || !nullableBytes(raw.remainingBytes)
+    || !['monthly', 'lifetime', null].includes(raw.period)
+    || !(raw.resetAt === null || (text(raw.resetAt, 100) && date(raw.resetAt)))
+    || !(raw.lastReportedAt === null || (text(raw.lastReportedAt, 100) && date(raw.lastReportedAt)))) {
+    projectionError();
+  }
+  if (raw.status === 'unknown' && (raw.usedBytes !== null || raw.remainingBytes !== null)) projectionError();
+  if (customerRole === 'member' && (raw.status !== 'unknown' || raw.limitBytes !== null || raw.usedBytes !== null || raw.remainingBytes !== null)) {
+    projectionError();
+  }
+  return {
+    status: raw.status,
+    limitBytes: raw.limitBytes,
+    usedBytes: raw.usedBytes,
+    remainingBytes: raw.remainingBytes,
+    period: raw.period,
+    resetAt: raw.resetAt === null ? null : new Date(raw.resetAt).toISOString(),
+    lastReportedAt: raw.lastReportedAt === null ? null : new Date(raw.lastReportedAt).toISOString(),
+  };
+}
+
 function projectOverview(payload) {
-  const allowed = ['data_source', 'generatedAt', 'customer', 'subscription', 'devices', 'egress', 'identities', 'identitiesTotal', 'identitiesTruncated', 'exitContext'];
+  const allowed = ['data_source', 'generatedAt', 'customer', 'subscription', 'devices', 'egress', 'identities', 'identitiesTotal', 'identitiesTruncated', 'exitContext', 'traffic'];
   ownKeys(payload, allowed);
   if (payload.data_source !== 'real' || !date(payload.generatedAt) || !object(payload.customer) || !text(payload.customer.id, 200)
     || !['personal', 'enterprise'].includes(payload.customer.type) || !['owner', 'admin', 'member'].includes(payload.customer.role)) projectionError();
@@ -307,12 +363,14 @@ function projectOverview(payload) {
   const identities = projectOverviewIdentities(payload.identities);
   if (identities.length > payload.identitiesTotal || payload.identitiesTruncated !== (payload.identitiesTotal > identities.length)) projectionError();
   const exitContext = projectExitContext(payload.exitContext);
+  const traffic = projectOverviewTraffic(payload.traffic, payload.customer.role);
   const output = { data_source: 'real', generatedAt: new Date(payload.generatedAt).toISOString(), customer: { id: payload.customer.id, type: payload.customer.type, role: payload.customer.role },
     subscription: { status: sub.status, primaryIpQuota: sub.primaryIpQuota, standbyIpQuota: sub.standbyIpQuota, expiresAt: sub.expiresAt },
     devices: { status: devices.status, authorized: devices.authorized, online: devices.online, limit: devices.limit },
     egress: { status: egress.status, binding: 'server', primaryAllocated: egress.primaryAllocated, standbyAllocated: egress.standbyAllocated },
     identities, identitiesTotal: payload.identitiesTotal, identitiesTruncated: payload.identitiesTruncated };
   if (exitContext !== undefined) output.exitContext = exitContext;
+  if (traffic !== undefined) output.traffic = traffic;
   return output;
 }
 function projectOverviewIdentities(list) {

@@ -8,6 +8,8 @@ import {
   detectAuthorizedWebSession,
   exchangeAntigravityCode,
   fetchAntigravityQuota,
+  httpRequestWithProxy,
+  isTransientNetworkError,
   normalizeCloudCodeQuotas,
   parseQuotaSummaryResponse,
   refreshAntigravityToken,
@@ -687,4 +689,93 @@ test('Cockpit alignment: fetchAvailableModels 403 falls back to retrieveUserQuot
   assert.equal(resVerify.quotaSummaryStale, true);
   assert.equal(resVerify.summaryError?.reason, 'VALIDATION_REQUIRED');
   assert.equal(resVerify.quotas[0].remainingPct, 100);
+});
+
+test('httpRequestWithProxy retries transient ECONNRESET/TLS disconnects for GET, refresh_token, and read-only quota POST without retrying non-idempotent POST or 401/403', async () => {
+  assert.equal(isTransientNetworkError(Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' })), true);
+  assert.equal(isTransientNetworkError(new Error('Client network socket disconnected before secure TLS connection was established')), true);
+  assert.equal(isTransientNetworkError(Object.assign(new Error('Unauthorized'), { status: 401 })), false);
+
+  // 1. GET retries twice and succeeds on 3rd attempt
+  let getAttempts = 0;
+  const getRes = await httpRequestWithProxy({
+    url: 'https://api.example.test/usage',
+    method: 'GET',
+    retryDelaysMs: [1, 1],
+    fetchImpl: async () => {
+      getAttempts += 1;
+      if (getAttempts < 3) {
+        const err = new Error('read ECONNRESET');
+        err.code = 'ECONNRESET';
+        throw err;
+      }
+      return { ok: true, status: 200, text: async () => '{"ok":true}' };
+    },
+  });
+  assert.equal(getAttempts, 3);
+  assert.equal(getRes.ok, true);
+  assert.equal(getRes.data?.ok, true);
+
+  // 2. OAuth refresh_token POST retries on TLS socket disconnect
+  let refreshAttempts = 0;
+  const refreshRes = await httpRequestWithProxy({
+    url: 'https://oauth2.googleapis.com/token',
+    method: 'POST',
+    body: 'grant_type=refresh_token&refresh_token=1//abc',
+    retryDelaysMs: [1, 1],
+    fetchImpl: async () => {
+      refreshAttempts += 1;
+      if (refreshAttempts === 1) throw new Error('Client network socket disconnected before secure TLS connection was established');
+      return { ok: true, status: 200, text: async () => '{"access_token":"refreshed"}' };
+    },
+  });
+  assert.equal(refreshAttempts, 2);
+  assert.equal(refreshRes.data?.access_token, 'refreshed');
+
+  // 3. Read-only quota POST retries on ETIMEDOUT
+  let quotaAttempts = 0;
+  const quotaRes = await httpRequestWithProxy({
+    url: 'https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels',
+    method: 'POST',
+    body: '{}',
+    retryDelaysMs: [1, 1],
+    fetchImpl: async () => {
+      quotaAttempts += 1;
+      if (quotaAttempts === 1) throw Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' });
+      return { ok: true, status: 200, text: async () => '{"models":{}}' };
+    },
+  });
+  assert.equal(quotaAttempts, 2);
+  assert.equal(quotaRes.ok, true);
+
+  // 4. Non-idempotent POST does NOT retry
+  let postAttempts = 0;
+  await assert.rejects(
+    httpRequestWithProxy({
+      url: 'https://api.example.test/v1/messages',
+      method: 'POST',
+      body: '{"prompt":"hi"}',
+      retryDelaysMs: [1, 1],
+      fetchImpl: async () => {
+        postAttempts += 1;
+        throw Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+      },
+    }),
+    /ECONNRESET/,
+  );
+  assert.equal(postAttempts, 1);
+
+  // 5. HTTP 401/403 responses are never retried
+  let authAttempts = 0;
+  const unauthRes = await httpRequestWithProxy({
+    url: 'https://api.example.test/usage',
+    method: 'GET',
+    retryDelaysMs: [1, 1],
+    fetchImpl: async () => {
+      authAttempts += 1;
+      return { ok: false, status: 401, text: async () => '{"error":"unauthorized"}' };
+    },
+  });
+  assert.equal(authAttempts, 1);
+  assert.equal(unauthRes.status, 401);
 });
