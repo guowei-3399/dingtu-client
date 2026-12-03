@@ -20,11 +20,13 @@
 </p>
 
 <p>
+  <a href="./README.en.md">English README</a> ·
   <a href="#核心功能全景介绍">核心功能介绍</a> ·
   <a href="#17-款-ai-agent-与应用全覆盖矩阵">17 款 AI 支持</a> ·
   <a href="#关于提权与环境指纹--防风控控件与模块的开源剥离说明">剥离边界说明</a> ·
   <a href="./desktop/README.md">桌面端文档</a> ·
   <a href="./android/README.md">Android 端文档</a> ·
+  <a href="https://dingtu-docs.pages.dev">使用指南与攻略</a> ·
   <a href="https://github.com/guowei-3399/dingtu-client/releases">开源版安装包 (Releases)</a> ·
   <a href="https://dingtu.noyapi.cn/download"><strong>官网下载完整版</strong></a>
 </p>
