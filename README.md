@@ -26,7 +26,7 @@
   <a href="#关于提权与环境指纹--防风控控件与模块的开源剥离说明">剥离边界说明</a> ·
   <a href="./desktop/README.md">桌面端文档</a> ·
   <a href="./android/README.md">Android 端文档</a> ·
-  <a href="https://dingtu-docs.pages.dev">使用指南与攻略</a> ·
+  <a href="https://docs.dingtu.noyapi.cn">使用指南与攻略</a> ·
   <a href="https://github.com/guowei-3399/dingtu-client/releases">开源版安装包 (Releases)</a> ·
   <a href="https://dingtu.noyapi.cn/download"><strong>官网下载完整版</strong></a>
 </p>
