@@ -754,3 +754,53 @@ test('switchAccount blocks Codex & Antigravity cross-account snapshot contaminat
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('getSlotCookieSeed returns capturedCookies + localStorageSeed while projectAccount leaks zero secrets to renderer', () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-accts-seed-'));
+  try {
+    const mgr = createWorkbenchAccountManager({
+      platform: 'windows',
+      homeDir: tmp,
+      appDataDir: tmp,
+      filePath: path.join(tmp, 'vault.bin'),
+      safeStorage: fakeSafeStorage(),
+      launcher: { inspect: async () => ({ status: 'container', path: null }) },
+    });
+    mgr.upsertAuthorizedAccount({
+      appId: 'manus',
+      alias: 'main',
+      email: 'manus-secret@example.com',
+      label: 'manus-secret@example.com',
+      source: 'web-oauth',
+      oauthToken: 'secret-bearer-jwt-token-xyz',
+      refreshToken: 'secret-refresh-token-xyz',
+      extraMeta: {
+        authSource: 'bearer_header',
+        cookieName: 'sessionUid',
+        sessionCookie: 'secret-cookie-val-123456',
+        cookieHeader: 'sessionUid=secret-cookie-val-123456',
+        capturedCookies: [{ domain: '.manus.im', name: 'sessionUid', value: 'secret-cookie-val-123456', path: '/', secure: true }],
+        localStorageSeed: { manus_auth: 'secret-ls-token-789' },
+      },
+    });
+
+    const seed = mgr.getSlotCookieSeed({ appId: 'manus', alias: 'main' });
+    assert.equal(seed?.cookieName, 'sessionUid');
+    assert.equal(seed?.capturedCookies?.length, 1);
+    assert.equal(seed?.capturedCookies[0].value, 'secret-cookie-val-123456');
+    assert.deepEqual(seed?.localStorageSeed, { manus_auth: 'secret-ls-token-789' });
+
+    const projected = mgr.list('manus').accounts[0];
+    const serialized = JSON.stringify(projected);
+    assert.equal(projected.email, 'manus-secret@example.com');
+    assert.equal(serialized.includes('secret-bearer-jwt-token-xyz'), false);
+    assert.equal(serialized.includes('secret-refresh-token-xyz'), false);
+    assert.equal(serialized.includes('secret-cookie-val-123456'), false);
+    assert.equal(serialized.includes('secret-ls-token-789'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(projected, 'extraMeta'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(projected, 'capturedCookies'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(projected, 'localStorageSeed'), false);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

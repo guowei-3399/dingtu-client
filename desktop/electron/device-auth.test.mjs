@@ -441,3 +441,222 @@ test('an in-flight read returning 401 on a pre-refresh access token retries with
   assert.equal(seenTokens[1], 'nda_' + 'c'.repeat(43));
   host.close();
 });
+
+test('v1.31 sendTunnelHeartbeat propagates clientVersion 0.2.3 and normalized configRevision without leaking secrets', async () => {
+  const saved = store();
+  const heartbeatCalls = [];
+  const audited = [];
+  const host = createDeviceAuthHost({
+    platform: 'windows',
+    appVersion: '0.2.3',
+    store: saved,
+    startLoopback: async () => loopback(),
+    openExternal: async () => true,
+    onAudit: (event, record) => audited.push({ event, record }),
+    createClient: options => {
+      const base = clientFactory([])(options);
+      return {
+        ...base,
+        async heartbeat(payload) {
+          heartbeatCalls.push({ payload, token: await options.tokenProvider() });
+          return null;
+        },
+      };
+    },
+  });
+  await host.login();
+  const fullRev = 'cfg-' + '9'.repeat(64);
+  const res = await host.sendTunnelHeartbeat({
+    configRevision: fullRev,
+    localProxyState: 'running',
+    errorCode: null,
+    timeoutMs: 700,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.clientVersion, '0.2.3');
+  assert.equal(heartbeatCalls.length, 1);
+  assert.deepEqual(heartbeatCalls[0].payload, {
+    deviceId: '9d8dbf5b-fbc4-4454-a73a-f727409566c0',
+    clientVersion: '0.2.3',
+    configRevision: 'cfg-' + '9'.repeat(60),
+    localProxyState: 'running',
+    errorCode: null,
+    timeoutMs: 700,
+  });
+  assert.doesNotMatch(JSON.stringify(audited), /nda_|ndr_/);
+  host.close();
+});
+
+test('v1.31 sendTunnelHeartbeat invalidates session fail-closed on 401 DEVICE_REVOKED / SESSION_INVALID and 403 DEVICE_MISMATCH', async () => {
+  for (const [status, code] of [
+    [401, 'DEVICE_REVOKED'],
+    [401, 'SESSION_INVALID'],
+    [403, 'DEVICE_MISMATCH'],
+    [403, 'INSUFFICIENT_SCOPE'],
+  ]) {
+    const saved = store();
+    const invalidations = [];
+    const audited = [];
+    const host = createDeviceAuthHost({
+      platform: 'windows',
+      appVersion: '0.2.3',
+      store: saved,
+      startLoopback: async () => loopback(),
+      openExternal: async () => true,
+      onSessionInvalid: ev => invalidations.push(ev),
+      onAudit: (event, record) => audited.push({ event, record }),
+      createClient: options => {
+        const base = clientFactory([])(options);
+        return {
+          ...base,
+          async heartbeat() {
+            throw Object.assign(new Error('raw token nda_secret_leak'), { status, code, requestId: 'req_hb_reject' });
+          },
+        };
+      },
+    });
+    await host.login();
+    const res = await host.sendTunnelHeartbeat({ configRevision: null, localProxyState: 'running' });
+    assert.equal(res.ok, false);
+    assert.equal(res.invalidated, true);
+    assert.equal(res.errorCode, code);
+    assert.equal(host.snapshot().status, 'signed_out');
+    assert.equal(await saved.load(), null);
+    assert.deepEqual(invalidations, [{ status, code }]);
+    assert.ok(audited.some(e => e.event === 'tunnel_heartbeat_failed' && e.record.code === code && e.record.status === status));
+    assert.doesNotMatch(JSON.stringify(audited), /nda_|ndr_|secret_leak/);
+    host.close();
+  }
+});
+
+test('v1.31 sendTunnelHeartbeat preserves local session on transient network/5xx/429 errors and skips refresh on shutdown', async () => {
+  const saved = store();
+  const invalidations = [];
+  const audited = [];
+  let currentTime = Date.parse('2026-11-25T08:00:00Z');
+  let refreshCount = 0;
+  let nextError = Object.assign(new Error('offline'), { status: 0, code: 'NETWORK_ERROR' });
+  const host = createDeviceAuthHost({
+    platform: 'windows',
+    appVersion: '0.2.3',
+    store: saved,
+    now: () => currentTime,
+    startLoopback: async () => loopback(),
+    openExternal: async () => true,
+    onSessionInvalid: ev => invalidations.push(ev),
+    onAudit: (event, record) => audited.push({ event, record }),
+    createClient: options => {
+      const base = clientFactory([])(options);
+      return {
+        ...base,
+        async refreshDeviceSession(...args) {
+          refreshCount += 1;
+          return base.refreshDeviceSession(...args);
+        },
+        async heartbeat() {
+          if (nextError) throw nextError;
+          return null;
+        },
+      };
+    },
+  });
+  await host.login();
+  for (const err of [
+    Object.assign(new Error('offline'), { status: 0, code: 'NETWORK_ERROR' }),
+    Object.assign(new Error('timeout'), { status: 0, code: 'REQUEST_TIMEOUT' }),
+    Object.assign(new Error('bad gateway'), { status: 503, code: 'REQUEST_FAILED', requestId: 'req_503' }),
+    Object.assign(new Error('rate limit'), { status: 429, code: 'RATE_LIMITED' }),
+    Object.assign(new Error('html waf 403'), { status: 403, code: 'INVALID_RESPONSE' }),
+  ]) {
+    nextError = err;
+    const res = await host.sendTunnelHeartbeat({ configRevision: null, localProxyState: 'running' });
+    assert.equal(res.ok, false);
+    assert.equal(res.invalidated, false);
+    assert.equal(res.retryable, true);
+    assert.equal(host.snapshot().status, 'authenticated');
+    assert.ok(await saved.load(), 'transient heartbeat errors must never wipe local session');
+  }
+  assert.equal(invalidations.length, 0);
+
+  // Even after access token expiry, shutdown skipRefresh:true must not trigger token refresh roundtrip
+  currentTime += 650_000;
+  nextError = null;
+  const shutRes = await host.sendTunnelHeartbeat({ localProxyState: 'stopped', timeoutMs: 700, skipRefresh: true });
+  assert.equal(shutRes.ok, true);
+  assert.equal(refreshCount, 0, 'skipRefresh:true during before-quit must skip token refresh');
+  assert.equal(host.snapshot().status, 'authenticated');
+  assert.ok(await saved.load());
+  host.close();
+});
+
+test('v1.33/v1.34 device auth propagates structured 401 DEVICE_REVOKED details and exposes notifications/preferences/site-config bridges', async () => {
+  const saved = store();
+  const invalidations = [];
+  const host = createDeviceAuthHost({
+    platform: 'windows',
+    appVersion: '0.2.3',
+    store: saved,
+    startLoopback: async () => loopback(),
+    openExternal: async () => true,
+    onSessionInvalid: ev => invalidations.push(ev),
+    createClient: options => {
+      const base = clientFactory([])(options);
+      return {
+        ...base,
+        async getPublicSiteConfig() {
+          return { data_source: 'real', site: { announcement: '站内公告' }, releases: { minimumVersion: '0.2.3', platforms: [] } };
+        },
+        async listNotifications(args) {
+          return { data_source: 'real', unreadCount: 1, unreadTicketCount: 0, items: [], nextCursor: null, seenArgs: args };
+        },
+        async markNotificationRead(id) { return { ok: true, unreadCount: 0, id }; },
+        async markAllNotificationsRead() { return { ok: true, markedCount: 1, unreadCount: 0 }; },
+        async getNotificationPreferences() {
+          return { data_source: 'real', preferences: { emailTicketUpdates: true, emailSubscriptionNotices: true, emailQuotaWarnings: true, emailEnterpriseNotices: true }, lockedCategories: ['device_security', 'exit_ip', 'account_security', 'subscription_expired'] };
+        },
+        async updateNotificationPreferences(patch) {
+          return { data_source: 'real', preferences: { emailTicketUpdates: true, emailSubscriptionNotices: true, emailQuotaWarnings: true, emailEnterpriseNotices: true, ...patch }, lockedCategories: ['device_security', 'exit_ip', 'account_security', 'subscription_expired'] };
+        },
+        async heartbeat() {
+          throw Object.assign(new Error('superseded'), {
+            status: 401,
+            code: 'DEVICE_REVOKED',
+            requestId: 'req_sup_1',
+            details: {
+              revokeReason: 'PERSONAL_SINGLE_TERMINAL_SUPERSEDED',
+              revokedAt: '2026-11-25T12:15:00Z',
+              replacedByPlatform: 'android',
+              replacedByDeviceName: 'Galaxy S25',
+            },
+          });
+        },
+      };
+    },
+  });
+
+  // Public site-config works even before login
+  const pubCfg = await host.getPublicSiteConfig();
+  assert.equal(pubCfg.site.announcement, '站内公告');
+
+  await host.login();
+  const nList = await host.listNotifications({ unreadOnly: true });
+  assert.equal(nList.unreadCount, 1);
+  assert.equal((await host.markNotificationRead('ntf_' + 'a'.repeat(32))).ok, true);
+  assert.equal((await host.markAllNotificationsRead()).ok, true);
+  const prefs = await host.updateNotificationPreferences({ emailQuotaWarnings: false });
+  assert.equal(prefs.preferences.emailQuotaWarnings, false);
+
+  // Heartbeat 401 DEVICE_REVOKED passes structured sanitized details to onSessionInvalid
+  const hbRes = await host.sendTunnelHeartbeat({ localProxyState: 'running' });
+  assert.equal(hbRes.invalidated, true);
+  assert.equal(host.snapshot().status, 'signed_out');
+  assert.equal(invalidations.length, 1);
+  assert.equal(invalidations[0].code, 'DEVICE_REVOKED');
+  assert.deepEqual(invalidations[0].details, {
+    revokeReason: 'PERSONAL_SINGLE_TERMINAL_SUPERSEDED',
+    revokedAt: '2026-11-25T12:15:00.000Z',
+    replacedByPlatform: 'android',
+    replacedByDeviceName: 'Galaxy S25',
+  });
+  host.close();
+});

@@ -8,6 +8,7 @@ import { createLocalUsageScanner } from './local-usage-scanner.mjs';
 import {
   createTelemetrySyncer,
   computeEventFingerprint,
+  classifyProcessErrorCode,
   TELEMETRY_STAGES,
 } from './telemetry-sync.mjs';
 import { createControlClient } from './control-client.mjs';
@@ -492,6 +493,16 @@ test('v1.26 all 14 whitelist stages emit valid telemetry through real modules an
   const swFail = await invoke(ev, { operation: 'accounts.switch', appId: 'antigravity', accountId: 'main' });
   assert.equal(swFail.ok, false);
 
+  // Stage 15 (v1.30): data_plane runtime upstream error via production-proxy
+  syncer.recordEvent({
+    category: 'tunnel',
+    action: 'backend_upstream_dial_error',
+    stage: 'data_plane',
+    status: 'error',
+    errorCode: 'DATA_PLANE_UPSTREAM_REFUSED',
+    retryable: true,
+  });
+
   // Flush all captured events & samples through real control-client schema validator!
   const flushed = await syncer.flushFast();
   assert.equal(flushed.lastSyncStatus, 'synced');
@@ -501,10 +512,123 @@ test('v1.26 all 14 whitelist stages emit valid telemetry through real modules an
   for (const requiredStage of TELEMETRY_STAGES) {
     assert.ok(stagesSeen.has(requiredStage), `Missing telemetry stage: ${requiredStage}`);
   }
-  assert.equal(stagesSeen.size, 14);
+  assert.equal(stagesSeen.size, 15);
   assert.ok(posted[0].latencySamples.some(s => s.trigger === 'self_check'));
   assert.ok(posted[0].latencySamples.some(s => s.trigger === 'error_slow'));
   assert.ok(posted[0].latencySamples.some(s => s.trigger === 'connect'));
   assert.doesNotMatch(JSON.stringify(posted[0]), /accessToken|refreshToken|privateKey|vlessUuid|workspacePath/);
+  syncer.dispose();
+});
+
+test('v1.30 data_plane 30s deduplication, exit_probe audit/callback linkage, redacted process error codes, and uncaught IPC telemetry', async () => {
+  let nowMs = Date.parse('2026-11-25T02:00:00Z');
+  const audits = [];
+  const exitProbeCallbacks = [];
+  const posted = [];
+  const syncer = createTelemetrySyncer({
+    usageScanner: { scanTelemetryBuckets: () => [] },
+    authHost: {
+      snapshot: () => ({ status: 'authenticated' }),
+      syncTelemetry: async payload => {
+        posted.push(payload);
+        return { acceptedBuckets: 0, acceptedEvents: payload.events.length, acceptedLatencySamples: (payload.latencySamples || []).length, syncedAt: new Date(nowMs).toISOString() };
+      },
+    },
+    environment: { getMode: () => 'safe_tunnel' },
+    proxy: { status: () => ({ state: 'running' }) },
+    now: () => nowMs,
+    dataPlaneDedupWindowMs: 30_000,
+    measureTcp: async () => ({ ok: true, durationMs: 42, errorCode: null, errno: null }),
+    probeLink: async () => ({ ok: false, status: 'error', e2eTtfbMs: null, totalMs: 1200, httpStatus: 503, errorCode: 'EXIT_PROBE_FAILED' }),
+    onAudit: (event, details) => audits.push({ event, details }),
+    onExitProbeFailed: info => exitProbeCallbacks.push(info),
+    schedule: fn => ({ fn }),
+    cancelSchedule: () => {},
+  });
+
+  // 1. 30s window deduplication for identical stage: 'data_plane' events
+  const e1 = syncer.recordEvent({ category: 'tunnel', action: 'backend_upstream_dial_error', stage: 'data_plane', status: 'error', errorCode: 'DATA_PLANE_UPSTREAM_REFUSED' });
+  const e2 = syncer.recordEvent({ category: 'tunnel', action: 'backend_upstream_dial_error', stage: 'data_plane', status: 'error', errorCode: 'DATA_PLANE_UPSTREAM_REFUSED' });
+  const e3 = syncer.recordEvent({ category: 'tunnel', action: 'upstream_slot_dead_fast_renew', stage: 'data_plane', status: 'error', errorCode: 'UPSTREAM_SLOT_DEAD' });
+  assert.ok(e1);
+  assert.equal(e2, null, 'duplicate data_plane error within 30s must be collapsed');
+  assert.ok(e3, 'distinct data_plane action/errorCode must not be suppressed');
+
+  nowMs += 30_001;
+  const e4 = syncer.recordEvent({ category: 'tunnel', action: 'backend_upstream_dial_error', stage: 'data_plane', status: 'error', errorCode: 'DATA_PLANE_UPSTREAM_REFUSED' });
+  assert.ok(e4, 'same data_plane error after 30s window must be accepted again');
+
+  // 2. Failed periodic exit probe writes local audit AND invokes onExitProbeFailed with real clientToOriginMs
+  syncer.setActiveOrigin({ originHost: 'edge.noyapi.cn', originIp: '203.0.113.56', originPort: 29002 });
+  await syncer.runLatencyProbe({ trigger: 'periodic' });
+  assert.equal(audits.length, 1);
+  assert.equal(audits[0].event, 'proxy_exit_probe_failed');
+  assert.equal(audits[0].details.code, 'EXIT_PROBE_FAILED');
+  assert.equal(exitProbeCallbacks.length, 1);
+  assert.equal(exitProbeCallbacks[0].tcpOk, true);
+  assert.equal(exitProbeCallbacks[0].clientToOriginMs, 42);
+
+  // 3. Redacted process error classifier never leaks message/path
+  assert.equal(classifyProcessErrorCode(new TypeError('C:\\Users\\Alice\\secret token=nda_123')), 'JS_TYPE_ERROR');
+  assert.equal(classifyProcessErrorCode(Object.assign(new Error('raw secret path'), { code: 'EACCES' })), 'EACCES');
+  assert.equal(classifyProcessErrorCode(new Error('C:\\Users\\Alice\\private'), 'UNHANDLED_REJECTION'), 'UNHANDLED_REJECTION');
+
+  // 4. Uncaught IPC exception on non-mapped operation (read) emits fatal core_crash telemetry
+  const ipcHandlers = new Map();
+  const mainFrame = { url: 'https://noyapi.cn/assistant/' };
+  const webContents = { mainFrame, getURL: () => mainFrame.url, isDestroyed: () => false };
+  registerDesktopIpc({
+    ipcMain: { handle: (ch, fn) => ipcHandlers.set(ch, fn), removeHandler: () => {} },
+    getWindow: () => ({ webContents, isDestroyed: () => false }),
+    portalUrl: 'https://noyapi.cn/assistant/',
+    host: {
+      snapshot: () => ({ status: 'authenticated', device: { id: 'dev-1' }, platform: 'windows' }),
+      read: async () => { throw new TypeError('C:\\Users\\Alice\\secret crash'); },
+    },
+    telemetry: syncer,
+  });
+  const res = await ipcHandlers.get(DESKTOP_CHANNEL)({ sender: webContents, senderFrame: mainFrame }, { operation: 'read', kind: 'me', args: {} });
+  assert.equal(res.ok, false);
+  assert.equal(res.error.code, 'DESKTOP_OPERATION_FAILED');
+
+  await syncer.flushFast();
+  assert.equal(posted.length, 1);
+  assert.ok(posted[0].events.some(e => e.action === 'read_uncaught' && e.stage === 'core_crash' && e.severity === 'fatal' && e.errorCode === 'JS_TYPE_ERROR'));
+  assert.doesNotMatch(JSON.stringify(posted[0]), /Alice|secret|nda_123/);
+  syncer.dispose();
+});
+
+test('telemetry-sync invokes onExitProbeSucceeded on ok connect/periodic probes and not on error or manual triggers', async () => {
+  const succeeded = [];
+  const failed = [];
+  let probeOk = true;
+  const syncer = createTelemetrySyncer({
+    usageScanner: { scan: async () => [] },
+    authHost: { snapshot: () => ({ status: 'authenticated' }), syncTelemetry: async () => ({ acceptedBuckets: 0, acceptedEvents: 0 }) },
+    environment: { getMode: () => 'safe_tunnel' },
+    proxy: { status: () => ({ state: 'running' }) },
+    accounts: { list: () => ({ accounts: [] }) },
+    measureTcp: async () => ({ ok: true, durationMs: 3 }),
+    probeLink: async () => (probeOk
+      ? { ok: true, status: 'ok', e2eTtfbMs: 180, totalMs: 240, httpStatus: 204, errorCode: null }
+      : { ok: false, status: 'error', e2eTtfbMs: null, totalMs: 800, httpStatus: null, errorCode: 'EXIT_PROBE_FAILED' }),
+    onExitProbeSucceeded: info => succeeded.push(info),
+    onExitProbeFailed: info => failed.push(info),
+    schedule: fn => ({ fn }),
+    cancelSchedule: () => {},
+  });
+
+  syncer.setActiveOrigin({ originHost: 'edge.noyapi.cn', originIp: '203.0.113.56', originPort: 29002 });
+  await syncer.runLatencyProbe({ trigger: 'connect' });
+  await syncer.runLatencyProbe({ trigger: 'periodic' });
+  await syncer.runLatencyProbe({ trigger: 'manual' });
+  assert.deepEqual(succeeded.map(s => s.trigger), ['connect', 'periodic']);
+  assert.equal(failed.length, 0);
+
+  probeOk = false;
+  await syncer.runLatencyProbe({ trigger: 'periodic' });
+  assert.equal(succeeded.length, 2);
+  assert.equal(failed.length, 1);
+  assert.equal(failed[0].errorCode, 'EXIT_PROBE_FAILED');
   syncer.dispose();
 });

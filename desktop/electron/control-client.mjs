@@ -32,9 +32,26 @@ export const CLIENT_PATHS = Object.freeze({
   tunnelStatus: '/api/v1/client/tunnel/status',
   telemetrySync: '/api/v1/client/telemetry/sync',
   tickets: '/api/v1/client/tickets',
+  notifications: '/api/v1/client/notifications',
+  notificationsReadAll: '/api/v1/client/notifications/read-all',
+  notificationPreferences: '/api/v1/client/notification-preferences',
+  publicSiteConfig: '/api/v1/public/site-config',
 });
 
 const TICKET_ID_RE = /^tkt_[0-9a-f]{32}$/;
+const NOTIFICATION_ID_RE = /^ntf_[0-9a-f]{32}$/;
+const NOTIFICATION_CATEGORIES = new Set([
+  'exit_ip', 'subscription', 'quota_expiry', 'device_security',
+  'ticket', 'enterprise', 'system_announcement',
+]);
+const NOTIFICATION_PREF_KEYS = new Set([
+  'emailTicketUpdates', 'emailSubscriptionNotices', 'emailQuotaWarnings', 'emailEnterpriseNotices',
+]);
+const REVOKE_REASONS = new Set([
+  'USER_LOGOUT', 'PERSONAL_SINGLE_TERMINAL_SUPERSEDED', 'IDLE_DEVICE_EXPIRED',
+  'ADMIN_REVOKED', 'OWNER_REVOKED', 'REFRESH_REPLAY', 'AUTH_CODE_REPLAY',
+  'MEMBER_DISABLED', 'ACCOUNT_DISABLED', 'SUBSCRIPTION_DISABLED', 'TRAFFIC_QUOTA_EXHAUSTED',
+]);
 const TICKET_STATUSES = new Set(['submitted', 'acknowledged', 'investigating', 'waiting_user', 'awaiting_ops', 'awaiting_production', 'resolved', 'closed', 'reopened']);
 const TICKET_CATEGORIES = new Set(['connection', 'exit_ip', 'workbench_app', 'account_billing', 'other']);
 const TICKET_ACTIONS = new Set(['reply', 'reopen', 'close']);
@@ -44,7 +61,7 @@ const TELEMETRY_SEVERITIES = new Set(['info', 'warn', 'error', 'fatal']);
 const TELEMETRY_STAGES = new Set([
   'pkce_login', 'session_refresh', 'tunnel_authorize', 'tunnel_config_fetch',
   'config_verify', 'core_start', 'tun_setup', 'dns_probe', 'exit_probe',
-  'lease_renew', 'core_crash', 'workbench_launch', 'account_switch', 'logout',
+  'lease_renew', 'data_plane', 'core_crash', 'workbench_launch', 'account_switch', 'logout',
 ]);
 const LATENCY_TRIGGERS = new Set(['connect', 'periodic', 'self_check', 'error_slow']);
 const LATENCY_STATUSES = new Set(['ok', 'degraded', 'timeout', 'error']);
@@ -72,9 +89,10 @@ const safeHttpStatus = value => Number.isSafeInteger(value) && value >= 100 && v
 const SNAPSHOT_ALLOWED_KEYS = ['appVersion', 'platform', 'environmentMode', 'proxyState', 'recentErrorCodes', 'recentRequestIds'];
 
 export class ControlClientError extends Error {
-  constructor(code, message, { status = 0, requestId = null } = {}) {
+  constructor(code, message, { status = 0, requestId = null, details = null } = {}) {
     super(message); this.name = 'ControlClientError'; this.code = code;
     this.status = status; this.requestId = safeRequestId(requestId) ? requestId : null;
+    if (details && object(details)) this.details = details;
   }
 }
 
@@ -85,6 +103,19 @@ const heartbeatStates = new Set(['unknown', 'stopped', 'starting', 'running', 'd
 const heartbeatError = value => value === null || (typeof value === 'string' && /^[A-Z0-9_]{1,64}$/.test(value));
 const validConfigRevision = value => value === null || (Number.isSafeInteger(value) && value >= 0)
   || (typeof value === 'string' && /^[A-Za-z0-9._:-]{1,64}$/.test(value));
+export function normalizeHeartbeatConfigRevision(value) {
+  if (value === null || value === undefined) return null;
+  if (Number.isSafeInteger(value) && value >= 0) return value;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    if (/^[A-Za-z0-9._:-]{1,64}$/.test(trimmed)) return trimmed;
+    // Production signed envelopes use cfg-<64 hex> (68 chars); sh heartbeat schema
+    // enforces /^[A-Za-z0-9._:-]{1,64}$/, so truncate deterministically to 64 chars.
+    if (/^cfg-[0-9a-f]{64}$/i.test(trimmed)) return trimmed.slice(0, 64);
+  }
+  return null;
+}
 const observedStates = new Set(['unknown', 'stopped', 'starting', 'running', 'degraded', 'failed', 'revoked', 'expired', 'blocked']);
 const observedState = value => typeof value === 'string' && observedStates.has(value) ? value : 'unknown';
 const revision = value => typeof value === 'string' && /^binding-[A-Za-z0-9._:-]{1,190}$/.test(value) ? value : null;
@@ -100,21 +131,57 @@ const allowedPath = path => {
         && (!params.has('status') || TICKET_STATUSES.has(params.get('status')))
         && (!params.has('limit') || (/^[1-9][0-9]{0,2}$/.test(params.get('limit')) && Number(params.get('limit')) <= 100));
     }
+    if (pathname === CLIENT_PATHS.notifications) {
+      return [...params.keys()].every(key => ['unreadOnly', 'category', 'limit', 'cursor'].includes(key) && params.getAll(key).length === 1)
+        && (!params.has('unreadOnly') || ['true', 'false'].includes(params.get('unreadOnly')))
+        && (!params.has('category') || NOTIFICATION_CATEGORIES.has(params.get('category')))
+        && (!params.has('limit') || (/^[1-9][0-9]{0,2}$/.test(params.get('limit')) && Number(params.get('limit')) <= 100))
+        && (!params.has('cursor') || (params.get('cursor').length >= 1 && params.get('cursor').length <= 512 && !/[\x00-\x1f\x7f]/.test(params.get('cursor'))));
+    }
     return false;
   }
   return Object.values(CLIENT_PATHS).includes(pathname)
     || /^\/api\/v1\/client\/device\/sessions\/[A-Za-z0-9][A-Za-z0-9._:-]{0,199}(?:\/refresh)?$/.test(pathname)
-    || /^\/api\/v1\/client\/tickets\/tkt_[0-9a-f]{32}(?:\/messages)?$/.test(pathname);
+    || /^\/api\/v1\/client\/tickets\/tkt_[0-9a-f]{32}(?:\/messages)?$/.test(pathname)
+    || /^\/api\/v1\/client\/notifications\/ntf_[0-9a-f]{32}\/read$/.test(pathname);
 };
+
+export function sanitizeRevokeDetails(raw) {
+  if (!object(raw)) return null;
+  const out = {};
+  if (typeof raw.revokeReason === 'string' && REVOKE_REASONS.has(raw.revokeReason)) {
+    out.revokeReason = raw.revokeReason;
+  }
+  if (typeof raw.revokedAt === 'string' && ISO(raw.revokedAt)) {
+    out.revokedAt = new Date(raw.revokedAt).toISOString();
+  }
+  if (typeof raw.replacedByPlatform === 'string' && platforms.has(raw.replacedByPlatform.toLowerCase())) {
+    out.replacedByPlatform = raw.replacedByPlatform.toLowerCase();
+  }
+  if (typeof raw.replacedByDeviceName === 'string') {
+    const cleanName = raw.replacedByDeviceName.trim();
+    if (cleanName.length >= 1 && cleanName.length <= 120 && !/[\x00-\x1f\x7f]/.test(cleanName)
+      && !/(?:nda_|ndr_|pah_|Bearer\s|cookie=|password=)/i.test(cleanName)) {
+      out.replacedByDeviceName = cleanName;
+    }
+  }
+  return Object.keys(out).length ? out : null;
+}
 
 function readProblem(payload, status, headerRequestId) {
   const problem = object(payload?.error) ? payload.error : object(payload) ? payload : {};
   const code = safeCode(problem.code) ? problem.code : status === 401 ? 'AUTH_REQUIRED' : 'REQUEST_FAILED';
+  const details = sanitizeRevokeDetails(problem.details);
   const messages = {
     ACCOUNT_DISABLED: '账号尚未开通或当前权益不可用，请联系运营确认。',
     AUTHORIZATION_CODE_INVALID: '本次授权已失效，请重新发起浏览器授权。',
     DEVICE_LIMIT_REACHED: '授权设备数量已达到套餐上限，请先管理已有设备。',
     DEVICE_LIMIT_NOT_CONFIGURED: '账号尚未配置设备权益，请联系运营确认。',
+    DEVICE_REVOKED: '当前设备授权已被撤销，请重新登录。',
+    DEVICE_MISMATCH: '设备身份校验失败，请重新登录。',
+    SESSION_INVALID: '设备会话已失效，请重新登录。',
+    SUBSCRIPTION_DISABLED: '当前订阅套餐已到期或不可用，请续费或联系运营确认。',
+    TRAFFIC_QUOTA_EXHAUSTED: '当前周期流量额度已耗尽，请充值或购买加量包后重试。',
     IDENTITY_UNAVAILABLE: '当前账号没有可用的连接身份，请联系运营确认。',
     TELEMETRY_PRIVACY_VIOLATION: '遥测上报包含敏感工作区或会话字段，已被安全拦截。',
     TICKET_NOT_FOUND: '工单不存在或无权访问。',
@@ -125,6 +192,7 @@ function readProblem(payload, status, headerRequestId) {
     // Server error text can contain reflected credentials or private upstreams.
     message: messages[code] || (status === 401 ? '设备会话已失效，请重新登录。' : '服务暂时不可用。'),
     requestId: safeRequestId(problem.request_id) ? problem.request_id : safeRequestId(headerRequestId) ? headerRequestId : null,
+    details,
   };
 }
 
@@ -140,8 +208,10 @@ export function createControlClient({ baseUrl, fetch: fetchImpl = globalThis.fet
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60000) fail('CONFIGURATION_INVALID', '控制面超时设置无效。');
   if (onResponse !== undefined && typeof onResponse !== 'function') fail('CONFIGURATION_INVALID', '请求记录回调无效。');
 
-  async function request(path, { method = 'GET', body, authenticated = true, expectedStatus } = {}) {
+  async function request(path, { method = 'GET', body, authenticated = true, expectedStatus, timeoutMs: requestTimeoutMs } = {}) {
     if (!allowedPath(path)) fail('PATH_NOT_ALLOWED', '客户端路径不在合同内。');
+    const effectiveTimeoutMs = requestTimeoutMs === undefined ? timeoutMs : requestTimeoutMs;
+    if (!Number.isSafeInteger(effectiveTimeoutMs) || effectiveTimeoutMs < 1 || effectiveTimeoutMs > 60000) fail('VALIDATION_ERROR', '控制面请求超时无效。');
     const headers = { Accept: 'application/json', 'X-Noya-Client': 'electron-v2', 'X-Requested-With': 'Dingtu-Portal' };
     if (authenticated) {
       if (typeof tokenProvider !== 'function') fail('AUTH_REQUIRED', '设备会话尚未就绪。');
@@ -158,7 +228,7 @@ export function createControlClient({ baseUrl, fetch: fetchImpl = globalThis.fet
       timer = setTimeout(() => {
         reject(new ControlClientError('REQUEST_TIMEOUT', '控制面请求超时，请稍后重试。'));
         controller.abort();
-      }, timeoutMs);
+      }, effectiveTimeoutMs);
     });
     const operation = async () => {
       let response;
@@ -169,7 +239,7 @@ export function createControlClient({ baseUrl, fetch: fetchImpl = globalThis.fet
       if (response.redirected || response.status >= 300 && response.status < 400) fail('INVALID_RESPONSE', '控制面重定向已被拒绝。');
       let payload = null;
       try { payload = response.status === 204 ? null : await response.json(); } catch { fail('INVALID_RESPONSE', '服务返回格式无效。', { status: response.status }); }
-      if (!response.ok) { const problem = readProblem(payload, response.status, response.headers?.get?.('X-Request-Id')); fail(problem.code, problem.message, { status: response.status, requestId: problem.requestId }); }
+      if (!response.ok) { const problem = readProblem(payload, response.status, response.headers?.get?.('X-Request-Id')); fail(problem.code, problem.message, { status: response.status, requestId: problem.requestId, details: problem.details }); }
       if (expectedStatus !== undefined && response.status !== expectedStatus) fail('INVALID_RESPONSE', '服务响应状态无效。', { status: response.status });
       return payload === null ? null : safeResponse(payload, response.status);
     };
@@ -244,12 +314,12 @@ export function createControlClient({ baseUrl, fetch: fetchImpl = globalThis.fet
       return result;
     },
     async getTunnelConfig() { return request(CLIENT_PATHS.tunnelConfig); },
-    async heartbeat({ deviceId, clientVersion, configRevision = null, localProxyState = 'unknown', errorCode = null } = {}) {
+    async heartbeat({ deviceId, clientVersion, configRevision = null, localProxyState = 'unknown', errorCode = null, timeoutMs: requestTimeoutMs } = {}) {
       id(deviceId, '设备编号');
       if (typeof clientVersion !== 'string' || !/^[0-9A-Za-z.+_-]{1,64}$/.test(clientVersion)) fail('VALIDATION_ERROR', '客户端版本无效。');
       if (!validConfigRevision(configRevision)) fail('VALIDATION_ERROR', '配置版本无效。');
       if (!heartbeatStates.has(localProxyState) || !heartbeatError(errorCode)) fail('VALIDATION_ERROR', '本地代理状态无效。');
-      return request(CLIENT_PATHS.tunnelHeartbeat, { method: 'POST', body: {
+      return request(CLIENT_PATHS.tunnelHeartbeat, { method: 'POST', timeoutMs: requestTimeoutMs, body: {
         deviceId, clientVersion: clientVersion.trim(), configRevision,
         localProxy: { host: LOCAL_PROXY.host, port: LOCAL_PROXY.port, state: localProxyState },
         errorCode: errorCode ?? null,
@@ -441,16 +511,106 @@ export function createControlClient({ baseUrl, fetch: fetchImpl = globalThis.fet
       if (typeof ticketId !== 'string' || !TICKET_ID_RE.test(ticketId)) fail('VALIDATION_ERROR', '工单编号无效。');
       return request(`${CLIENT_PATHS.tickets}/${ticketId}`);
     },
-    async replyTicket(ticketId, { body = '', action = 'reply' } = {}) {
+    async replyTicket(ticketId, input = {}) {
       if (typeof ticketId !== 'string' || !TICKET_ID_RE.test(ticketId)) fail('VALIDATION_ERROR', '工单编号无效。');
+      if (!object(input)) fail('VALIDATION_ERROR', '工单回复参数无效。');
+      for (const key of Object.keys(input)) {
+        if (TELEMETRY_FORBIDDEN_KEYS.has(key)) fail('TELEMETRY_PRIVACY_VIOLATION', '工单请求包含敏感字段。');
+        if (!['body', 'action', 'rating', 'comment'].includes(key)) fail('VALIDATION_ERROR', '工单回复参数无效。');
+      }
+      const action = input.action ?? 'reply';
+      const body = input.body ?? '';
       if (!TICKET_ACTIONS.has(action)) fail('VALIDATION_ERROR', '工单操作无效。');
       if (typeof body !== 'string' || body.length > 8000 || (action === 'reply' && !body.trim())) {
         fail('VALIDATION_ERROR', '回复内容不能为空。');
       }
+      const payload = { body: body.trim(), action };
+      const hasRating = input.rating !== undefined && input.rating !== null;
+      const hasComment = input.comment !== undefined && input.comment !== null && String(input.comment).trim() !== '';
+      if (action !== 'close' && (hasRating || hasComment)) {
+        fail('VALIDATION_ERROR', '仅确认关闭工单时允许提交满意度评分与评价。');
+      }
+      if (action === 'close') {
+        if (hasRating) {
+          if (!Number.isSafeInteger(input.rating) || input.rating < 1 || input.rating > 5) {
+            fail('VALIDATION_ERROR', '满意度评分需为 1–5 的整数。');
+          }
+          payload.rating = input.rating;
+        }
+        if (input.comment !== undefined && input.comment !== null) {
+          if (typeof input.comment !== 'string') fail('VALIDATION_ERROR', '评价说明格式无效。');
+          const trimmedComment = input.comment.trim();
+          if (trimmedComment.length > 500 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(trimmedComment)) {
+            fail('VALIDATION_ERROR', '评价说明长度不能超过 500 字。');
+          }
+          if (trimmedComment && !hasRating) {
+            fail('VALIDATION_ERROR', '填写评价说明前需先提供 1–5 星评分。');
+          }
+          if (trimmedComment) payload.comment = trimmedComment;
+        }
+      }
       return request(`${CLIENT_PATHS.tickets}/${ticketId}/messages`, {
         method: 'POST',
-        body: { body: body.trim(), action },
+        body: payload,
       });
+    },
+    async listNotifications(options = {}) {
+      if (!object(options) || Object.keys(options).some(key => !['unreadOnly', 'category', 'limit', 'cursor'].includes(key))) {
+        fail('VALIDATION_ERROR', '消息列表筛选参数无效。');
+      }
+      const query = new URLSearchParams();
+      if (options.unreadOnly !== undefined) {
+        if (typeof options.unreadOnly !== 'boolean') fail('VALIDATION_ERROR', '未读筛选参数无效。');
+        query.set('unreadOnly', options.unreadOnly ? 'true' : 'false');
+      }
+      if (options.category !== undefined && options.category !== null && options.category !== 'all') {
+        if (!NOTIFICATION_CATEGORIES.has(options.category)) fail('VALIDATION_ERROR', '消息分类无效。');
+        query.set('category', options.category);
+      }
+      if (options.limit !== undefined) {
+        if (!Number.isSafeInteger(options.limit) || options.limit < 1 || options.limit > 100) fail('VALIDATION_ERROR', '消息数量参数无效。');
+        query.set('limit', String(options.limit));
+      }
+      if (options.cursor !== undefined && options.cursor !== null && options.cursor !== '') {
+        if (typeof options.cursor !== 'string' || options.cursor.length > 512 || /[\x00-\x1f\x7f]/.test(options.cursor)) {
+          fail('VALIDATION_ERROR', '消息分页游标无效。');
+        }
+        query.set('cursor', options.cursor);
+      }
+      return request(CLIENT_PATHS.notifications + (query.size ? '?' + query : ''));
+    },
+    async markNotificationRead(notificationId) {
+      if (typeof notificationId !== 'string' || !NOTIFICATION_ID_RE.test(notificationId)) {
+        fail('VALIDATION_ERROR', '消息编号无效。');
+      }
+      return request(`${CLIENT_PATHS.notifications}/${notificationId}/read`, { method: 'POST', body: {} });
+    },
+    async markAllNotificationsRead(options = {}) {
+      if (!object(options) || Object.keys(options).some(key => key !== 'category')) {
+        fail('VALIDATION_ERROR', '批量已读参数无效。');
+      }
+      const body = {};
+      if (options.category !== undefined && options.category !== null && options.category !== 'all') {
+        if (!NOTIFICATION_CATEGORIES.has(options.category)) fail('VALIDATION_ERROR', '消息分类无效。');
+        body.category = options.category;
+      }
+      return request(CLIENT_PATHS.notificationsReadAll, { method: 'POST', body });
+    },
+    async getNotificationPreferences() {
+      return request(CLIENT_PATHS.notificationPreferences);
+    },
+    async updateNotificationPreferences(patch = {}) {
+      if (!object(patch)) fail('VALIDATION_ERROR', '通知偏好参数无效。');
+      const keys = Object.keys(patch);
+      if (keys.length === 0 || keys.some(key => !NOTIFICATION_PREF_KEYS.has(key) || typeof patch[key] !== 'boolean')) {
+        fail('VALIDATION_ERROR', '通知偏好字段无效或包含受保护类别。');
+      }
+      const body = {};
+      for (const key of keys) body[key] = patch[key];
+      return request(CLIENT_PATHS.notificationPreferences, { method: 'PATCH', body });
+    },
+    async getPublicSiteConfig() {
+      return request(CLIENT_PATHS.publicSiteConfig, { method: 'GET', authenticated: false });
     },
   });
 }

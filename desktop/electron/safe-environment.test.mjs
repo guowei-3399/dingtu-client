@@ -100,8 +100,8 @@ test('isSafePhysicalDnsIpv4 and resolvePhysicalHostDns skip virtual/fake-ip DNS 
   assert.equal(isSafePhysicalDnsIpv4('198.19.0.1'), false);
   assert.equal(isSafePhysicalDnsIpv4('127.0.0.1'), false);
   assert.equal(isSafePhysicalDnsIpv4('192.168.1.1'), true);
-  assert.equal(resolvePhysicalHostDns({ dnsServers: ['198.18.0.2', '100.100.100.100', '192.168.1.1'] }), '192.168.1.1');
-  assert.equal(resolvePhysicalHostDns({ dnsServers: ['198.18.0.2', '127.0.0.1'] }), '223.5.5.5');
+  assert.equal(resolvePhysicalHostDns({ dnsServers: ['198.18.0.2', '198.19.0.2', '100.64.0.1', '172.19.0.2', '127.0.0.1', '192.168.1.1'] }), '192.168.1.1');
+  assert.equal(resolvePhysicalHostDns({ dnsServers: ['198.18.0.2', '198.19.0.2', '172.19.0.2'] }), '223.5.5.5');
 });
 
 test('createStableAccountScopeStore keeps stable customerId:userId across device ID rotation and isolates distinct accounts', () => {

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { spawn as defaultSpawn } from 'node:child_process';
 import { createServer, createConnection } from 'node:net';
 import { setTimeout as wait } from 'node:timers/promises';
@@ -7,6 +8,59 @@ import { LOCAL_PROXY } from './runtime-contract.mjs';
 const fail = (code, message) => { const error = new Error(message); error.code = code; throw error; };
 
 const MAX_STDERR_CHARS = 4096;
+const MAX_STDERR_LINE_CHARS = 2048;
+
+function canonicalJson(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  const keys = Object.keys(value).sort();
+  return `{${keys.map(k => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(',')}}`;
+}
+
+/**
+ * Computes an opaque SHA-256 fingerprint of the backend upstream (`outbounds[0]` +
+ * bootstrap host IP pins). Never persists or exposes plaintext UUIDs or credentials.
+ */
+export function computeUpstreamFingerprint(backendConfig) {
+  const outbound = Array.isArray(backendConfig?.outbounds) ? backendConfig.outbounds[0] : null;
+  if (!outbound || typeof outbound !== 'object') return null;
+  const bootstrapServer = Array.isArray(backendConfig?.dns?.servers)
+    ? backendConfig.dns.servers.find(s => s && typeof s === 'object' && s.tag === 'noya-bootstrap-hosts')
+    : null;
+  const material = {
+    outbound,
+    bootstrapHosts: bootstrapServer?.predefined ?? null,
+  };
+  return crypto.createHash('sha256').update(canonicalJson(material), 'utf8').digest('hex');
+}
+
+/**
+ * Classifies runtime sing-box backend stderr lines into strict sanitized error codes
+ * without ever retaining target domains, IPs, paths, or credentials.
+ */
+export function classifyRuntimeUpstreamError(rawLine) {
+  const line = typeof rawLine === 'string' ? rawLine : '';
+  if (!line || !/(?:error|warn|fatal|outbound|vless|dial|tls|eof|reset|timeout|refused)/i.test(line)) {
+    return null;
+  }
+  if (/(?:connection refused|connectex:.*actively refused)/i.test(line)) {
+    return 'DATA_PLANE_UPSTREAM_REFUSED';
+  }
+  if (/(?:tls handshake timeout|remote error:\s*tls|x509:|tls:)/i.test(line)) {
+    return 'DATA_PLANE_UPSTREAM_TLS_ERROR';
+  }
+  if (/(?:unexpected eof|\beof\b)/i.test(line)) {
+    return 'DATA_PLANE_UPSTREAM_EOF';
+  }
+  if (/(?:connection reset by peer|forcibly closed by the remote host|broken pipe|connection reset)/i.test(line)) {
+    return 'DATA_PLANE_UPSTREAM_RESET';
+  }
+  if (/(?:i\/o timeout|context deadline exceeded|dial tcp.*timeout)/i.test(line)) {
+    return 'DATA_PLANE_UPSTREAM_TIMEOUT';
+  }
+  return null;
+}
+
 function classifySingBoxStderr(raw, fallbackCode = 'PROXY_FRONTEND_EXITED') {
   const text = typeof raw === 'string' ? raw : '';
   if (/(?:access is denied|permission denied|requires elevation|operation not permitted|administrator)/i.test(text)) {
@@ -27,13 +81,24 @@ function classifySingBoxStderr(raw, fallbackCode = 'PROXY_FRONTEND_EXITED') {
   return fallbackCode;
 }
 
-function attachSanitizedStderr(proc) {
+function attachSanitizedStderr(proc, { onLine = null } = {}) {
   let tail = '';
+  let lineBuf = '';
   if (proc?.stderr && typeof proc.stderr.on === 'function') {
     proc.stderr.on('data', chunk => {
       try {
         const text = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
         tail = (tail + text).slice(-MAX_STDERR_CHARS);
+        if (typeof onLine === 'function') {
+          const combined = lineBuf + text;
+          const parts = combined.split(/\r?\n/);
+          lineBuf = (parts.pop() || '').slice(-MAX_STDERR_LINE_CHARS);
+          for (const part of parts) {
+            if (part) {
+              try { onLine(part.slice(0, MAX_STDERR_LINE_CHARS)); } catch {}
+            }
+          }
+        }
       } catch {}
     });
     proc.stderr.on('error', () => {});
@@ -86,6 +151,7 @@ function isPortListening() {
 
 export function createLocalProxySupervisor({
   spawn = defaultSpawn, fs = { writeFile, unlink }, onStateChange = () => {},
+  onDataPlaneError = null,
   now = Date.now, schedule = setTimeout, cancelSchedule = clearTimeout,
   checkPort = ensurePortAvailable, probePort = isPortListening,
 } = {}) {
@@ -94,6 +160,7 @@ export function createLocalProxySupervisor({
   let lastExit = null;
   let lastExitCategory = null;
   let activeConfigPath = null;
+  let activeUpstreamFingerprint = null;
   let expiryTimer = null;
   let configEpoch = 0;
   let configPending = false;
@@ -113,7 +180,14 @@ export function createLocalProxySupervisor({
   };
   const clearExpiry = () => { if (expiryTimer !== null) cancelSchedule(expiryTimer); expiryTimer = null; };
   const unlinkQuiet = target => { if (target) void fs.unlink(target).catch(() => {}); };
-  const removeConfig = () => { clearExpiry(); const target = activeConfigPath; activeConfigPath = null; unlinkQuiet(target); };
+  const removeConfig = () => { clearExpiry(); const target = activeConfigPath; activeConfigPath = null; activeUpstreamFingerprint = null; unlinkQuiet(target); };
+  const emitStderrLine = (proc, line) => {
+    if (child !== proc || state !== 'running' || reloading || typeof onDataPlaneError !== 'function') return;
+    const errorCode = classifyRuntimeUpstreamError(line);
+    if (errorCode) {
+      try { onDataPlaneError({ source: 'backend_stderr', errorCode }); } catch {}
+    }
+  };
 
   function snapshot() { return Object.freeze({ state, host: LOCAL_PROXY.host, port: LOCAL_PROXY.port, lastExit, lastExitCategory }); }
   function changed() { notifyReadyWaiters(); try { onStateChange(snapshot()); } catch {} }
@@ -170,10 +244,10 @@ export function createLocalProxySupervisor({
     const listenTimeoutMs = Number.isFinite(options?.listenTimeoutMs) ? options.listenTimeoutMs : 4000;
     child = spawn(config.binary, config.args, { shell: false, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'], detached: false });
     if (!child || typeof child.once !== 'function') { child = null; state = 'stopped'; fail('PROXY_START_FAILED', '本地代理进程未能启动。'); }
-    const classifyStderr = attachSanitizedStderr(child);
+    const spawnedProc = child;
+    const classifyStderr = attachSanitizedStderr(spawnedProc, { onLine: line => emitStderrLine(spawnedProc, line) });
     state = 'starting'; lastExit = null; lastExitCategory = null;
     changed();
-    const spawnedProc = child;
     spawnedProc.once('spawn', () => { void waitForListener(spawnedProc, listenTimeoutMs); });
     spawnedProc.once('error', () => {
       if (child !== spawnedProc) return;
@@ -261,6 +335,7 @@ export function createLocalProxySupervisor({
         fail('PROXY_CONFIG_INVALID', '服务端配置已过期。');
       }
       activeConfigPath = configPath;
+      activeUpstreamFingerprint = computeUpstreamFingerprint(checked);
       try {
         const result = start({
           binary,
@@ -300,7 +375,7 @@ export function createLocalProxySupervisor({
     throw lastError;
   }
 
-  async function reloadConfig({ binary, config, configPath, expiresAt, listenTimeoutMs } = {}) {
+  async function reloadConfig({ binary, config, configPath, expiresAt, listenTimeoutMs, forceRestart = false } = {}) {
     if (child && state === 'starting' && !configPending && !reloading) {
       fail('PROXY_START_PENDING', '本地代理正在初始化，稍后自动续期。');
     }
@@ -316,7 +391,18 @@ export function createLocalProxySupervisor({
     }
     const launch = validateLaunchOptions({ binary, args: ['run', '-c', configPath], host: LOCAL_PROXY.host, port: LOCAL_PROXY.port });
     const checked = validateTunnelConfig(config);
+    const nextFingerprint = computeUpstreamFingerprint(checked);
     const serialized = JSON.stringify(checked);
+
+    if (!forceRestart && activeUpstreamFingerprint && nextFingerprint
+        && activeUpstreamFingerprint === nextFingerprint && activeConfigPath === configPath) {
+      clearExpiry();
+      if (until !== null) {
+        expiryTimer = schedule(() => { expiryTimer = null; stop(); }, until - now());
+        expiryTimer?.unref?.();
+      }
+      return Object.freeze({ ...snapshot(), reused: true });
+    }
 
     const reloadEpoch = ++configEpoch;
     clearExpiry();
@@ -349,6 +435,7 @@ export function createLocalProxySupervisor({
         fail('PROXY_CONFIG_WRITE_FAILED', '本地配置无法安全写入。');
       }
       activeConfigPath = configPath;
+      activeUpstreamFingerprint = nextFingerprint;
       if (reloadEpoch !== configEpoch) {
         removeConfig();
         fail('PROXY_START_CANCELLED', '已取消本地连接。');
@@ -358,7 +445,7 @@ export function createLocalProxySupervisor({
       if (!nextChild || typeof nextChild.once !== 'function') {
         fail('PROXY_START_FAILED', '本地代理进程未能启动。');
       }
-      const classifyNextStderr = attachSanitizedStderr(nextChild);
+      const classifyNextStderr = attachSanitizedStderr(nextChild, { onLine: line => emitStderrLine(nextChild, line) });
       child = nextChild;
       let prematureExit = null;
       let wakeProbe = null;
@@ -433,7 +520,7 @@ export function createLocalProxySupervisor({
         expiryTimer = schedule(() => { expiryTimer = null; stop(); }, until - now());
         expiryTimer?.unref?.();
       }
-      return snapshot();
+      return Object.freeze({ ...snapshot(), reused: false });
     } catch (error) {
       const cancelled = error?.code === 'PROXY_START_CANCELLED' || reloadEpoch !== configEpoch;
       reloading = false;

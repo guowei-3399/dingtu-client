@@ -968,3 +968,176 @@ test('portal.open only opens main-process allowlisted portal paths and rejects a
   assert.equal(prodHttp.ok, false);
   assert.equal(prodHttp.error.code, 'PORTAL_OPEN_FAILED');
 });
+
+test('v1.33/v1.34 IPC handles notifications, preferences, unauthenticated site-config/openDownload, ticket close rating, and structured revocation details', async () => {
+  const h = harness();
+  const openedUrls = [];
+  const replyPayloads = [];
+  const nid = 'ntf_' + 'e'.repeat(32);
+  const tid = 'tkt_' + 'f'.repeat(32);
+  let authed = false;
+  registerDesktopIpc({
+    ipcMain: h.ipcMain,
+    getWindow: h.getWindow,
+    portalUrl: 'https://noyapi.cn/assistant/',
+    portalBaseUrl: 'https://dingtu.noyapi.cn',
+    production: true,
+    openExternalUrl: async url => { openedUrls.push(url); },
+    host: {
+      snapshot: () => ({ status: authed ? 'authenticated' : 'signed_out', platform: 'windows', device: authed ? { id: 'dev_1', platform: 'windows', appVersion: '0.2.3', status: 'active', createdAt: '2026-11-25T00:00:00.000Z' } : null }),
+      getPublicSiteConfig: async () => ({
+        data_source: 'real',
+        site: { announcement: '系统升级公告', maintenance: null },
+        releases: {
+          minimumVersion: '0.2.3',
+          platforms: [{
+            platform: 'windows',
+            name: 'Windows',
+            available: true,
+            status: 'v0.2.3',
+            release: { href: '/downloads/dingtu-desktop-0.2.3-7546ac37-win-x64-portable.exe', version: '0.2.3', sha256: 'a'.repeat(64) },
+          }],
+        },
+      }),
+      listNotifications: async () => ({
+        data_source: 'real',
+        unreadCount: 1,
+        unreadTicketCount: 1,
+        nextCursor: null,
+        items: [{
+          notificationId: nid,
+          category: 'ticket',
+          eventType: 'ticket_ops_replied',
+          severity: 'info',
+          title: '工单已有新回复',
+          body: '运维已定位问题',
+          meta: { ticketId: tid },
+          read: false,
+          readAt: null,
+          createdAt: '2026-11-25T12:00:00.000Z',
+        }],
+      }),
+      markNotificationRead: async () => ({ ok: true, unreadCount: 0 }),
+      markAllNotificationsRead: async () => ({ ok: true, markedCount: 1, unreadCount: 0 }),
+      getNotificationPreferences: async () => ({
+        data_source: 'real',
+        preferences: { emailTicketUpdates: true, emailSubscriptionNotices: true, emailQuotaWarnings: true, emailEnterpriseNotices: true },
+        lockedCategories: ['device_security', 'exit_ip', 'account_security', 'subscription_expired'],
+      }),
+      updateNotificationPreferences: async patch => ({
+        data_source: 'real',
+        preferences: { emailTicketUpdates: true, emailSubscriptionNotices: true, emailQuotaWarnings: true, emailEnterpriseNotices: true, ...patch },
+        lockedCategories: ['device_security', 'exit_ip', 'account_security', 'subscription_expired'],
+      }),
+      replyTicket: async (ticketId, payload) => {
+        replyPayloads.push({ ticketId, payload });
+        return {
+          ticket: {
+            ticketId,
+            subject: '测试工单',
+            category: 'connection',
+            priority: 'normal',
+            status: payload.action === 'close' ? 'closed' : 'reopened',
+            unreadByCustomer: false,
+            customerConfirmedAt: payload.action === 'close' ? '2026-11-25T12:10:00.000Z' : null,
+            satisfactionRating: payload.rating ?? null,
+            satisfactionComment: payload.comment ?? null,
+            createdAt: '2026-11-25T11:00:00.000Z',
+            updatedAt: '2026-11-25T12:10:00.000Z',
+          },
+          message: null,
+        };
+      },
+      read: async () => {
+        throw Object.assign(new Error('revoked'), {
+          status: 401,
+          code: 'DEVICE_REVOKED',
+          requestId: 'req_ipc_rev',
+          details: { revokeReason: 'IDLE_DEVICE_EXPIRED', revokedAt: '2026-11-25T12:00:00.000Z' },
+        });
+      },
+    },
+  });
+  const invoke = h.handlers.get(DESKTOP_CHANNEL);
+
+  // Public site-config & verified download link work BEFORE login
+  const pubRes = await invoke(h.event(), { operation: 'site.publicConfig' });
+  assert.equal(pubRes.ok, true);
+  assert.equal(pubRes.value.site.announcement, '系统升级公告');
+  const dlRes = await invoke(h.event(), { operation: 'site.openDownload' });
+  assert.equal(dlRes.ok, true);
+  assert.deepEqual(openedUrls, ['https://dingtu.noyapi.cn/downloads/dingtu-desktop-0.2.3-7546ac37-win-x64-portable.exe']);
+
+  // Notifications require session
+  assert.equal((await invoke(h.event(), { operation: 'notifications.list' })).error.code, 'AUTH_REQUIRED');
+
+  authed = true;
+  const nList = await invoke(h.event(), { operation: 'notifications.list', unreadOnly: true });
+  assert.equal(nList.ok, true);
+  assert.equal(nList.value.unreadCount, 1);
+  assert.equal(nList.value.unreadTicketCount, 1);
+
+  assert.equal((await invoke(h.event(), { operation: 'notifications.markRead', notificationId: nid })).value.unreadCount, 0);
+  assert.equal((await invoke(h.event(), { operation: 'notifications.markAllRead', category: 'ticket' })).value.markedCount, 1);
+  assert.equal((await invoke(h.event(), { operation: 'notifications.preferencesGet' })).value.lockedCategories.includes('exit_ip'), true);
+  assert.equal((await invoke(h.event(), { operation: 'notifications.preferencesUpdate', emailTicketUpdates: false })).value.preferences.emailTicketUpdates, false);
+  // Reject lockedCategories or unknown field in preferencesUpdate
+  assert.equal((await invoke(h.event(), { operation: 'notifications.preferencesUpdate', lockedCategories: [] })).error.code, 'IPC_MESSAGE_INVALID');
+
+  // Ticket close with 5-star rating & comment, plus reject comment without rating
+  const badClose = await invoke(h.event(), { operation: 'tickets.reply', ticketId: tid, action: 'close', comment: '缺少星级' });
+  assert.equal(badClose.ok, false);
+  assert.equal(badClose.error.code, 'IPC_MESSAGE_INVALID');
+  const goodClose = await invoke(h.event(), { operation: 'tickets.reply', ticketId: tid, action: 'close', body: '', rating: 5, comment: '体验很好' });
+  assert.equal(goodClose.ok, true);
+  assert.equal(goodClose.value.ticket.satisfactionRating, 5);
+  assert.equal(replyPayloads[0].payload.rating, 5);
+  assert.equal(replyPayloads[0].payload.comment, '体验很好');
+
+  // Structured 401 DEVICE_REVOKED details flow cleanly through safeError
+  const revErr = await invoke(h.event(), { operation: 'read', kind: 'me' });
+  assert.equal(revErr.ok, false);
+  assert.equal(revErr.error.code, 'DEVICE_REVOKED');
+  assert.deepEqual(revErr.error.details, { revokeReason: 'IDLE_DEVICE_EXPIRED', revokedAt: '2026-11-25T12:00:00.000Z' });
+});
+
+test('desktop-ipc validates and dispatches accounts.oauthCaptureNow and accounts.oauthFocusWindow', async () => {
+  const h = harness();
+  const calls = [];
+  registerDesktopIpc({
+    ...h,
+    portalUrl: 'https://noyapi.cn/assistant/',
+    accounts: { list: async () => ({ accounts: [], activeByApp: {} }) },
+    oauth: {
+      captureNow: async ({ flowId }) => {
+        calls.push(['captureNow', flowId]);
+        return { captured: true, message: null, status: { flowId, appId: 'manus', mode: 'web_window', status: 'completed' } };
+      },
+      focusWindow: async ({ flowId }) => {
+        calls.push(['focusWindow', flowId]);
+        return { focused: true, status: { flowId, appId: 'manus', mode: 'web_window', status: 'pending' } };
+      },
+    },
+  });
+  const invoke = h.handlers.get(DESKTOP_CHANNEL);
+
+  const fRes = await invoke(h.event(), { operation: 'accounts.oauthFocusWindow', flowId: 'abcdef123456' });
+  assert.equal(fRes.ok, true);
+  assert.equal(fRes.value.focused, true);
+
+  const cRes = await invoke(h.event(), { operation: 'accounts.oauthCaptureNow', flowId: 'abcdef123456' });
+  assert.equal(cRes.ok, true);
+  assert.equal(cRes.value.captured, true);
+  assert.deepEqual(calls, [['focusWindow', 'abcdef123456'], ['captureNow', 'abcdef123456']]);
+
+  for (const badReq of [
+    { operation: 'accounts.oauthCaptureNow', flowId: 'BAD-ID!' },
+    { operation: 'accounts.oauthFocusWindow', flowId: 'short' },
+    { operation: 'accounts.oauthCaptureNow', flowId: 'abcdef123456', extra: 1 },
+    { operation: 'accounts.oauthFocusWindow' },
+  ]) {
+    const res = await invoke(h.event(), badReq);
+    assert.equal(res.ok, false);
+    assert.equal(res.error.code, 'IPC_MESSAGE_INVALID');
+  }
+});

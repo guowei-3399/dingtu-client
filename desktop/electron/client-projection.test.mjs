@@ -6,6 +6,10 @@ import {
   projectTicketDetail,
   projectTicketList,
   projectTicketMutation,
+  projectNotificationsList,
+  projectNotificationReadResult,
+  projectNotificationPreferences,
+  projectPublicSiteConfig,
 } from './client-projection.mjs';
 
 test('projection keeps only contract fields and removes tokens, secrets, IP and arbitrary nested data', () => {
@@ -370,5 +374,140 @@ test('v1.29 projectOverview supports optional traffic projection, enforces unkno
     { ...baseOverview, traffic: { status: 'known', limitBytes: 100, usedBytes: 0, remainingBytes: 100, period: 'monthly', resetAt: null, lastReportedAt: null, extraKey: true } },
   ]) {
     assert.throws(() => projectClientRead('overview', badPayload), { code: 'INVALID_RESPONSE' });
+  }
+});
+
+test('v1.33/v1.34 projections validate notifications, preferences, public site-config, and ticket satisfaction fields while stripping secrets', () => {
+  const nid = 'ntf_' + '1'.repeat(32);
+  const list = projectNotificationsList({
+    data_source: 'real',
+    unreadCount: 3,
+    unreadTicketCount: 1,
+    nextCursor: 'cursor-2',
+    items: [{
+      notificationId: nid,
+      category: 'exit_ip',
+      eventType: 'exit_ip_changed',
+      severity: 'warning',
+      title: '专属出口 IP 已切换',
+      body: '您的出口已切换至东京备用节点。',
+      meta: { bindingRevision: 'binding-9', accessToken: 'nda_secret_drop', rawCookie: 'cookie_drop' },
+      read: false,
+      readAt: null,
+      createdAt: '2026-11-25T12:00:00Z',
+    }],
+  });
+  assert.equal(list.unreadCount, 3);
+  assert.equal(list.unreadTicketCount, 1);
+  assert.deepEqual(list.items[0].meta, { bindingRevision: 'binding-9' });
+  assert.doesNotMatch(JSON.stringify(list), /nda_secret_drop|cookie_drop/);
+
+  assert.deepEqual(projectNotificationReadResult({ ok: true, unreadCount: 2 }), { ok: true, unreadCount: 2 });
+  assert.deepEqual(projectNotificationReadResult({ ok: true, markedCount: 2, unreadCount: 0 }), { ok: true, markedCount: 2, unreadCount: 0 });
+
+  const prefs = projectNotificationPreferences({
+    data_source: 'real',
+    preferences: { emailTicketUpdates: true, emailSubscriptionNotices: false, emailQuotaWarnings: true, emailEnterpriseNotices: true },
+    lockedCategories: ['device_security', 'exit_ip', 'account_security', 'subscription_expired'],
+  });
+  assert.equal(prefs.preferences.emailSubscriptionNotices, false);
+  assert.equal(prefs.lockedCategories.includes('device_security'), true);
+
+  const siteCfg = projectPublicSiteConfig({
+    data_source: 'real',
+    site: { brand: '定途', announcement: '计划维护通知', maintenance: null, supportEmail: 'support@dingtu.test', extraIgnored: 'ok' },
+    registration: { open: true },
+    releases: {
+      minimumVersion: '0.2.3',
+      updatedAt: '2026-11-25T10:00:00Z',
+      platforms: [{
+        platform: 'windows',
+        name: 'Windows',
+        available: true,
+        status: 'v0.2.3 便携测试版',
+        release: {
+          href: '/downloads/dingtu-desktop-0.2.3-7546ac37-win-x64-portable.exe',
+          filename: 'dingtu-desktop-0.2.3-7546ac37-win-x64-portable.exe',
+          version: '0.2.3',
+          channel: 'portable',
+          arch: 'x64',
+          commit: '7546ac37',
+          buttonLabel: '下载便携测试版',
+          bytes: 118205832,
+          sizeLabel: '112.7 MB',
+          sha256: 'a'.repeat(64),
+          publishedAt: '2026-11-25T09:18:00Z',
+        },
+      }],
+    },
+  });
+  assert.equal(siteCfg.site.announcement, '计划维护通知');
+  assert.equal(siteCfg.releases.minimumVersion, '0.2.3');
+  assert.equal(siteCfg.releases.platforms[0].release.version, '0.2.3');
+  assert.throws(() => projectPublicSiteConfig({ data_source: 'real', accessToken: 'leak' }), { code: 'INVALID_RESPONSE' });
+
+  // Ticket confirmation & satisfaction rating fields project cleanly
+  const tktId = 'tkt_' + '2'.repeat(32);
+  const ticketList = projectTicketList({
+    data_source: 'real',
+    tickets: [{
+      ticketId: tktId,
+      subject: '出口延迟咨询',
+      category: 'exit_ip',
+      priority: 'normal',
+      status: 'closed',
+      unreadByCustomer: false,
+      customerConfirmedAt: '2026-11-25T12:30:00Z',
+      satisfactionRating: 5,
+      satisfactionComment: '解决非常及时',
+      createdAt: '2026-11-25T11:00:00Z',
+      updatedAt: '2026-11-25T12:30:00Z',
+    }],
+  });
+  assert.equal(ticketList.tickets[0].satisfactionRating, 5);
+  assert.equal(ticketList.tickets[0].satisfactionComment, '解决非常及时');
+  assert.equal(ticketList.tickets[0].customerConfirmedAt, '2026-11-25T12:30:00.000Z');
+  assert.equal(ticketList.nextCursor, null);
+});
+
+test('projectTicketList accepts null, omitted, and valid nextCursor while rejecting malformed cursors', () => {
+  const sampleTicket = {
+    ticketId: 'tkt_' + '3'.repeat(32),
+    subject: '分页游标兼容校验',
+    category: 'connection',
+    priority: 'normal',
+    status: 'submitted',
+    unreadByCustomer: false,
+    createdAt: '2026-11-26T00:00:00Z',
+    updatedAt: '2026-11-26T00:00:00Z',
+  };
+
+  const withNull = projectTicketList({ data_source: 'real', tickets: [sampleTicket], nextCursor: null });
+  assert.equal(withNull.nextCursor, null);
+  assert.equal(withNull.tickets.length, 1);
+
+  const cursorToken = 'eyJ0IjoiMjAyNi0xMS0yNlQwMDowMDowMC4wMDBaIiwiaWQiOiJ0a3RfMzMzIn0';
+  const withCursor = projectTicketList({ data_source: 'real', tickets: [sampleTicket], nextCursor: cursorToken });
+  assert.equal(withCursor.nextCursor, cursorToken);
+
+  const withoutCursor = projectTicketList({ data_source: 'real', tickets: [] });
+  assert.equal(withoutCursor.nextCursor, null);
+  assert.deepEqual(withoutCursor.tickets, []);
+
+  for (const badCursor of [
+    '',
+    'bad\u0000cursor',
+    'bad\u0007cursor',
+    'bad\ncursor',
+    'bad\rcursor',
+    'bad\tcursor',
+    'a'.repeat(513),
+    12345,
+    { cursor: 'obj' },
+  ]) {
+    assert.throws(
+      () => projectTicketList({ data_source: 'real', tickets: [], nextCursor: badCursor }),
+      { code: 'INVALID_RESPONSE' },
+    );
   }
 });

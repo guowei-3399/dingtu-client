@@ -187,7 +187,7 @@ try {
             customer: { id: isEnt ? 'cust-ent-1' : 'cust-per-1', type: v2Control.customerType, role: 'owner' },
             subscription: { status: 'known', primaryIpQuota: 1, standbyIpQuota: 1, expiresAt: '2027-01-31T00:00:00.000Z' },
             egress: { status: 'known', binding: 'server', primaryAllocated: 1, standbyAllocated: 1 },
-            devices: { status: 'known', authorized: 1, online: 1, limit: 2 },
+            devices: v2Control.devicesOverride || { status: 'known', authorized: 1, online: 1, limit: 2 },
             identitiesTotal: 0,
             identitiesTruncated: false,
             identities: [],
@@ -422,6 +422,8 @@ try {
             return { ok: true, value: { appId: args.appId, activeAccountId: args.accountId, switchedLocalFile: true, account: { ...found, isActive: true } } };
           }
           if (op === 'accounts.refreshQuota') {
+            v2Control.refreshQuotaCalls = v2Control.refreshQuotaCalls || [];
+            v2Control.refreshQuotaCalls.push({ appId: args.appId || null, accountId: args.accountId || null });
             const cx = v2Control.accounts.find(a => a.appId === 'codex');
             if (cx) {
               cx.quotaState = 'synced';
@@ -462,7 +464,15 @@ try {
           }
           if (op === 'accounts.oauthStart') {
             v2Control.oauthCopiedFlows = v2Control.oauthCopiedFlows || [];
-            return { ok: true, value: { flowId: 'abcdef123456', appId: args.appId, alias: args.alias || 'main', mode: 'browser', status: 'pending', authUrl: 'https://accounts.google.com/o/oauth2/v2/auth?client_id=ag-test&state=ok' } };
+            v2Control.oauthFocusedFlows = v2Control.oauthFocusedFlows || [];
+            v2Control.oauthCaptureAttempts = v2Control.oauthCaptureAttempts || [];
+            const isWebWindow = args.appId === 'metamuse' || args.appId === 'manus';
+            const authUrl = args.appId === 'metamuse'
+              ? 'https://muse.ai/'
+              : args.appId === 'manus'
+                ? 'https://manus.im/'
+                : 'https://accounts.google.com/o/oauth2/v2/auth?client_id=ag-test&state=ok';
+            return { ok: true, value: { flowId: isWebWindow ? 'feedbeef1234' : 'abcdef123456', appId: args.appId, alias: args.alias || 'main', mode: isWebWindow ? 'web_window' : 'browser', status: 'pending', authUrl } };
           }
           if (op === 'accounts.oauthStatus') {
             return { ok: true, value: { flowId: args.flowId, status: 'pending' } };
@@ -471,6 +481,19 @@ try {
             v2Control.oauthCopiedFlows = v2Control.oauthCopiedFlows || [];
             v2Control.oauthCopiedFlows.push(args.flowId);
             return { ok: true, value: { copied: true, url: 'https://accounts.google.com/o/oauth2/v2/auth?client_id=ag-test&state=ok' } };
+          }
+          if (op === 'accounts.oauthFocusWindow') {
+            v2Control.oauthFocusedFlows = v2Control.oauthFocusedFlows || [];
+            v2Control.oauthFocusedFlows.push(args.flowId);
+            return { ok: true, value: { focused: true, status: { flowId: args.flowId, status: 'pending', mode: 'web_window' } } };
+          }
+          if (op === 'accounts.oauthCaptureNow') {
+            v2Control.oauthCaptureAttempts = v2Control.oauthCaptureAttempts || [];
+            v2Control.oauthCaptureAttempts.push(args.flowId);
+            if (!v2Control.oauthCaptureReady) {
+              return { ok: true, value: { captured: false, message: '暂未检测到已登录会话凭据，请确认已在内置登录窗完成登录后重试。', status: { flowId: args.flowId, status: 'pending', mode: 'web_window' } } };
+            }
+            return { ok: true, value: { captured: true, message: null, status: { flowId: args.flowId, status: 'completed', mode: 'web_window' } } };
           }
           if (op === 'accounts.oauthCancel') {
             return { ok: true, value: { cancelled: true } };
@@ -993,6 +1016,20 @@ try {
   await page.locator('#group-manage-dialog [data-action="close-group-dialog"]').click();
 
   await page.locator('[data-action="open-auto-refresh-dialog"]').click();
+  await page.waitForSelector('#auto-refresh-dialog[open]', { timeout: 3000 });
+  const autoRefreshGeo = await page.evaluate(() => {
+    const form = document.getElementById('auto-refresh-form');
+    const p = form.querySelector('p').getBoundingClientRect();
+    const label = form.querySelector('label').getBoundingClientRect();
+    const select = form.querySelector('select').getBoundingClientRect();
+    const submit = form.querySelector('button[type="submit"]').getBoundingClientRect();
+    return {
+      pToLabelGap: Math.round(label.top - p.bottom),
+      selectToSubmitGap: Math.round(submit.top - select.bottom),
+    };
+  });
+  assert.ok(autoRefreshGeo.selectToSubmitGap >= 14, `Expected >=14px gap between select and submit button, got ${autoRefreshGeo.selectToSubmitGap}px`);
+  assert.ok(autoRefreshGeo.pToLabelGap <= 16, `Expected <=16px gap between description and label, got ${autoRefreshGeo.pToLabelGap}px`);
   await page.locator('#auto-refresh-form select[name="autoRefreshMinutes"]').selectOption('30');
   await page.locator('#auto-refresh-form button[type="submit"]').click();
   await page.waitForFunction(() => window.v2Control.autoRefreshMinutes === 30);
@@ -1073,10 +1110,12 @@ try {
   await page.locator('#ticket-reply-form button[type="submit"]').click();
   await page.waitForFunction(() => document.querySelector('.ticket-detail-card')?.innerText.includes('补充复现节点信息'));
 
-  await page.locator('[data-action="ticket-close"]').click();
+  await page.locator('[data-action="open-ticket-close-dialog"]').click();
+  await page.waitForSelector('#ticket-close-dialog[open]', { timeout: 5000 });
+  await page.locator('#ticket-close-form button[type="submit"]').click();
   await page.waitForSelector('[data-action="ticket-reopen"]', { timeout: 5000 });
   await page.locator('[data-action="ticket-reopen"]').click();
-  await page.waitForSelector('[data-action="ticket-close"]', { timeout: 5000 });
+  await page.waitForSelector('[data-action="open-ticket-close-dialog"]', { timeout: 5000 });
 
   // Verify Antigravity Plan B modal (default primary focus + running notice when active), CLI launch without closing GUI, and closeApp failure aborts switch+launch
   await page.evaluate(() => {
@@ -1133,6 +1172,65 @@ try {
   assert.deepEqual(copiedFlowIds, ['abcdef123456']);
   await page.locator('#add-account-dialog [data-action="close-add-account-dialog"]').click();
   assertionsPassed += 3;
+
+  // Verify web_window OAuth modal (metamuse / manus): no copy-oauth-url, renders focus + manual captureNow + cancel
+  await page.evaluate(() => {
+    window.v2Control.oauthFocusedFlows = [];
+    window.v2Control.oauthCaptureAttempts = [];
+    window.v2Control.oauthCaptureReady = false;
+    openAddAccountDialog('manus', 'oauth');
+  });
+  await page.waitForSelector('#add-account-dialog[open] [data-action="start-oauth-flow"]', { timeout: 5000 });
+  await page.locator('#add-account-dialog [data-action="start-oauth-flow"]').click();
+  await page.waitForSelector('#add-account-dialog [data-action="capture-oauth-now"]', { timeout: 5000 });
+  assert.equal(await page.locator('#add-account-dialog [data-action="copy-oauth-url"]').count(), 0, 'web_window flow must not display copy-oauth-url button');
+  assert.equal(await page.locator('#add-account-dialog [data-action="focus-oauth-window"]').count(), 1);
+  assert.equal(await page.locator('#add-account-dialog [data-action="cancel-oauth-flow"]').count(), 1);
+  assert.equal(await page.locator('#oauth-auth-url-preview').inputValue(), 'https://manus.im/');
+  assert.match(await page.locator('#add-account-dialog .oauth-code-box').innerText(), /定途内置隔离登录窗/);
+  await page.locator('#add-account-dialog [data-action="focus-oauth-window"]').click();
+  await page.waitForFunction(() => document.getElementById('oauth-copy-feedback')?.textContent.includes('已置顶'));
+  assert.deepEqual(await page.evaluate(() => [...window.v2Control.oauthFocusedFlows]), ['feedbeef1234']);
+  await page.locator('#add-account-dialog [data-action="capture-oauth-now"]').click();
+  await page.waitForFunction(() => document.getElementById('oauth-copy-feedback')?.textContent.includes('暂未检测到已登录会话凭据'));
+  assert.equal(await page.locator('#add-account-dialog').evaluate(el => el.open), true);
+  await page.evaluate(() => { window.v2Control.oauthCaptureReady = true; });
+  await page.locator('#add-account-dialog [data-action="capture-oauth-now"]').click();
+  await page.waitForFunction(() => document.getElementById('add-account-dialog')?.open === false);
+  assert.deepEqual(await page.evaluate(() => [...window.v2Control.oauthCaptureAttempts]), ['feedbeef1234', 'feedbeef1234']);
+
+  // Verify 接入页 top-right 「刷新额度」 refreshes ONLY the current active account (single-account scope)
+  await page.locator('.rail-navigation [data-page="connection"]').click();
+  await page.waitForSelector('.selected-app-workbench-actions [data-action="refresh-single-quota"]', { timeout: 5000 });
+  assert.equal(await page.locator('.selected-app-workbench-actions [data-action="refresh-app-quotas"]').count(), 0);
+  await page.evaluate(() => { window.v2Control.refreshQuotaCalls = []; });
+  const topRefreshBtn = page.locator('.selected-app-workbench-actions [data-action="refresh-single-quota"]');
+  const topAppId = await topRefreshBtn.getAttribute('data-app-id');
+  const topAccountId = await topRefreshBtn.getAttribute('data-account-id');
+  assert.ok(topAppId && topAccountId, 'Overview top-right refresh button must bind active appId & accountId');
+  await topRefreshBtn.click();
+  await page.waitForFunction(() => (window.v2Control.refreshQuotaCalls || []).length === 1);
+  assert.deepEqual(
+    await page.evaluate(() => window.v2Control.refreshQuotaCalls[0]),
+    { appId: topAppId, accountId: topAccountId },
+  );
+
+  // Verify Settings & Overview devices summary (known vs unknown) and zero legacy 1.0 web-prototype copy
+  await page.locator('.rail-navigation [data-page="settings"]').click();
+  await page.waitForFunction(() => document.getElementById('main-content')?.innerText.includes('已授权 1 / 2 台 · 当前在线 1 台'));
+  const settingsKnownText = await page.locator('#main-content').innerText();
+  assert.doesNotMatch(settingsKnownText, /待原生客户端接入|待设备服务接入|待接入设备服务|偏好保存在此浏览器|原生客户端接入前/);
+  assert.match(settingsKnownText, /本机偏好已保存至客户端本地配置/);
+
+  await page.evaluate(() => {
+    window.v2Control.devicesOverride = { status: 'unknown', authorized: null, online: null, limit: null };
+  });
+  await page.locator('[data-action="refresh-overview"]').first().click();
+  await page.waitForFunction(() => document.getElementById('main-content')?.innerText.includes('当前设备已登录（设备数同步中）'));
+  const settingsUnknownText = await page.locator('#main-content').innerText();
+  assert.doesNotMatch(settingsUnknownText, /待原生客户端接入|待设备服务接入|待接入设备服务/);
+  await page.evaluate(() => { window.v2Control.devicesOverride = null; });
+  assertionsPassed += 12;
 
   // Simulate remainingCount > 0 on closeApp when switching claude-code account (work-3 is currently active, so work-2 ▶ switches): must abort switch & launch and alert user
   await page.locator('#pinned-app-rail [data-open-workspace="claude-code"]').click();
@@ -1288,7 +1386,7 @@ try {
   // Check Antigravity account-grid & version pill
   await page.locator('#pinned-app-rail [data-open-workspace="antigravity"]').click();
   await page.waitForSelector('.account-grid .account-card', { timeout: 5000 });
-  assert.match(await page.locator('.cockpit-version-pill').innerText(), /v0\.2\.2/);
+  assert.match(await page.locator('.cockpit-version-pill').innerText(), /v0\.2\.3/);
   assertionsPassed += 1;
 
   for (const tier of responsiveTiers) {
@@ -1352,7 +1450,7 @@ try {
     return {
       mainWidth: mainEl ? Math.round(mainEl.getBoundingClientRect().width) : 0,
       noOverflow: document.documentElement.scrollWidth <= window.innerWidth,
-      aboutVersion: document.body.innerText.includes('v0.2.2'),
+      aboutVersion: document.body.innerText.includes('v0.2.3'),
       hasTwoColumnsSideBySide: Boolean(leftRect && rightRect && rightRect.left > leftRect.left + 100 && Math.abs(leftRect.top - rightRect.top) < 40),
       metricCards,
       copyBtns,
@@ -1504,6 +1602,252 @@ try {
   assert.deepEqual(guestErrors, []);
   assertionsPassed += 7;
   await guestCtx.close();
+
+  // 7. v1.33/v1.34 User Interactions: Message Center, Priority Banners, Force Upgrade, Revocation Card, Ticket Rating & Notification Preferences
+  const v134Ctx = await browser.newContext({ reducedMotion: 'reduce', viewport: { width: 1360, height: 920 } });
+  await v134Ctx.addInitScript(() => {
+    sessionStorage.setItem('dingtu-assistant-launch-seen-v3', '1');
+    let onInvalidCb = null;
+    let onBindingCb = null;
+    const tktId = 'tkt_' + '7'.repeat(32);
+    const state134 = {
+      signedIn: true,
+      portalOpenCalls: [],
+      downloadOpenCalls: 0,
+      siteConfig: {
+        data_source: 'real',
+        site: { brand: '定途', announcement: '今晚 23:00 控制面计划维护，请提前知晓。', maintenance: null, supportEmail: 'support@dingtu.test' },
+        releases: {
+          minimumVersion: '0.2.0',
+          updatedAt: '2026-11-25T10:00:00.000Z',
+          platforms: [{
+            platform: 'windows',
+            name: 'Windows',
+            available: true,
+            status: 'v0.2.5',
+            release: { href: '/downloads/dingtu-desktop-0.2.5-abcd1234-win-x64-portable.exe', version: '0.2.5', sizeLabel: '115.0 MB', sha256: 'a'.repeat(64), buttonLabel: '下载便携测试版' },
+          }],
+        },
+      },
+      notifications: [
+        { notificationId: 'ntf_' + '1'.repeat(32), category: 'exit_ip', eventType: 'exit_ip_changed', severity: 'warning', title: '专属出口 IP 已切换', body: '您的专属出口已切换至东京节点。', meta: {}, read: false, readAt: null, createdAt: '2026-11-25T12:00:00.000Z' },
+        { notificationId: 'ntf_' + '2'.repeat(32), category: 'quota_expiry', eventType: 'quota_warning_80', severity: 'warning', title: '本周期流量已使用 80%', body: '建议提前购买加量包。', meta: {}, read: false, readAt: null, createdAt: '2026-11-25T11:30:00.000Z' },
+        { notificationId: 'ntf_' + '3'.repeat(32), category: 'ticket', eventType: 'ticket_ops_replied', severity: 'info', title: '工单已有新回复', body: '运营团队已为您处理完成，请确认。', meta: { ticketId: tktId }, read: false, readAt: null, createdAt: '2026-11-25T11:00:00.000Z' },
+      ],
+      prefs: {
+        emailTicketUpdates: true,
+        emailSubscriptionNotices: true,
+        emailQuotaWarnings: true,
+        emailEnterpriseNotices: true,
+      },
+      tickets: [{
+        ticketId: tktId,
+        subject: '出口延迟排查',
+        category: 'exit_ip',
+        priority: 'normal',
+        status: 'resolved',
+        unreadByCustomer: true,
+        customerConfirmedAt: null,
+        satisfactionRating: null,
+        satisfactionComment: null,
+        lastMessageAt: '2026-11-25T11:00:00.000Z',
+        createdAt: '2026-11-25T10:00:00.000Z',
+        updatedAt: '2026-11-25T11:00:00.000Z',
+      }],
+      ticketMessages: [
+        { messageId: 'msg_1', authorRole: 'customer', authorName: '定途个人用户', body: '东京节点延迟偏高', createdAt: '2026-11-25T10:00:00.000Z' },
+        { messageId: 'msg_2', authorRole: 'ops', authorName: '定途运营', body: '已切换至优质线路，请验证确认。', createdAt: '2026-11-25T11:00:00.000Z' },
+      ],
+      lastReplyPayload: null,
+      triggerRevocation: payload => onInvalidCb?.(payload),
+      triggerBindingChange: payload => onBindingCb?.(payload),
+    };
+    window.v134Control = state134;
+    const unreadCount = () => state134.notifications.filter(n => !n.read).length;
+    const unreadTicketCount = () => state134.notifications.filter(n => !n.read && n.category === 'ticket').length;
+    window.NoyaDesktop = {
+      isDesktop: true,
+      platform: 'windows',
+      auth: {
+        invoke: async op => ({ ok: true, value: { status: op === 'auth.logout' ? 'signed_out' : (state134.signedIn ? 'authenticated' : 'signed_out') } }),
+        onSessionInvalid: cb => { onInvalidCb = cb; return () => {}; },
+      },
+      read: async kind => {
+        if (!state134.signedIn) return { ok: false, error: { code: 'AUTH_REQUIRED', status: 401 } };
+        if (kind === 'me') return { ok: true, value: { user: { id: 'u134', email: 'v134@dingtu.test', displayName: '互动验收用户', customerType: 'personal', level: 'gold', memberRole: 'owner', role: 'customer', emailVerified: true, status: 'active' }, csrfToken: null, expiresAt: new Date(Date.now() + 600_000).toISOString() } };
+        if (kind === 'overview') return { ok: true, value: { data_source: 'real', generatedAt: new Date().toISOString(), customer: { id: 'c134', type: 'personal', role: 'owner' }, subscription: { status: 'known', primaryIpQuota: 1, standbyIpQuota: 1, expiresAt: '2027-01-31T00:00:00.000Z' }, devices: { status: 'known', authorized: 1, online: 1, limit: 1 }, egress: { status: 'known', binding: 'server', primaryAllocated: 1, standbyAllocated: 1 }, identities: [], identitiesTotal: 0, identitiesTruncated: false } };
+        if (kind === 'entitlements') return { ok: true, value: { data_source: 'real', customer: { id: 'c134', type: 'personal', memberRole: 'owner' }, entitlement: { trafficQuotaBytes: 100 * 1024 ** 3, effectiveTrafficQuotaBytes: 100 * 1024 ** 3, trafficResetPeriod: 'monthly', expiresAt: '2027-01-31T00:00:00.000Z', usedTrafficBytes: 10 * 1024 ** 3, remainingTrafficBytes: 90 * 1024 ** 3, trafficResetAt: '2026-12-01T00:00:00.000Z', trafficMetered: true, trafficLastReportedAt: '2026-11-25T11:00:00.000Z' } } };
+        if (kind === 'identities') return { ok: true, value: { data_source: 'real', identities: [], nextCursor: null } };
+        if (kind === 'relays') return { ok: true, value: { data_source: 'real', relays: [] } };
+        if (kind === 'catalog') return { ok: true, value: { data_source: 'real', catalogRevision: 1, generatedAt: '2026-11-25T00:00:00.000Z', checksum: 'a'.repeat(64), platform: 'windows', apps: [] } };
+        return { ok: false, error: { code: 'REQUEST_FAILED', status: 503 } };
+      },
+      proxy: {
+        invoke: async op => op === 'proxy.environment'
+          ? { ok: true, value: { mode: 'safe_tunnel', exitGeo: { countryCode: 'JP', timezone: 'Asia/Tokyo', locale: 'ja-JP', regionLabel: 'JP · Tokyo' } } }
+          : { ok: true, value: { state: 'stopped' } },
+        onBindingChanged: cb => { onBindingCb = cb; return () => {}; },
+      },
+      browser: {
+        list: async () => ({ ok: true, value: { instances: [] } }),
+      },
+      agent: { invoke: async () => ({ ok: true, value: { profiles: [] } }) },
+      accounts: { invoke: async op => op === 'accounts.detectAll' ? { ok: true, value: { apps: {} } } : op === 'accounts.groupsList' ? { ok: true, value: { groups: [] } } : op === 'accounts.settingsGet' ? { ok: true, value: { autoRefreshMinutes: 0, webContainerEngine: 'electron' } } : op === 'accounts.wakeupList' ? { ok: true, value: { tasks: [], history: [] } } : op === 'accounts.list' ? { ok: true, value: { accounts: [], activeByApp: {} } } : { ok: true, value: {} } },
+      telemetry: { invoke: async () => ({ ok: true, value: { lastSyncedAt: null, lastSyncStatus: 'idle', lastAcceptedBuckets: 0, lastAcceptedEvents: 0, pendingEventsCount: 0, lastError: null } }) },
+      portal: { open: async target => { state134.portalOpenCalls.push(target); return { ok: true, value: { target, opened: true } }; } },
+      site: {
+        invoke: async op => {
+          if (op === 'site.publicConfig') return { ok: true, value: state134.siteConfig };
+          if (op === 'site.openDownload') { state134.downloadOpenCalls += 1; return { ok: true, value: { opened: true } }; }
+          return { ok: false, error: { code: 'IPC_MESSAGE_INVALID' } };
+        },
+      },
+      notifications: {
+        invoke: async (op, args = {}) => {
+          if (op === 'notifications.list') {
+            let items = [...state134.notifications];
+            if (args.unreadOnly) items = items.filter(i => !i.read);
+            if (args.category) items = items.filter(i => i.category === args.category);
+            return { ok: true, value: { data_source: 'real', unreadCount: unreadCount(), unreadTicketCount: unreadTicketCount(), items, nextCursor: null } };
+          }
+          if (op === 'notifications.markRead') {
+            const it = state134.notifications.find(n => n.notificationId === args.notificationId);
+            if (it) { it.read = true; it.readAt = new Date().toISOString(); }
+            return { ok: true, value: { ok: true, unreadCount: unreadCount() } };
+          }
+          if (op === 'notifications.markAllRead') {
+            let markedCount = 0;
+            for (const it of state134.notifications) {
+              if (!it.read && (!args.category || it.category === args.category)) { it.read = true; it.readAt = new Date().toISOString(); markedCount += 1; }
+            }
+            return { ok: true, value: { ok: true, markedCount, unreadCount: unreadCount() } };
+          }
+          if (op === 'notifications.preferencesGet') {
+            return { ok: true, value: { data_source: 'real', preferences: { ...state134.prefs }, lockedCategories: ['device_security', 'exit_ip', 'account_security', 'subscription_expired'] } };
+          }
+          if (op === 'notifications.preferencesUpdate') {
+            for (const k of ['emailTicketUpdates', 'emailSubscriptionNotices', 'emailQuotaWarnings', 'emailEnterpriseNotices']) {
+              if (typeof args[k] === 'boolean') state134.prefs[k] = args[k];
+            }
+            return { ok: true, value: { data_source: 'real', preferences: { ...state134.prefs }, lockedCategories: ['device_security', 'exit_ip', 'account_security', 'subscription_expired'] } };
+          }
+          return { ok: false, error: { code: 'IPC_MESSAGE_INVALID' } };
+        },
+      },
+      tickets: {
+        invoke: async (op, args = {}) => {
+          if (op === 'tickets.list') return { ok: true, value: { data_source: 'real', tickets: state134.tickets } };
+          if (op === 'tickets.detail') {
+            const t = state134.tickets.find(x => x.ticketId === args.ticketId);
+            if (t) t.unreadByCustomer = false;
+            return { ok: true, value: { data_source: 'real', ticket: t, diagnosticSnapshot: null, messages: state134.ticketMessages } };
+          }
+          if (op === 'tickets.reply') {
+            state134.lastReplyPayload = args;
+            const t = state134.tickets.find(x => x.ticketId === args.ticketId);
+            if (t && args.action === 'close') {
+              t.status = 'closed';
+              t.customerConfirmedAt = '2026-11-25T12:20:00.000Z';
+              t.satisfactionRating = args.rating ?? null;
+              t.satisfactionComment = args.comment ?? null;
+            } else if (t && args.action === 'reopen') {
+              t.status = 'reopened';
+            }
+            return { ok: true, value: { ticket: t, message: null } };
+          }
+          return { ok: false, error: { code: 'IPC_MESSAGE_INVALID' } };
+        },
+      },
+    };
+  });
+  const v134Page = await v134Ctx.newPage();
+  const v134Errors = [];
+  v134Page.on('pageerror', e => v134Errors.push(e.message));
+  await v134Page.goto(base, { waitUntil: 'domcontentloaded' });
+  await v134Page.waitForFunction(() => document.querySelector('[data-cockpit-inbox-badge]')?.textContent === '3', { timeout: 5000 });
+  // Sidebar unreadTicketCount badge shows 1
+  assert.equal(await v134Page.locator('#sidebar-ticket-unread-badge').innerText(), '1');
+  // Priority banners visible: announcement, exit_ip_changed, quota_expiry, update_available
+  assert.equal(await v134Page.locator('[data-priority-banner="system_announcement"]').isVisible(), true);
+  assert.equal(await v134Page.locator('[data-priority-banner="exit_ip_changed"]').isVisible(), true);
+  assert.equal(await v134Page.locator('[data-priority-banner="quota_expiry"]').isVisible(), true);
+  assert.equal(await v134Page.locator('[data-priority-banner="update_available"]').isVisible(), true);
+
+  // Collapse system announcement banner
+  await v134Page.locator('[data-action="dismiss-announcement"]').click();
+  assert.equal(await v134Page.locator('[data-priority-banner="system_announcement"]').count(), 0);
+
+  // Open message center drawer from visible cockpit bell, filter by 出口变更, mark read, then mark all read
+  await v134Page.locator('button[data-action="open-notification-center"]:has([data-cockpit-inbox-badge])').click();
+  await v134Page.locator('#notification-drawer').waitFor({ state: 'visible', timeout: 4000 });
+  assert.equal(await v134Page.locator('#notification-drawer .inbox-item-card').count(), 3);
+  await v134Page.locator('[data-inbox-tab="exit_ip"]').click();
+  await v134Page.waitForFunction(() => document.querySelectorAll('#notification-drawer .inbox-item-card').length === 1, { timeout: 3000 });
+  await v134Page.locator('[data-action="inbox-mark-read"]').first().click();
+  await v134Page.waitForFunction(() => document.querySelector('[data-cockpit-inbox-badge]')?.textContent === '2', { timeout: 3000 });
+  await v134Page.locator('[data-inbox-tab="all"]').click();
+  await v134Page.locator('[data-action="inbox-mark-all-read"]').click();
+  await v134Page.waitForFunction(() => document.querySelector('[data-cockpit-inbox-badge]')?.hidden === true, { timeout: 3000 });
+  await v134Page.locator('[data-action="close-notification-center"]').first().click();
+
+  // Ticket close with 5-star rating & comment + reopen
+  await v134Page.locator('.sidebar-utility-nav [data-page="tickets"]').click();
+  await v134Page.locator('[data-action="open-ticket-close-dialog"]').waitFor({ state: 'visible', timeout: 4000 });
+  await v134Page.locator('[data-action="open-ticket-close-dialog"]').click();
+  await v134Page.locator('#ticket-close-dialog [data-ticket-rating="5"]').click();
+  await v134Page.locator('#ticket-close-comment').fill('切换东京节点非常顺利');
+  await v134Page.locator('#ticket-close-form button[type="submit"]').click();
+  await v134Page.locator('.ticket-confirmed-banner').waitFor({ state: 'visible', timeout: 4000 });
+  assert.match(await v134Page.locator('.ticket-confirmed-banner').innerText(), /5\/5.*切换东京节点非常顺利/s);
+  await v134Page.locator('[data-action="ticket-reopen"]').click();
+  await v134Page.waitForFunction(() => window.v134Control.lastReplyPayload?.action === 'reopen', { timeout: 3000 });
+
+  // Settings page: notification preferences switches & locked security categories
+  await v134Page.locator('.rail-navigation [data-page="settings"]').click();
+  await v134Page.locator('#notification-preferences-section').waitFor({ state: 'visible', timeout: 4000 });
+  assert.equal(await v134Page.locator('[data-locked-category="device_security"]').isVisible(), true);
+  assert.equal(await v134Page.locator('[data-locked-category="exit_ip"]').isVisible(), true);
+  await v134Page.locator('[data-notif-pref="emailQuotaWarnings"]').click();
+  await v134Page.waitForFunction(() => window.v134Control.prefs.emailQuotaWarnings === false, { timeout: 3000 });
+
+  // Force upgrade blocking card when currentVersion < minimumVersion
+  await v134Page.evaluate(() => {
+    window.v134Control.siteConfig.releases.minimumVersion = '0.3.0';
+    siteConfigState.loaded = false;
+    return loadPublicSiteConfig({ silent: false });
+  });
+  await v134Page.locator('#force-upgrade-overlay').waitFor({ state: 'visible', timeout: 4000 });
+  assert.match(await v134Page.locator('#force-upgrade-overlay').innerText(), /v0\.2\.3.*v0\.3\.0/);
+  await v134Page.locator('#force-upgrade-overlay [data-action="open-release-download"]').click();
+  await v134Page.waitForFunction(() => window.v134Control.downloadOpenCalls === 1, { timeout: 3000 });
+  // Restore minimumVersion so overlay closes before testing structured revocation card
+  await v134Page.evaluate(() => {
+    window.v134Control.siteConfig.releases.minimumVersion = '0.2.0';
+    siteConfigState.loaded = false;
+    return loadPublicSiteConfig({ silent: false });
+  });
+  await v134Page.waitForFunction(() => document.getElementById('force-upgrade-overlay')?.hidden === true, { timeout: 3000 });
+
+  // Structured 401 DEVICE_REVOKED (PERSONAL_SINGLE_TERMINAL_SUPERSEDED) card
+  await v134Page.evaluate(() => {
+    window.v134Control.signedIn = false;
+    window.v134Control.triggerRevocation({
+      code: 'DEVICE_REVOKED',
+      details: {
+        revokeReason: 'PERSONAL_SINGLE_TERMINAL_SUPERSEDED',
+        revokedAt: '2026-11-25T12:30:00.000Z',
+        replacedByPlatform: 'android',
+        replacedByDeviceName: 'Pixel 9',
+      },
+    });
+  });
+  await v134Page.locator('.revocation-card[data-revocation-reason="PERSONAL_SINGLE_TERMINAL_SUPERSEDED"]').waitFor({ state: 'visible', timeout: 4000 });
+  const revCardText = await v134Page.locator('.revocation-card').first().innerText();
+  assert.match(revCardText, /另一台设备登录/);
+  assert.match(revCardText, /Android · Pixel 9/);
+  assert.deepEqual(v134Errors, []);
+  assertionsPassed += 20;
+  await v134Ctx.close();
 
   console.log(JSON.stringify({ assertionsPassed, fixture: 'dingtu-v2-cockpit-e2e', ok: true }));
 } finally {

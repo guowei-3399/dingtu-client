@@ -1,6 +1,12 @@
 import crypto from 'node:crypto';
 import { isTunnelEnvironmentMode } from './environment-mode.mjs';
-import { buildWebSessionProfileScript, detectAuthorizedWebSession } from './oauth-account-flow.mjs';
+import {
+  buildWebSessionProfileScript,
+  cookieMatchesOrigins,
+  detectAuthorizedWebSession,
+  extractAuthTokenFromRequestHeaders,
+  isUnauthenticatedLoginUrl,
+} from './oauth-account-flow.mjs';
 
 const DEFAULT_CHROME_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36';
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
@@ -115,7 +121,13 @@ export function createInAppAuthBrowser({
     throw fail('BROWSER_CONFIGURATION_INVALID', '内置授权浏览器配置无效。');
   }
 
-  async function createBasicSession({ appId = 'oauth', partitionPrefix = 'dingtu-oauth', useSafeTunnelProxy = true, allowedLoopbackOrigins = [] } = {}) {
+  async function createBasicSession({
+    appId = 'oauth',
+    partitionPrefix = 'dingtu-oauth',
+    useSafeTunnelProxy = true,
+    allowedLoopbackOrigins = [],
+    onObserveRequestHeaders = null,
+  } = {}) {
     const safeApp = String(appId || 'oauth').replace(/[^a-z0-9_-]/gi, '').slice(0, 24) || 'oauth';
     const partition = `${partitionPrefix}-${safeApp}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
     const authSession = session.fromPartition(partition);
@@ -144,6 +156,13 @@ export function createInAppAuthBrowser({
       }
       callback({ cancel: isNonPublicLocalUrl(raw, loopbackSet) });
     });
+    if (typeof onObserveRequestHeaders === 'function') {
+      authSession.webRequest?.onBeforeSendHeaders?.((details, callback) => {
+        const headers = { ...(details.requestHeaders || {}) };
+        try { onObserveRequestHeaders(details.url, headers); } catch {}
+        callback({ requestHeaders: headers });
+      });
+    }
 
     if (proxied) {
       await authSession.setProxy?.({
@@ -317,10 +336,30 @@ export function createInAppAuthBrowser({
       throw fail('BROWSER_URL_NOT_ALLOWED', '该内置登录地址不被允许。');
     }
 
+    const effectiveOrigins = Array.isArray(origins) && origins.length ? origins : [new URL(url).origin];
+    const originHosts = effectiveOrigins
+      .map(o => { try { return new URL(o).hostname.toLowerCase(); } catch { return ''; } })
+      .filter(Boolean);
+    const urlMatchesTargetOrigin = rawUrl => {
+      if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
+      try {
+        const h = new URL(rawUrl.trim()).hostname.toLowerCase();
+        return cookieMatchesOrigins(h, originHosts);
+      } catch {
+        return false;
+      }
+    };
+
+    let observedBearerToken = null;
     const { authSession, cleanUa, webPreferences } = await createBasicSession({
       appId,
       partitionPrefix: 'dingtu-weblogin',
       useSafeTunnelProxy: true,
+      onObserveRequestHeaders: (reqUrl, reqHeaders) => {
+        if (!urlMatchesTargetOrigin(reqUrl)) return;
+        const tok = extractAuthTokenFromRequestHeaders(reqHeaders);
+        if (tok) observedBearerToken = tok;
+      },
     });
     const parent = resolveParentWindow();
     const win = new BrowserWindow({
@@ -335,9 +374,11 @@ export function createInAppAuthBrowser({
 
     const childWindows = new Set();
     let finished = false;
+    let probing = false;
     let timer = null;
 
     const cleanup = () => {
+      observedBearerToken = null;
       if (timer) {
         clearInterval(timer);
         timer = null;
@@ -351,57 +392,118 @@ export function createInAppAuthBrowser({
 
     attachWindowGuards(win, { cleanUa, loopbackSet, childWindows, webPreferences });
 
-    const checkCookies = async () => {
-      if (finished || win.isDestroyed?.()) return;
+    const checkCookies = async ({ manualConfirm = false } = {}) => {
+      if (finished) return { captured: true };
+      if (win.isDestroyed?.()) {
+        return { captured: false, message: '内置登录窗口已关闭，请重新发起授权。' };
+      }
+      if (probing) {
+        if (!manualConfirm) return { captured: false };
+        for (let i = 0; i < 20 && probing && !finished; i += 1) {
+          await new Promise(r => setTimeout(r, 100));
+        }
+        if (finished) return { captured: true };
+        if (win.isDestroyed?.()) return { captured: false, message: '内置登录窗口已关闭，请重新发起授权。' };
+        if (probing) return { captured: false, message: '正在探测当前会话，请稍候片刻重试。' };
+      }
+      probing = true;
       try {
         const allCookies = await authSession.cookies.get({});
         const currentUrl = typeof win.webContents?.getURL === 'function' ? win.webContents.getURL() : url;
+        const onLoginPage = isUnauthenticatedLoginUrl(currentUrl);
+        const onTargetHost = urlMatchesTargetOrigin(currentUrl);
         const preCheck = detectAuthorizedWebSession({
           appId,
           cookies: allCookies,
           currentUrl,
-          origins,
+          origins: effectiveOrigins,
           cookieNames,
+          observedBearerToken,
         });
-        if (!preCheck) return;
+        if (!manualConfirm && onLoginPage && !preCheck && !observedBearerToken) {
+          return { captured: false };
+        }
+        if (!manualConfirm && !onTargetHost && !preCheck && !observedBearerToken) {
+          return { captured: false };
+        }
         let profile = null;
-        if (typeof win.webContents?.executeJavaScript === 'function') {
+        if (onTargetHost && typeof win.webContents?.executeJavaScript === 'function') {
           try {
             profile = await Promise.race([
               win.webContents.executeJavaScript(buildWebSessionProfileScript(appId), true),
-              new Promise(r => setTimeout(() => r(null), 1600)),
+              new Promise(r => setTimeout(() => r(null), 1800)),
             ]);
           } catch {}
         }
+        const safeProfile = profile && typeof profile === 'object' ? profile : null;
         const detected = detectAuthorizedWebSession({
           appId,
           cookies: allCookies,
           currentUrl,
-          pageEmail: profile?.email || null,
-          origins,
+          pageEmail: safeProfile?.email || null,
+          origins: effectiveOrigins,
           cookieNames,
+          observedBearerToken,
+          pageAuth: safeProfile,
+          manualConfirm,
         });
-        if (!detected) return;
+        if (!detected) {
+          if (manualConfirm) {
+            return {
+              captured: false,
+              message: onLoginPage
+                ? '当前仍停留在登录页面，请先在内置登录窗口完成登录并进入主页后再点击捕获。'
+                : !onTargetHost
+                  ? '当前页面尚未跳转回目标官网，请完成登录后回到官网主页再点击捕获。'
+                  : '暂未检测到有效的登录凭据（Cookie / Token），请确认已登录成功并刷新页面后重试。',
+            };
+          }
+          return { captured: false };
+        }
         finished = true;
         if (timer) { clearInterval(timer); timer = null; }
+        const localStorageSeed = safeProfile?.storageSeed && typeof safeProfile.storageSeed === 'object' && Object.keys(safeProfile.storageSeed).length
+          ? safeProfile.storageSeed
+          : null;
+        const capturedCookies = Array.isArray(detected.capturedCookies) ? detected.capturedCookies : [];
+        const resolvedAccessToken = detected.accessToken || safeProfile?.accessToken || null;
         await onCaptured?.({
           cookieName: detected.cookieName,
           cookieValue: detected.cookieValue,
-          email: detected.email || profile?.email || null,
-          label: detected.email || profile?.email || (profile?.name ? `${appId} · ${profile.name}` : detected.label),
-          plan: profile?.plan || null,
-          usageData: profile?.usageData || null,
-          extraMeta: { cookieHeader: detected.cookieHeader },
+          accessToken: resolvedAccessToken,
+          refreshToken: safeProfile?.refreshToken || null,
+          email: detected.email || safeProfile?.email || null,
+          label: detected.email || safeProfile?.email || (safeProfile?.name ? `${appId} · ${safeProfile.name}` : detected.label),
+          plan: safeProfile?.plan || null,
+          usageData: safeProfile?.usageData || null,
+          capturedCookies,
+          localStorageSeed,
+          authSource: detected.authSource || 'cookie',
+          extraMeta: {
+            cookieHeader: detected.cookieHeader,
+            ...(capturedCookies.length ? { capturedCookies } : {}),
+            ...(localStorageSeed ? { localStorageSeed } : {}),
+            authSource: detected.authSource || 'cookie',
+          },
         });
         if (!win.isDestroyed?.()) win.close();
-      } catch {}
+        return { captured: true };
+      } catch {
+        return manualConfirm
+          ? { captured: false, message: '捕获会话时发生异常，请刷新内置登录窗口后重试。' }
+          : { captured: false };
+      } finally {
+        probing = false;
+      }
     };
 
-    timer = setInterval(checkCookies, 1500);
+    const onNavCheck = () => { void checkCookies(); };
+    timer = setInterval(onNavCheck, 1500);
     timer.unref?.();
-    win.webContents?.on?.('did-finish-load', checkCookies);
-    win.webContents?.on?.('did-navigate', checkCookies);
-    win.webContents?.on?.('did-frame-finish-load', checkCookies);
+    win.webContents?.on?.('did-finish-load', onNavCheck);
+    win.webContents?.on?.('did-navigate', onNavCheck);
+    win.webContents?.on?.('did-navigate-in-page', onNavCheck);
+    win.webContents?.on?.('did-frame-finish-load', onNavCheck);
 
     win.on?.('closed', () => {
       cleanup();
@@ -429,6 +531,18 @@ export function createInAppAuthBrowser({
         cleanup();
         if (!win.isDestroyed?.()) win.close();
       },
+      focus: () => {
+        if (win.isDestroyed?.()) return false;
+        try {
+          if (win.isMinimized?.()) win.restore?.();
+          win.show?.();
+          win.focus?.();
+          return true;
+        } catch {
+          return false;
+        }
+      },
+      captureNow: () => checkCookies({ manualConfirm: true }),
     });
   }
 

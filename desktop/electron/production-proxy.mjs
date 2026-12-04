@@ -1,6 +1,7 @@
 import { Resolver, lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { resolvePhysicalHostDns } from './safe-environment.mjs';
+import { measureTcpConnectMs } from './telemetry-sync.mjs';
 
 const fail = (code, message) => Object.assign(new Error(message), { code });
 const allowedErrors = new Set([
@@ -116,10 +117,24 @@ export function createProductionProxyController({
   onTelemetryEvent = null,
   onLatencySample = null,
   onOriginResolved = null,
+  onBindingChanged = null,
   resolveHostIps = defaultResolveHostIps,
   now = Date.now, schedule = setTimeout, cancelSchedule = clearTimeout,
   scheduleInterval = setInterval, cancelInterval = clearInterval, watchdogIntervalMs = 15_000,
-  preRefreshAccessMs = 180_000, retryDelayMs = 3_000, minRetryRemainingMs = 5_000,
+  preRefreshAccessMs = 180_000, retryDelayMs = 3_000, retryBackoffMs = null, minRetryRemainingMs = 5_000,
+  probeOriginTcp = measureTcpConnectMs,
+  originProbeIntervalMs = 25_000,
+  originProbeTimeoutMs = 1_500,
+  fastRenewCooldownMs = 20_000,
+  fastRenewWindowMs = 120_000,
+  fastRenewMaxPerWindow = 2,
+  recentEofWindowMs = 30_000,
+  localTunSpoofMaxTcpMs = 10,
+  stderrBurstWindowMs = 5_000,
+  stderrBurstThreshold = 2,
+  heartbeatIntervalMs = 45_000,
+  heartbeatDebounceMs = 0,
+  shutdownHeartbeatTimeoutMs = 800,
 } = {}) {
   if (typeof auth?.productionConfig !== 'function' || typeof proxy?.startConfig !== 'function'
       || typeof proxy?.stop !== 'function' || typeof proxy?.status !== 'function'
@@ -127,6 +142,11 @@ export function createProductionProxyController({
       || typeof loadTransport !== 'function' || typeof binary !== 'string' || typeof configPath !== 'string') {
     throw fail('CONFIGURATION_INVALID', '连接控制配置无效。');
   }
+  const backoffSteps = Array.isArray(retryBackoffMs) && retryBackoffMs.length > 0 && retryBackoffMs.every(n => Number.isFinite(n) && n >= 50)
+    ? retryBackoffMs.map(n => Math.round(n))
+    : (Number.isFinite(retryDelayMs) && retryDelayMs !== 3_000 && retryDelayMs >= 50
+      ? [Math.round(retryDelayMs), Math.round(retryDelayMs * 5 / 3), Math.round(retryDelayMs * 8 / 3)]
+      : [3_000, 5_000, 8_000]);
   let epoch = 0;
   let pending = false;
   let renewing = false;
@@ -134,13 +154,47 @@ export function createProductionProxyController({
   let renewTimer = null;
   let hardDeadlineTimer = null;
   let watchdogTimer = null;
+  let originProbeTimer = null;
+  let originProbeInFlight = false;
+  let heartbeatTimer = null;
+  let heartbeatDebounceTimer = null;
+  let heartbeatInFlight = null;
+  let queuedHeartbeat = null;
+  let lastReportedHeartbeatKey = null;
+  let currentConfigRevision = null;
+  let currentBindingRevision = null;
+  let shuttingDown = false;
+  let suppressHeartbeatDuringStop = false;
   let currentExpiresAtMs = null;
   let renewAtMs = null;
+  let activeOriginInfo = null;
+  let consecutiveRenewalFailures = 0;
+  let consecutiveOriginTcpTimeouts = 0;
+  let consecutiveExitProbeFailures = 0;
+  let lastDataPlaneEofAt = null;
+  let consecutiveEofBursts = 0;
+  let lastEofBurstAt = null;
+  let lastFastRenewAtMs = 0;
+  const fastRenewTimestamps = [];
+  const stderrErrorTimestamps = [];
+  const UPSTREAM_EOF_ERROR_CODES = new Set([
+    'DATA_PLANE_UPSTREAM_EOF',
+    'DATA_PLANE_UPSTREAM_RESET',
+    'DATA_PLANE_UPSTREAM_REFUSED',
+  ]);
   const cachedHostIps = new Map();
   const audit = (event, details) => { try { onAudit(event, details); } catch {} };
   const emitTelemetry = payload => { try { onTelemetryEvent?.(payload); } catch {} };
   const emitLatency = sample => { try { onLatencySample?.(sample); } catch {} };
   const emitOrigin = info => { try { onOriginResolved?.(info); } catch {} };
+  const observeBindingRevision = nextRevision => {
+    if (typeof nextRevision !== 'string' || !nextRevision.trim()) return;
+    const clean = nextRevision.trim();
+    if (currentBindingRevision && currentBindingRevision !== clean) {
+      try { onBindingChanged?.({ previousBindingRevision: currentBindingRevision, bindingRevision: clean }); } catch {}
+    }
+    currentBindingRevision = clean;
+  };
 
   async function resolveHostIpsWithCache(host) {
     const clean = typeof host === 'string' ? host.trim().toLowerCase() : '';
@@ -189,15 +243,126 @@ export function createProductionProxyController({
     if (renewTimer !== null) { cancelSchedule(renewTimer); renewTimer = null; }
     if (hardDeadlineTimer !== null) { cancelSchedule(hardDeadlineTimer); hardDeadlineTimer = null; }
     if (watchdogTimer !== null) { cancelInterval(watchdogTimer); watchdogTimer = null; }
+    if (originProbeTimer !== null) { cancelInterval(originProbeTimer); originProbeTimer = null; }
+  }
+
+  function clearHeartbeatTimers() {
+    if (heartbeatTimer !== null) { cancelInterval(heartbeatTimer); heartbeatTimer = null; }
+    if (heartbeatDebounceTimer !== null) { cancelSchedule(heartbeatDebounceTimer); heartbeatDebounceTimer = null; }
+  }
+
+  const validHeartbeatStates = new Set(['unknown', 'stopped', 'starting', 'running', 'degraded', 'failed', 'error']);
+
+  function drainHeartbeatQueue() {
+    if (heartbeatInFlight || !queuedHeartbeat || shuttingDown || suppressHeartbeatDuringStop) return;
+    if (typeof auth?.sendTunnelHeartbeat !== 'function') {
+      queuedHeartbeat = null;
+      return;
+    }
+    const next = queuedHeartbeat;
+    queuedHeartbeat = null;
+    const revSnapshot = currentConfigRevision;
+    const key = `${next.state}|${revSnapshot ?? ''}|${next.errorCode ?? ''}`;
+    if (!next.allowDuplicate && key === lastReportedHeartbeatKey) {
+      return;
+    }
+    lastReportedHeartbeatKey = key;
+    const run = Promise.resolve()
+      .then(() => auth.sendTunnelHeartbeat({
+        configRevision: revSnapshot,
+        localProxyState: next.state,
+        errorCode: next.errorCode,
+      }))
+      .then(result => {
+        if (result?.invalidated === true) {
+          queuedHeartbeat = null;
+          clearHeartbeatTimers();
+          lastReportedHeartbeatKey = null;
+          suppressHeartbeatDuringStop = true;
+          try {
+            if (proxy.isRunning() || currentExpiresAtMs !== null) stop();
+          } finally {
+            suppressHeartbeatDuringStop = false;
+          }
+          return;
+        }
+        if (result && result.ok === false && result.retryable) {
+          // Transient error: clear dedupe key so next state transition or periodic tick retries cleanly.
+          if (lastReportedHeartbeatKey === key) lastReportedHeartbeatKey = null;
+        }
+      })
+      .catch(() => {
+        if (lastReportedHeartbeatKey === key) lastReportedHeartbeatKey = null;
+      })
+      .finally(() => {
+        if (heartbeatInFlight === run) heartbeatInFlight = null;
+        if (queuedHeartbeat && !shuttingDown && !suppressHeartbeatDuringStop) {
+          drainHeartbeatQueue();
+        }
+      });
+    heartbeatInFlight = run;
+  }
+
+  function queueHeartbeat(state, { errorCode = null, allowDuplicate = false } = {}) {
+    if (shuttingDown || suppressHeartbeatDuringStop || typeof auth?.sendTunnelHeartbeat !== 'function') return;
+    if (!validHeartbeatStates.has(state)) return;
+    const safeErrorCode = typeof errorCode === 'string' && /^[A-Z0-9_]{1,64}$/.test(errorCode) ? errorCode : null;
+    queuedHeartbeat = { state, errorCode: safeErrorCode, allowDuplicate: Boolean(allowDuplicate) };
+    if (heartbeatInFlight) return;
+    if (!allowDuplicate && Number.isFinite(heartbeatDebounceMs) && heartbeatDebounceMs > 0) {
+      if (heartbeatDebounceTimer !== null) { cancelSchedule(heartbeatDebounceTimer); heartbeatDebounceTimer = null; }
+      heartbeatDebounceTimer = schedule(() => {
+        heartbeatDebounceTimer = null;
+        drainHeartbeatQueue();
+      }, heartbeatDebounceMs);
+      heartbeatDebounceTimer?.unref?.();
+      return;
+    }
+    if (heartbeatDebounceTimer !== null) { cancelSchedule(heartbeatDebounceTimer); heartbeatDebounceTimer = null; }
+    drainHeartbeatQueue();
+  }
+
+  function ensureHeartbeatTimer(activeEpoch) {
+    if (shuttingDown || typeof auth?.sendTunnelHeartbeat !== 'function') return;
+    if (heartbeatTimer !== null) return;
+    if (!Number.isFinite(heartbeatIntervalMs) || heartbeatIntervalMs < 100 || typeof scheduleInterval !== 'function') return;
+    heartbeatTimer = scheduleInterval(() => {
+      if (shuttingDown || activeEpoch !== epoch || !proxy.isRunning()) {
+        clearHeartbeatTimers();
+        return;
+      }
+      const st = proxy.status?.()?.state;
+      if (st && st !== 'running') return;
+      queueHeartbeat('running', { errorCode: null, allowDuplicate: true });
+    }, heartbeatIntervalMs);
+    heartbeatTimer?.unref?.();
+  }
+
+  function resetDeadSlotSignals() {
+    consecutiveExitProbeFailures = 0;
+    lastDataPlaneEofAt = null;
+    consecutiveEofBursts = 0;
+    lastEofBurstAt = null;
+  }
+
+  function resetRuntimeWatchers() {
+    activeOriginInfo = null;
+    consecutiveRenewalFailures = 0;
+    consecutiveOriginTcpTimeouts = 0;
+    originProbeInFlight = false;
+    stderrErrorTimestamps.length = 0;
+    resetDeadSlotSignals();
   }
 
   function stop() {
     epoch++;
     clearTimers();
+    clearHeartbeatTimers();
     renewing = false;
     queuedImmediateRenew = false;
     currentExpiresAtMs = null;
     renewAtMs = null;
+    resetRuntimeWatchers();
     try { Promise.resolve(closeBrowsers()).catch(() => {}); } catch {}
     return proxy.stop();
   }
@@ -205,10 +370,12 @@ export function createProductionProxyController({
   async function stopAndWait(timeoutMs = 2500) {
     epoch++;
     clearTimers();
+    clearHeartbeatTimers();
     renewing = false;
     queuedImmediateRenew = false;
     currentExpiresAtMs = null;
     renewAtMs = null;
+    resetRuntimeWatchers();
     try { await Promise.resolve(closeBrowsers()).catch(() => {}); } catch {}
     if (typeof proxy.stopAndWait === 'function') {
       return proxy.stopAndWait(timeoutMs);
@@ -216,6 +383,52 @@ export function createProductionProxyController({
     return proxy.stop();
   }
 
+  async function shutdownAndReport({ timeoutMs = shutdownHeartbeatTimeoutMs } = {}) {
+    if (shuttingDown) return { ok: false, skipped: true, reason: 'already_shutting_down' };
+    shuttingDown = true;
+    const boundedTimeoutMs = Math.max(50, Math.min(800, Number(timeoutMs) || 800));
+    const revisionSnapshot = currentConfigRevision;
+    queuedHeartbeat = null;
+    clearHeartbeatTimers();
+    stop();
+    if (typeof auth?.sendTunnelHeartbeat !== 'function') {
+      return { ok: false, skipped: true, reason: 'unsupported' };
+    }
+    if (typeof auth?.snapshot === 'function' && auth.snapshot()?.status !== 'authenticated') {
+      return { ok: false, skipped: true, reason: 'signed_out' };
+    }
+    const requestTimeoutMs = Math.max(50, Math.min(700, boundedTimeoutMs));
+    let ceilingTimer = null;
+    const ceiling = new Promise(resolve => {
+      ceilingTimer = schedule(() => {
+        ceilingTimer = null;
+        resolve({ ok: false, timedOut: true, errorCode: 'REQUEST_TIMEOUT', retryable: true });
+      }, boundedTimeoutMs);
+    });
+    const send = Promise.resolve()
+      .then(() => auth.sendTunnelHeartbeat({
+        configRevision: revisionSnapshot,
+        localProxyState: 'stopped',
+        errorCode: null,
+        timeoutMs: requestTimeoutMs,
+        skipRefresh: true,
+      }))
+      .catch(error => ({
+        ok: false,
+        invalidated: false,
+        errorCode: error?.code || 'NETWORK_ERROR',
+        status: error?.status ?? 0,
+        retryable: true,
+      }));
+    try {
+      return await Promise.race([send, ceiling]);
+    } finally {
+      if (ceilingTimer !== null) {
+        cancelSchedule(ceilingTimer);
+        ceilingTimer = null;
+      }
+    }
+  }
   function armLeaseTimers(expiresAtIso, activeEpoch) {
     clearTimers();
     const until = Date.parse(expiresAtIso);
@@ -242,6 +455,10 @@ export function createProductionProxyController({
       if (activeEpoch !== epoch || !proxy.isRunning()) return;
       if (currentExpiresAtMs !== null && now() >= currentExpiresAtMs) {
         audit('proxy_renewal_failed', { code: 'PROXY_CONFIG_UNAVAILABLE' });
+        emitTelemetry({
+          category: 'tunnel', action: 'lease_expired', stage: 'lease_renew',
+          status: 'error', errorCode: 'PROXY_LEASE_EXPIRED', retryable: false,
+        });
         stop();
       }
     }, ttl);
@@ -257,6 +474,7 @@ export function createProductionProxyController({
           clearTimers();
           currentExpiresAtMs = null;
           renewAtMs = null;
+          resetRuntimeWatchers();
           return;
         }
         const t = now();
@@ -276,9 +494,177 @@ export function createProductionProxyController({
       }, watchdogIntervalMs);
       watchdogTimer?.unref?.();
     }
+
+    const originTarget = activeOriginInfo?.originIp || activeOriginInfo?.originHost;
+    if (Number.isFinite(originProbeIntervalMs) && originProbeIntervalMs >= 1000
+        && typeof scheduleInterval === 'function' && typeof probeOriginTcp === 'function'
+        && originTarget && Number.isSafeInteger(activeOriginInfo?.originPort) && activeOriginInfo.originPort > 0) {
+      originProbeTimer = scheduleInterval(() => {
+        if (activeEpoch !== epoch || !proxy.isRunning() || pending || renewing) return;
+        void verifyAndRecoverDeadSlot('periodic_tcp_probe');
+      }, originProbeIntervalMs);
+      originProbeTimer?.unref?.();
+    }
+    if (proxy.isRunning()) {
+      ensureHeartbeatTimer(activeEpoch);
+    }
   }
 
-  async function renew(activeEpoch) {
+  function triggerFastRenew(reason = 'upstream_slot_dead') {
+    if (pending || renewing || !proxy.isRunning()) {
+      return { triggered: false, reason: 'busy_or_stopped' };
+    }
+    if (typeof proxy.reloadConfig !== 'function') {
+      return { triggered: false, reason: 'unsupported' };
+    }
+    const t = now();
+    if (lastFastRenewAtMs > 0 && Number.isFinite(fastRenewCooldownMs) && t - lastFastRenewAtMs < fastRenewCooldownMs) {
+      return { triggered: false, reason: 'cooldown' };
+    }
+    const budgetWindowMs = Number.isFinite(fastRenewWindowMs) && fastRenewWindowMs > 0 ? fastRenewWindowMs : 120_000;
+    const budgetMax = Number.isInteger(fastRenewMaxPerWindow) && fastRenewMaxPerWindow >= 1 ? fastRenewMaxPerWindow : 2;
+    while (fastRenewTimestamps.length > 0 && t - fastRenewTimestamps[0] >= budgetWindowMs) {
+      fastRenewTimestamps.shift();
+    }
+    if (fastRenewTimestamps.length >= budgetMax) {
+      return { triggered: false, reason: 'rate_limited' };
+    }
+    lastFastRenewAtMs = t;
+    fastRenewTimestamps.push(t);
+    consecutiveOriginTcpTimeouts = 0;
+    stderrErrorTimestamps.length = 0;
+    consecutiveEofBursts = 0;
+    lastEofBurstAt = null;
+    audit('proxy_fast_renewal_triggered', { code: 'UPSTREAM_SLOT_DEAD' });
+    emitTelemetry({
+      category: 'tunnel',
+      action: 'upstream_slot_dead_fast_renew',
+      stage: 'data_plane',
+      status: 'error',
+      severity: 'error',
+      errorCode: 'UPSTREAM_SLOT_DEAD',
+      retryable: true,
+    });
+    if (renewTimer !== null) { cancelSchedule(renewTimer); renewTimer = null; }
+    void renew(epoch, { forceNewBackend: true });
+    return { triggered: true, reason };
+  }
+
+  async function verifyAndRecoverDeadSlot(triggerReason = 'probe') {
+    if (originProbeInFlight || pending || renewing || !proxy.isRunning() || !activeOriginInfo) {
+      return { slotAlive: null, triggered: false, reason: 'skipped' };
+    }
+    const target = activeOriginInfo.originIp || activeOriginInfo.originHost;
+    const port = activeOriginInfo.originPort;
+    if (!target || !Number.isSafeInteger(port) || port < 1 || port > 65535 || typeof probeOriginTcp !== 'function') {
+      return { slotAlive: null, triggered: false, reason: 'no_origin' };
+    }
+    const probeEpoch = epoch;
+    originProbeInFlight = true;
+    try {
+      const tcp = await Promise.resolve(probeOriginTcp(target, port, originProbeTimeoutMs)).catch(() => ({
+        ok: false, durationMs: null, errorCode: 'NETWORK_ERROR', errno: null,
+      }));
+      if (probeEpoch !== epoch || !proxy.isRunning()) {
+        return { slotAlive: null, triggered: false, reason: 'stale_epoch' };
+      }
+      if (tcp?.ok) {
+        consecutiveOriginTcpTimeouts = 0;
+        const t = now();
+        const eofWindowMs = Number.isFinite(recentEofWindowMs) && recentEofWindowMs > 0 ? recentEofWindowMs : 30_000;
+        const hasRecentEof = lastDataPlaneEofAt !== null && (t - lastDataPlaneEofAt) <= eofWindowMs;
+        if (triggerReason === 'exit_probe_failed' && (hasRecentEof || consecutiveExitProbeFailures >= 2)) {
+          const res = triggerFastRenew('upstream_eof_despite_tcp_ok');
+          return {
+            slotAlive: false,
+            spoofedTcp: true,
+            clientToOriginMs: tcp.durationMs ?? null,
+            ...res,
+          };
+        }
+        const tunMaxMs = Number.isFinite(localTunSpoofMaxTcpMs) && localTunSpoofMaxTcpMs >= 0 ? localTunSpoofMaxTcpMs : 10;
+        const localTunSpoof = typeof tcp.durationMs === 'number'
+          && Number.isFinite(tcp.durationMs)
+          && tcp.durationMs <= tunMaxMs;
+        if (triggerReason === 'stderr_burst' && localTunSpoof && hasRecentEof
+            && (consecutiveEofBursts >= 2 || consecutiveExitProbeFailures >= 1)) {
+          const res = triggerFastRenew('upstream_eof_burst_local_tun_spoof');
+          return {
+            slotAlive: false,
+            spoofedTcp: true,
+            clientToOriginMs: tcp.durationMs ?? null,
+            ...res,
+          };
+        }
+        return { slotAlive: true, clientToOriginMs: tcp.durationMs ?? null, triggered: false };
+      }
+      const refused = tcp?.errno === 'ECONNREFUSED' || tcp?.errorCode === 'CONNECTION_REFUSED';
+      if (refused) {
+        const res = triggerFastRenew(`upstream_slot_dead:${triggerReason}`);
+        return { slotAlive: false, refused: true, ...res };
+      }
+      consecutiveOriginTcpTimeouts += 1;
+      if (consecutiveOriginTcpTimeouts >= 2) {
+        const res = triggerFastRenew(`upstream_slot_timeout:${triggerReason}`);
+        return { slotAlive: false, refused: false, ...res };
+      }
+      return { slotAlive: false, refused: false, triggered: false, reason: 'first_timeout_observed' };
+    } finally {
+      originProbeInFlight = false;
+    }
+  }
+
+  function notifyDataPlaneError({ source = 'backend_stderr', errorCode = 'DATA_PLANE_UPSTREAM_ERROR' } = {}) {
+    if (pending || !proxy.isRunning()) return;
+    const t = now();
+    if (UPSTREAM_EOF_ERROR_CODES.has(errorCode)) {
+      lastDataPlaneEofAt = t;
+    }
+    const action = 'backend_upstream_dial_error';
+    emitTelemetry({
+      category: 'tunnel',
+      action,
+      stage: 'data_plane',
+      status: 'error',
+      severity: 'error',
+      errorCode,
+      retryable: true,
+    });
+    if (source === 'backend_stderr' && !renewing) {
+      const windowMs = Number.isFinite(stderrBurstWindowMs) && stderrBurstWindowMs > 0 ? stderrBurstWindowMs : 5_000;
+      const threshold = Number.isInteger(stderrBurstThreshold) && stderrBurstThreshold >= 1 ? stderrBurstThreshold : 2;
+      stderrErrorTimestamps.push(t);
+      while (stderrErrorTimestamps.length > 0 && t - stderrErrorTimestamps[0] > windowMs) {
+        stderrErrorTimestamps.shift();
+      }
+      if (stderrErrorTimestamps.length >= threshold) {
+        stderrErrorTimestamps.length = 0;
+        if (lastDataPlaneEofAt !== null && t - lastDataPlaneEofAt <= windowMs) {
+          const eofWindowMs = Number.isFinite(recentEofWindowMs) && recentEofWindowMs > 0 ? recentEofWindowMs : 30_000;
+          consecutiveEofBursts = (lastEofBurstAt !== null && (t - lastEofBurstAt) <= eofWindowMs)
+            ? consecutiveEofBursts + 1
+            : 1;
+          lastEofBurstAt = t;
+        }
+        void verifyAndRecoverDeadSlot('stderr_burst');
+      }
+    }
+  }
+
+  function notifyExitProbeFailed() {
+    if (pending || renewing || !proxy.isRunning() || !activeOriginInfo) {
+      return Promise.resolve({ slotAlive: null, triggered: false });
+    }
+    consecutiveExitProbeFailures += 1;
+    return verifyAndRecoverDeadSlot('exit_probe_failed');
+  }
+
+  function notifyExitProbeSucceeded() {
+    resetDeadSlotSignals();
+    return { cleared: true };
+  }
+
+  async function renew(activeEpoch, { forceNewBackend = false } = {}) {
     if (activeEpoch !== epoch || pending || !proxy.isRunning()) return;
     if (typeof proxy.reloadConfig !== 'function') return;
     if (proxy.status?.()?.state === 'starting') {
@@ -322,20 +708,44 @@ export function createProductionProxyController({
           || typeof envelope.expiresAt !== 'string') {
         throw fail('PROXY_CONFIG_INVALID', '生产配置校验失败。');
       }
+      currentConfigRevision = envelope.configRevision ?? null;
+      observeBindingRevision(envelope.bindingRevision);
       audit('production_config_verified', {
         requestId: envelope.requestId, configRevision: envelope.configRevision,
         bindingRevision: envelope.bindingRevision,
       });
-      await proxy.reloadConfig({
+      const originMeta = await inspectOriginMetadata(envelope.config);
+      if (activeEpoch !== epoch) {
+        stop();
+        return;
+      }
+      const renewResult = await proxy.reloadConfig({
         binary,
         config: envelope.config,
         configPath,
         expiresAt: envelope.expiresAt,
+        ...(forceNewBackend ? { forceRestart: true } : {}),
       });
       if (activeEpoch !== epoch) {
         stop();
         return;
       }
+      consecutiveRenewalFailures = 0;
+      consecutiveOriginTcpTimeouts = 0;
+      resetDeadSlotSignals();
+      activeOriginInfo = {
+        originHost: originMeta.originHost || null,
+        originIp: originMeta.originIp || null,
+        originPort: originMeta.originPort || 443,
+      };
+      emitOrigin({
+        originHost: activeOriginInfo.originHost,
+        originIp: activeOriginInfo.originIp,
+        originPort: activeOriginInfo.originPort,
+        dnsMs: originMeta.dnsMs ?? null,
+        isRenewal: true,
+        backendReused: Boolean(renewResult?.reused ?? renewResult?.backendReused),
+      });
       audit('proxy_renewal_succeeded', {
         requestId: envelope.requestId, configRevision: envelope.configRevision,
         bindingRevision: envelope.bindingRevision,
@@ -345,6 +755,9 @@ export function createProductionProxyController({
         emitLatency({ trigger: 'error_slow', totalMs: renewOkMs, status: 'degraded', requestId: envelope.requestId || null });
       }
       armLeaseTimers(envelope.expiresAt, activeEpoch);
+      if (proxy.isRunning() && proxy.status?.()?.state === 'running') {
+        queueHeartbeat('running', { errorCode: null });
+      }
     } catch (error) {
       if (activeEpoch !== epoch) return;
       const code = error?.code || 'PROXY_CONFIG_UNAVAILABLE';
@@ -352,17 +765,20 @@ export function createProductionProxyController({
       const remaining = currentExpiresAtMs !== null ? currentExpiresAtMs - now() : 0;
       const canRetry = !fatalRenewalErrors.has(code) && proxy.isRunning() && remaining > minRetryRemainingMs;
       if (canRetry) {
+        consecutiveRenewalFailures += 1;
+        const escalate = consecutiveRenewalFailures >= 2;
         audit('proxy_renewal_retry_scheduled', { code, status: error?.status, requestId: error?.requestId });
         if (!error?._telemetryRecorded) {
           emitTelemetry({
             category: 'tunnel', action: 'lease_renew_retry', stage: 'lease_renew',
-            status: 'warn', severity: 'warn', errorCode: code,
+            status: escalate ? 'error' : 'warn', severity: escalate ? 'error' : 'warn', errorCode: code,
             httpStatus: error?.status ?? null, durationMs: renewMs,
             requestId: error?.requestId || null, retryable: true,
           });
         }
         if (renewTimer !== null) { cancelSchedule(renewTimer); renewTimer = null; }
-        const baseDelay = code === 'PROXY_START_PENDING' ? 500 : retryDelayMs;
+        const stepDelay = backoffSteps[Math.min(consecutiveRenewalFailures - 1, backoffSteps.length - 1)];
+        const baseDelay = code === 'PROXY_START_PENDING' ? 500 : stepDelay;
         const nextDelay = Math.min(baseDelay, Math.max(200, remaining - 2_000));
         renewAtMs = now() + nextDelay;
         renewTimer = schedule(() => {
@@ -430,6 +846,26 @@ export function createProductionProxyController({
 
   function notifyProxyStateChange(nextStatus) {
     const nextState = nextStatus?.state;
+    if (nextState === 'running') {
+      ensureHeartbeatTimer(epoch);
+      queueHeartbeat('running', { errorCode: null });
+    } else if (nextState === 'stopping') {
+      clearHeartbeatTimers();
+    } else if (nextState === 'starting') {
+      queueHeartbeat('starting', { errorCode: null });
+    } else if (nextState === 'degraded') {
+      const code = typeof nextStatus?.errorCode === 'string' && /^[A-Z0-9_]{1,64}$/.test(nextStatus.errorCode)
+        ? nextStatus.errorCode
+        : null;
+      queueHeartbeat('degraded', { errorCode: code });
+    } else if (nextState === 'stopped' || nextState === 'failed' || nextState === 'error') {
+      clearHeartbeatTimers();
+      const rawCode = nextState === 'stopped'
+        ? null
+        : (nextStatus?.lastExitCategory || nextStatus?.errorCode || (nextState === 'failed' ? 'PROXY_FRONTEND_EXITED' : null));
+      const code = typeof rawCode === 'string' && /^[A-Z0-9_]{1,64}$/.test(rawCode) ? rawCode : null;
+      queueHeartbeat(nextState, { errorCode: code });
+    }
     if (nextState === 'running' && queuedImmediateRenew && !pending && !renewing && proxy.isRunning()) {
       queuedImmediateRenew = false;
       if (renewTimer !== null) { cancelSchedule(renewTimer); renewTimer = null; }
@@ -438,9 +874,11 @@ export function createProductionProxyController({
     }
     if ((nextState === 'failed' || nextState === 'stopped') && currentExpiresAtMs !== null && !pending && !renewing) {
       clearTimers();
+      clearHeartbeatTimers();
       currentExpiresAtMs = null;
       renewAtMs = null;
       queuedImmediateRenew = false;
+      resetRuntimeWatchers();
       if (nextState === 'failed') {
         const crashCode = nextStatus?.lastExitCategory || 'PROXY_FRONTEND_EXITED';
         audit('proxy_process_exited', { code: crashCode });
@@ -488,6 +926,8 @@ export function createProductionProxyController({
           || typeof envelope.expiresAt !== 'string') {
         throw fail('PROXY_CONFIG_INVALID', '生产配置校验失败。');
       }
+      currentConfigRevision = envelope.configRevision ?? null;
+      observeBindingRevision(envelope.bindingRevision);
       audit('production_config_verified', {
         requestId: envelope.requestId, configRevision: envelope.configRevision,
         bindingRevision: envelope.bindingRevision,
@@ -501,13 +941,22 @@ export function createProductionProxyController({
         configPath,
         expiresAt: envelope.expiresAt,
       });
-      armLeaseTimers(envelope.expiresAt, startedEpoch);
-      emitOrigin({
+      consecutiveRenewalFailures = 0;
+      consecutiveOriginTcpTimeouts = 0;
+      resetDeadSlotSignals();
+      activeOriginInfo = {
         originHost: originMeta.originHost || null,
         originIp: originMeta.originIp || null,
         originPort: originMeta.originPort || 443,
+      };
+      armLeaseTimers(envelope.expiresAt, startedEpoch);
+      emitOrigin({
+        originHost: activeOriginInfo.originHost,
+        originIp: activeOriginInfo.originIp,
+        originPort: activeOriginInfo.originPort,
         dnsMs: preparedDnsMs,
         connectDurationMs: Math.max(0, now() - startT0),
+        isRenewal: false,
       });
       return started;
     } catch (error) {
@@ -558,9 +1007,14 @@ export function createProductionProxyController({
     start,
     stop,
     stopAndWait,
+    shutdownAndReport,
     status: () => proxy.status(),
     notifySessionRefreshed,
     notifySystemResume,
     notifyProxyStateChange,
+    notifyDataPlaneError,
+    notifyExitProbeFailed,
+    notifyExitProbeSucceeded,
+    triggerFastRenew,
   });
 }

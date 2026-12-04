@@ -53,6 +53,8 @@ test('packaged preload executes in the restricted sandbox and exposes only immut
     accounts: {},
     telemetry: {},
     tickets: {},
+    notifications: {},
+    site: {},
     portal: {},
     browser: {},
   });
@@ -62,8 +64,20 @@ test('packaged preload executes in the restricted sandbox and exposes only immut
   assert.equal(Object.isFrozen(api.accounts), true);
   assert.equal(Object.isFrozen(api.telemetry), true);
   assert.equal(Object.isFrozen(api.tickets), true);
+  assert.equal(Object.isFrozen(api.notifications), true);
+  assert.equal(Object.isFrozen(api.site), true);
   assert.equal(Object.isFrozen(api.portal), true);
   assert.equal(Object.isFrozen(api.browser), true);
+  for (const op of ['notifications.list', 'notifications.markRead', 'notifications.markAllRead', 'notifications.preferencesGet', 'notifications.preferencesUpdate']) {
+    const nRes = await api.notifications.invoke(op, {});
+    assert.equal(nRes.ok, true, `Expected ${op} to pass preload allowlist`);
+  }
+  assert.throws(() => api.notifications.invoke('notifications.deleteAll'));
+  for (const op of ['site.publicConfig', 'site.openDownload']) {
+    const sRes = await api.site.invoke(op, {});
+    assert.equal(sRes.ok, true, `Expected ${op} to pass preload allowlist`);
+  }
+  assert.throws(() => api.site.invoke('site.openArbitraryUrl'));
   for (const op of [
     'accounts.list', 'accounts.importLocal', 'accounts.add', 'accounts.switch', 'accounts.refreshQuota', 'accounts.remove', 'accounts.detectAll',
     'accounts.oauthStart', 'accounts.oauthStatus', 'accounts.oauthSubmitCallback', 'accounts.oauthCancel',
@@ -173,7 +187,7 @@ test('main configuration and the real preload support every desktop platform and
   assert.equal(api.apiBase, 'http://127.0.0.1:4174');
 
   // New v2 accounts ops are all allowlisted in preload.cjs
-  for (const op of ['accounts.usageScan', 'accounts.usageSetDir', 'accounts.groupsList', 'accounts.groupsSave', 'accounts.groupsAssign', 'accounts.wakeupList', 'accounts.wakeupSave', 'accounts.settingsUpdate', 'accounts.totpMigrationPayload', 'accounts.oauthCopyUrl']) {
+  for (const op of ['accounts.usageScan', 'accounts.usageSetDir', 'accounts.groupsList', 'accounts.groupsSave', 'accounts.groupsAssign', 'accounts.wakeupList', 'accounts.wakeupSave', 'accounts.settingsUpdate', 'accounts.totpMigrationPayload', 'accounts.oauthCopyUrl', 'accounts.oauthCaptureNow', 'accounts.oauthFocusWindow']) {
     assert.doesNotThrow(() => api.accounts.invoke(op, { appId: 'antigravity', flowId: 'abcdef123456' }).catch(() => null));
   }
   for (const op of ['telemetry.status', 'telemetry.sync']) {

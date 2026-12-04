@@ -53,11 +53,53 @@ contextBridge.exposeInMainWorld('NoyaDesktop', Object.freeze({
   auth: Object.freeze({ mode: 'browser-pkce', invoke(operation) {
     if (typeof operation !== 'string' || !/^auth\.(?:status|login|cancel|logout)$/.test(operation)) throw new Error('Invalid Noya desktop operation');
     return ipcRenderer.invoke('noya:desktop', { operation });
+  }, onSessionInvalid(listener) {
+    if (typeof listener !== 'function' || typeof ipcRenderer.on !== 'function') return () => {};
+    const wrapped = (_event, payload) => {
+      try {
+        const code = typeof payload?.code === 'string' && /^[A-Z0-9_]{1,64}$/.test(payload.code) ? payload.code : 'SESSION_INVALID';
+        let details;
+        if (payload?.details && typeof payload.details === 'object' && !Array.isArray(payload.details)) {
+          const clean = {};
+          if (typeof payload.details.revokeReason === 'string' && /^[A-Z0-9_]{1,64}$/.test(payload.details.revokeReason)) {
+            clean.revokeReason = payload.details.revokeReason;
+          }
+          if (typeof payload.details.revokedAt === 'string' && payload.details.revokedAt.length <= 64) {
+            clean.revokedAt = payload.details.revokedAt;
+          }
+          if (typeof payload.details.replacedByPlatform === 'string' && ['windows', 'macos', 'linux', 'ios', 'android'].includes(payload.details.replacedByPlatform)) {
+            clean.replacedByPlatform = payload.details.replacedByPlatform;
+          }
+          if (typeof payload.details.replacedByDeviceName === 'string' && payload.details.replacedByDeviceName.length <= 120) {
+            clean.replacedByDeviceName = payload.details.replacedByDeviceName;
+          }
+          if (Object.keys(clean).length) details = clean;
+        }
+        listener(details ? { code, details } : { code });
+      } catch {}
+    };
+    ipcRenderer.on('noya:auth-invalidated', wrapped);
+    return () => {
+      try { ipcRenderer.removeListener?.('noya:auth-invalidated', wrapped); } catch {}
+    };
   } }),
   proxy: Object.freeze({ invoke(operation, args = {}) {
     if (typeof operation !== 'string' || !/^proxy\.(?:status|start|stop|environment|mode\.set)$/.test(operation)
       || !args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Invalid Noya desktop proxy operation');
     return ipcRenderer.invoke('noya:desktop', { ...args, operation });
+  }, onBindingChanged(listener) {
+    if (typeof listener !== 'function' || typeof ipcRenderer.on !== 'function') return () => {};
+    const wrapped = (_event, payload) => {
+      try {
+        const bindingRevision = typeof payload?.bindingRevision === 'string' && payload.bindingRevision.length <= 128 ? payload.bindingRevision : null;
+        const previousBindingRevision = typeof payload?.previousBindingRevision === 'string' && payload.previousBindingRevision.length <= 128 ? payload.previousBindingRevision : null;
+        if (bindingRevision) listener({ previousBindingRevision, bindingRevision });
+      } catch {}
+    };
+    ipcRenderer.on('noya:binding-changed', wrapped);
+    return () => {
+      try { ipcRenderer.removeListener?.('noya:binding-changed', wrapped); } catch {}
+    };
   } }),
   agent: Object.freeze({ invoke(operation, args = {}) {
     if (typeof operation !== 'string' || !/^agent\.(?:adapters|list|inspect|create|start|stop|remove|closeApp|isRunning)$/.test(operation)
@@ -68,7 +110,7 @@ contextBridge.exposeInMainWorld('NoyaDesktop', Object.freeze({
   } }),
   accounts: Object.freeze({
     invoke(operation, args = {}) {
-      if (typeof operation !== 'string' || !/^accounts\.(?:list|importLocal|add|switch|refreshQuota|remove|detectAll|oauthStart|oauthStatus|oauthCopyUrl|oauthSubmitCallback|oauthCancel|importToken|importJson|exportJson|updateMeta|batchRemove|groupsList|groupsSave|groupsRemove|groupsAssign|usageScan|usageSetDir|wakeupList|wakeupSave|wakeupToggle|wakeupRemove|wakeupRunNow|settingsGet|settingsUpdate|totpCompute|totpList|totpSave|totpRemove|totpImport|totpExport|totpMigrationPayload)$/.test(operation)
+      if (typeof operation !== 'string' || !/^accounts\.(?:list|importLocal|add|switch|refreshQuota|remove|detectAll|oauthStart|oauthStatus|oauthCopyUrl|oauthCaptureNow|oauthFocusWindow|oauthSubmitCallback|oauthCancel|importToken|importJson|exportJson|updateMeta|batchRemove|groupsList|groupsSave|groupsRemove|groupsAssign|usageScan|usageSetDir|wakeupList|wakeupSave|wakeupToggle|wakeupRemove|wakeupRunNow|settingsGet|settingsUpdate|totpCompute|totpList|totpSave|totpRemove|totpImport|totpExport|totpMigrationPayload)$/.test(operation)
         || !args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Invalid Noya desktop accounts operation');
       return ipcRenderer.invoke('noya:desktop', { ...args, operation });
     },
@@ -96,6 +138,16 @@ contextBridge.exposeInMainWorld('NoyaDesktop', Object.freeze({
   tickets: Object.freeze({ invoke(operation, args = {}) {
     if (typeof operation !== 'string' || !/^tickets\.(?:list|create|detail|reply)$/.test(operation)
       || !args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Invalid Noya desktop tickets operation');
+    return ipcRenderer.invoke('noya:desktop', { ...args, operation });
+  } }),
+  notifications: Object.freeze({ invoke(operation, args = {}) {
+    if (typeof operation !== 'string' || !/^notifications\.(?:list|markRead|markAllRead|preferencesGet|preferencesUpdate)$/.test(operation)
+      || !args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Invalid Noya desktop notifications operation');
+    return ipcRenderer.invoke('noya:desktop', { ...args, operation });
+  } }),
+  site: Object.freeze({ invoke(operation, args = {}) {
+    if (typeof operation !== 'string' || !/^site\.(?:publicConfig|openDownload)$/.test(operation)
+      || !args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Invalid Noya desktop site operation');
     return ipcRenderer.invoke('noya:desktop', { ...args, operation });
   } }),
   portal: Object.freeze({

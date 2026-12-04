@@ -166,6 +166,7 @@ test('v1.17 startConfig and reloadConfig accept 10m expiry, hot-swap without sta
 
   const cfg1 = { inbounds: [{ type: 'mixed', listen: '127.0.0.1', listen_port: 17899 }], outbounds: [{ type: 'block', tag: 'b1' }] };
   const cfg2 = { inbounds: [{ type: 'mixed', listen: '127.0.0.1', listen_port: 17899 }], outbounds: [{ type: 'block', tag: 'b2' }] };
+  const cfg3 = { inbounds: [{ type: 'mixed', listen: '127.0.0.1', listen_port: 17899 }], outbounds: [{ type: 'block', tag: 'b3' }] };
 
   // > 11 minutes rejected
   await assert.rejects(
@@ -209,7 +210,7 @@ test('v1.17 startConfig and reloadConfig accept 10m expiry, hot-swap without sta
   await assert.rejects(
     supervisor.reloadConfig({
       binary: 'sing-box',
-      config: cfg2,
+      config: cfg3,
       configPath: 'runtime.json',
       expiresAt: new Date(currentTime + 600_000).toISOString(),
       listenTimeoutMs: 80,
@@ -285,4 +286,85 @@ test('classifySingBoxStderr maps crash diagnostics to allowlisted enums cleanly'
   assert.equal(classifySingBoxStderr('start dns/udp[noya-local-dns]: failed'), 'PROXY_DNS_ERROR');
   assert.equal(classifySingBoxStderr('bind socket: Access is denied.'), 'PROXY_ACCESS_DENIED');
   assert.equal(classifySingBoxStderr('unknown opaque crash text 1.2.3.4'), 'PROXY_FRONTEND_EXITED');
+});
+
+test('v1.30 reloadConfig reuses running single-process upstream in-place when identical and emits sanitized stderr events', async () => {
+  let currentTime = 1_760_000_000_000;
+  const timers = new Map();
+  let timerId = 0;
+  const spawned = [];
+  const dataPlaneErrors = [];
+
+  const attachFakeStderr = c => {
+    const handlers = new Map();
+    c.stderr = {
+      on(ev, fn) { if (!handlers.has(ev)) handlers.set(ev, []); handlers.get(ev).push(fn); },
+      emit(ev, chunk) { for (const fn of (handlers.get(ev) || [])) fn(chunk); },
+    };
+    return c;
+  };
+  const supervisor = createLocalProxySupervisor({
+    now: () => currentTime,
+    checkPort: async () => {},
+    probePort: async () => true,
+    onDataPlaneError: info => dataPlaneErrors.push(info),
+    schedule: (fn, delay) => { const id = ++timerId; timers.set(id, { fn, delay }); return id; },
+    cancelSchedule: id => { timers.delete(id); },
+    fs: { writeFile: async () => {}, unlink: async () => {} },
+    spawn: () => {
+      const c = attachFakeStderr(fakeChild());
+      c.killed = false;
+      const origKill = c.kill;
+      c.kill = () => { c.killed = true; origKill(); };
+      spawned.push(c);
+      queueMicrotask(() => c.emit('spawn'));
+      return c;
+    },
+  });
+
+  const makeSigned = (port, uuid) => ({
+    inbounds: [{ type: 'mixed', listen: '127.0.0.1', listen_port: 17899 }],
+    outbounds: [{
+      type: 'vless', tag: 'noya-device', server: 'edge.noyapi.cn', server_port: port,
+      uuid, flow: 'xtls-rprx-vision', tls: { enabled: true, server_name: 'edge.noyapi.cn' },
+    }],
+    route: { final: 'noya-device' },
+  });
+
+  const uuid1 = '11111111-1111-4111-8111-111111111111';
+  await supervisor.startConfig({
+    binary: 'sing-box.exe',
+    config: makeSigned(28100, uuid1),
+    configPath: 'reuse-test.json',
+    expiresAt: new Date(currentTime + 600_000).toISOString(),
+    waitForReady: true,
+  });
+  assert.equal(spawned.length, 1);
+
+  currentTime += 510_000;
+  timers.clear();
+  const reused = await supervisor.reloadConfig({
+    binary: 'sing-box.exe',
+    config: makeSigned(28100, uuid1),
+    configPath: 'reuse-test.json',
+    expiresAt: new Date(currentTime + 600_000).toISOString(),
+  });
+  assert.equal(reused.reused, true);
+  assert.equal(spawned.length, 1, 'must reuse running sing-box process in-place on identical upstream');
+  assert.deepEqual([...timers.values()].map(t => t.delay), [600_000]);
+
+  spawned[0].stderr.emit('data', 'ERROR[0012] outbound/vless[noya-device]: dial tcp 203.0.113.10:28100: connectex: No connection could be made because the target machine actively refused it\n');
+  assert.equal(dataPlaneErrors.length, 1);
+  assert.deepEqual(dataPlaneErrors[0], { source: 'backend_stderr', errorCode: 'DATA_PLANE_UPSTREAM_REFUSED' });
+  assert.doesNotMatch(JSON.stringify(dataPlaneErrors), /203\.0\.113|28100|11111111/);
+
+  const rotated = await supervisor.reloadConfig({
+    binary: 'sing-box.exe',
+    config: makeSigned(28101, '22222222-2222-4222-8222-222222222222'),
+    configPath: 'reuse-test.json',
+    expiresAt: new Date(currentTime + 600_000).toISOString(),
+  });
+  assert.equal(rotated.reused, false);
+  assert.equal(spawned.length, 2);
+  supervisor.stop();
 });

@@ -2,9 +2,17 @@ import { generateKeyPairSync } from 'node:crypto';
 import { startPkceLoopback } from './pkce-loopback.mjs';
 import { validateDeviceSessionRecord } from './device-session-store.mjs';
 import { sanitizeAuthAudit } from './auth-audit.mjs';
+import { normalizeHeartbeatConfigRevision, sanitizeRevokeDetails } from './control-client.mjs';
 
 const fail = (code, message = code) => Object.assign(new Error(message), { code });
 const platforms = new Set(['windows', 'macos', 'linux', 'ios', 'android']);
+const heartbeatStates = new Set(['unknown', 'stopped', 'starting', 'running', 'degraded', 'failed', 'error']);
+const isHeartbeatSessionRejected = error => {
+  if (!error || typeof error !== 'object') return false;
+  if (error.code === 'INVALID_RESPONSE') return false;
+  if (error.status === 401 || error.status === 403) return true;
+  return error.code === 'DEVICE_REVOKED' || error.code === 'SESSION_INVALID' || error.code === 'DEVICE_MISMATCH';
+};
 const clone = value => value == null ? value : structuredClone(value);
 const clock = now => { const value = typeof now === 'function' ? now() : Date.now(); return value instanceof Date ? value.getTime() : Number(value); };
 const readArgs = (kind, args) => {
@@ -27,7 +35,7 @@ const readArgs = (kind, args) => {
  * factory must be the fixed-path control client; no renderer object is passed
  * into this module. The store is an OS-backed device-session store.
  */
-export function createDeviceAuthHost({ platform, appVersion = '0.2.0', deviceName = '定途桌面端', store, createClient, openExternal, onSessionInvalid, onSessionRefreshed, onAudit, onTelemetryEvent = null, onLatencySample = null, startLoopback = startPkceLoopback, now = Date.now, keyPair, callbackTimeoutMs, tunnelMinAccessTtlMs = 180_000 } = {}) {
+export function createDeviceAuthHost({ platform, appVersion = '0.2.3', deviceName = '定途桌面端', store, createClient, openExternal, onSessionInvalid, onSessionRefreshed, onAudit, onTelemetryEvent = null, onLatencySample = null, startLoopback = startPkceLoopback, now = Date.now, keyPair, callbackTimeoutMs, tunnelMinAccessTtlMs = 180_000 } = {}) {
   if (!platforms.has(platform) || typeof appVersion !== 'string' || !appVersion || typeof deviceName !== 'string' || !deviceName.trim() || !store || typeof store.load !== 'function' || typeof store.save !== 'function' || typeof store.clear !== 'function' || typeof store.available !== 'function' || typeof createClient !== 'function' || typeof openExternal !== 'function') throw fail('DEVICE_AUTH_CONFIGURATION_INVALID');
   if ((onSessionInvalid !== undefined && typeof onSessionInvalid !== 'function')
       || (onSessionRefreshed !== undefined && typeof onSessionRefreshed !== 'function')
@@ -97,7 +105,8 @@ export function createDeviceAuthHost({ platform, appVersion = '0.2.0', deviceNam
     audit('session_invalidated', { status: error?.status, code: error?.code, requestId: error?.requestId });
     const failedEpoch = ++epoch;
     record = null;
-    try { await onSessionInvalid?.({ status: error?.status ?? 401, code: error?.code ?? 'AUTH_REQUIRED' }); } catch {}
+    const safeDetails = sanitizeRevokeDetails(error?.details);
+    try { await onSessionInvalid?.({ status: error?.status ?? 401, code: error?.code ?? 'AUTH_REQUIRED', ...(safeDetails ? { details: safeDetails } : {}) }); } catch {}
     try { await storeOp(async () => { if (failedEpoch !== epoch || record) return; await store.clear(); }); } catch {}
   }
   async function persist(next, expectedEpoch = epoch) {
@@ -453,6 +462,114 @@ export function createDeviceAuthHost({ platform, appVersion = '0.2.0', deviceNam
     if (closed || callEpoch !== epoch || !record || record.device.id !== deviceId) throw fail('AUTH_REQUIRED', '设备会话已结束。');
     return clone(value);
   }
+  async function sendTunnelHeartbeat({ configRevision = null, localProxyState = 'unknown', errorCode = null, timeoutMs, skipRefresh = false } = {}) {
+    if (closed) return { ok: false, skipped: true, reason: 'closed' };
+    if (!heartbeatStates.has(localProxyState)) return { ok: false, skipped: true, reason: 'invalid_state' };
+    if (!skipRefresh) {
+      await ready;
+      if (closed || !record) return { ok: false, skipped: true, reason: 'signed_out' };
+      try {
+        await ensureSession();
+      } catch (error) {
+        const errCode = error?.code || 'AUTH_REQUIRED';
+        const invalidated = !record;
+        pushDiag({ code: errCode, requestId: error?.requestId || null });
+        audit('tunnel_heartbeat_failed', { status: error?.status, code: errCode, requestId: error?.requestId });
+        return {
+          ok: false,
+          invalidated,
+          errorCode: errCode,
+          status: error?.status ?? 0,
+          retryable: !invalidated && error?.status !== 401 && error?.status !== 403,
+        };
+      }
+    }
+    if (closed || !record?.device?.id || !record?.session?.accessToken) {
+      return { ok: false, skipped: true, reason: 'signed_out' };
+    }
+    const callEpoch = epoch;
+    const deviceId = record.device.id;
+    const usedToken = record.session.accessToken;
+    const safeRevision = normalizeHeartbeatConfigRevision(configRevision);
+    const safeErrorCode = typeof errorCode === 'string' && /^[A-Z0-9_]{1,64}$/.test(errorCode) ? errorCode : null;
+    const clientVersion = appVersion.trim();
+    const execHeartbeat = tok => {
+      const api = client(tok);
+      if (typeof api?.heartbeat !== 'function') return null;
+      return api.heartbeat({
+        deviceId,
+        clientVersion,
+        configRevision: safeRevision,
+        localProxyState,
+        errorCode: safeErrorCode,
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      });
+    };
+    const firstProbe = client(usedToken);
+    if (typeof firstProbe?.heartbeat !== 'function') {
+      return { ok: false, skipped: true, reason: 'unsupported' };
+    }
+    const handleHeartbeatFailure = async (err, tokenUsed) => {
+      const errCode = err?.code || 'REQUEST_FAILED';
+      pushDiag({ code: errCode, requestId: err?.requestId || null });
+      audit('tunnel_heartbeat_failed', { status: err?.status, code: errCode, requestId: err?.requestId });
+      if (isHeartbeatSessionRejected(err)) {
+        await invalidateSession(err, callEpoch, deviceId, tokenUsed);
+        emitTelemetry({
+          category: 'auth',
+          action: 'tunnel_heartbeat_session_invalid',
+          stage: 'session_refresh',
+          status: 'error',
+          severity: 'warn',
+          errorCode: errCode,
+          httpStatus: err?.status ?? null,
+          requestId: err?.requestId || null,
+          retryable: false,
+        });
+        return { ok: false, invalidated: true, errorCode: errCode, status: err?.status ?? 401, retryable: false };
+      }
+      if (!skipRefresh) {
+        emitTelemetry({
+          category: 'tunnel',
+          action: 'tunnel_heartbeat_failed',
+          stage: 'data_plane',
+          status: 'warn',
+          severity: 'warn',
+          errorCode: errCode,
+          httpStatus: err?.status ?? null,
+          requestId: err?.requestId || null,
+          retryable: true,
+        });
+      }
+      return { ok: false, invalidated: false, errorCode: errCode, status: err?.status ?? 0, retryable: true };
+    };
+    try {
+      await firstProbe.heartbeat({
+        deviceId,
+        clientVersion,
+        configRevision: safeRevision,
+        localProxyState,
+        errorCode: safeErrorCode,
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      });
+      return { ok: true, state: localProxyState, clientVersion, configRevision: safeRevision };
+    } catch (error) {
+      if (!skipRefresh && error?.status === 401 && refreshPromise) {
+        try { await refreshPromise; } catch {}
+      }
+      if (!skipRefresh && error?.status === 401 && !closed && callEpoch === epoch && record?.device?.id === deviceId
+          && record?.session?.accessToken && record.session.accessToken !== usedToken) {
+        const rotatedToken = record.session.accessToken;
+        try {
+          await execHeartbeat(rotatedToken);
+          return { ok: true, state: localProxyState, clientVersion, configRevision: safeRevision };
+        } catch (retryError) {
+          return handleHeartbeatFailure(retryError, rotatedToken);
+        }
+      }
+      return handleHeartbeatFailure(error, usedToken);
+    }
+  }
   function interruptLogin() { ++epoch; try { receiverRef.value?.cancel?.(); } catch {} }
   function cancelLogin() {
     if (committingLogin) return false;
@@ -464,12 +581,18 @@ export function createDeviceAuthHost({ platform, appVersion = '0.2.0', deviceNam
     ready, login, logout, cancelLogin, read,
     refresh: () => refreshSession({ notifyTunnel: true }),
     refreshIfExpiringWithin,
-    snapshot: status, productionConfig, close,
+    snapshot: status, productionConfig, sendTunnelHeartbeat, close,
     recentDiagnostics,
     syncTelemetry: payload => callAuthenticatedClient(api => api.syncTelemetry(payload)),
     listTickets: options => callAuthenticatedClient(api => api.listTickets(options)),
     createTicket: payload => callAuthenticatedClient(api => api.createTicket(payload)),
     getTicket: ticketId => callAuthenticatedClient(api => api.getTicket(ticketId)),
     replyTicket: (ticketId, payload) => callAuthenticatedClient(api => api.replyTicket(ticketId, payload)),
+    listNotifications: options => callAuthenticatedClient(api => api.listNotifications(options)),
+    markNotificationRead: notificationId => callAuthenticatedClient(api => api.markNotificationRead(notificationId)),
+    markAllNotificationsRead: options => callAuthenticatedClient(api => api.markAllNotificationsRead(options)),
+    getNotificationPreferences: () => callAuthenticatedClient(api => api.getNotificationPreferences()),
+    updateNotificationPreferences: patch => callAuthenticatedClient(api => api.updateNotificationPreferences(patch)),
+    getPublicSiteConfig: async () => clone(await createClient({ onResponse: observeResponse }).getPublicSiteConfig()),
   });
 }

@@ -3,13 +3,18 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import {
   CLOUD_CODE_USER_AGENT,
+  WEB_LOGIN_TARGETS,
   buildCloudCodeUserAgent,
+  buildWebSessionProfileScript,
+  cookieMatchesOrigins,
   createOAuthAccountFlowManager,
   detectAuthorizedWebSession,
   exchangeAntigravityCode,
+  extractAuthTokenFromRequestHeaders,
   fetchAntigravityQuota,
   httpRequestWithProxy,
   isTransientNetworkError,
+  isUnauthenticatedLoginUrl,
   normalizeCloudCodeQuotas,
   parseQuotaSummaryResponse,
   refreshAntigravityToken,
@@ -778,4 +783,156 @@ test('httpRequestWithProxy retries transient ECONNRESET/TLS disconnects for GET,
   });
   assert.equal(authAttempts, 1);
   assert.equal(unauthRes.status, 401);
+});
+
+test('metamuse & manus web_window session detection supports expanded origins/cookies, Bearer headers, localStorage JWT, page API, manualConfirm, and blocks login/tracking false positives', async () => {
+  const makeJwt = payload => 'eyJhbGciOiJSUzI1NiJ9.' + Buffer.from(JSON.stringify(payload)).toString('base64url') + '.sig1234567890abcdef';
+  const museJwt = makeJwt({ email: 'muse-user@example.com', name: 'Muse Pro', sub: 'u_muse_1' });
+  const manusJwt = makeJwt({ email: 'manus-user@example.com', sub: 'u_manus_1' });
+
+  // 1. Expanded WEB_LOGIN_TARGETS cover Meta Muse & Manus domains and cookie names
+  assert.ok(WEB_LOGIN_TARGETS.metamuse.origins.includes('https://muse.meta.com'));
+  assert.ok(WEB_LOGIN_TARGETS.metamuse.cookieNames.includes('abra_sess'));
+  assert.ok(WEB_LOGIN_TARGETS.manus.origins.includes('https://manus.ai'));
+  assert.ok(WEB_LOGIN_TARGETS.manus.cookieNames.includes('sessionUid'));
+  assert.ok(WEB_LOGIN_TARGETS.manus.cookieNames.includes('stytch_session'));
+  assert.equal(cookieMatchesOrigins('.muse.meta.com', WEB_LOGIN_TARGETS.metamuse.origins), true);
+  assert.equal(cookieMatchesOrigins('.evil-muse.com', WEB_LOGIN_TARGETS.metamuse.origins), false);
+
+  // 2. Helper guards: unauth login URLs & Bearer extraction
+  assert.equal(isUnauthenticatedLoginUrl('https://manus.im/login?next=/app'), true);
+  assert.equal(isUnauthenticatedLoginUrl('https://accounts.google.com/o/oauth2/v2/auth'), true);
+  assert.equal(isUnauthenticatedLoginUrl('https://muse.ai/app/workspace'), false);
+  assert.equal(extractAuthTokenFromRequestHeaders({ Authorization: `Bearer ${manusJwt}` }), manusJwt);
+  assert.equal(extractAuthTokenFromRequestHeaders({ 'x-auth-token': 'xauth_token_value_1234567890' }), 'xauth_token_value_1234567890');
+  assert.equal(extractAuthTokenFromRequestHeaders({ Authorization: 'Bearer short' }), null);
+
+  // 3. Meta Muse capture via localStorage JWT with ZERO cookies
+  const museFromStorage = detectAuthorizedWebSession({
+    appId: 'metamuse',
+    cookies: [],
+    currentUrl: 'https://muse.ai/dashboard',
+    pageAuth: {
+      accessToken: museJwt,
+      storageSeed: { auth_token: museJwt, user_email: 'muse-user@example.com' },
+      hasStorageAuth: true,
+    },
+  });
+  assert.ok(museFromStorage);
+  assert.equal(museFromStorage.authSource, 'page_storage');
+  assert.equal(museFromStorage.accessToken, museJwt);
+  assert.equal(museFromStorage.email, 'muse-user@example.com');
+  assert.deepEqual(museFromStorage.localStorageSeed, { auth_token: museJwt, user_email: 'muse-user@example.com' });
+
+  // 4. Manus capture via observed Authorization: Bearer header with ZERO cookies
+  const manusFromBearer = detectAuthorizedWebSession({
+    appId: 'manus',
+    cookies: [],
+    currentUrl: 'https://manus.im/app',
+    observedBearerToken: manusJwt,
+  });
+  assert.ok(manusFromBearer);
+  assert.equal(manusFromBearer.authSource, 'bearer_header');
+  assert.equal(manusFromBearer.accessToken, manusJwt);
+  assert.equal(manusFromBearer.email, 'manus-user@example.com');
+
+  // 5. Meta Muse capture via expanded cookie on muse.meta.com
+  const museFromCookie = detectAuthorizedWebSession({
+    appId: 'metamuse',
+    cookies: [{ domain: '.muse.meta.com', name: 'abra_sess', value: 'abra_session_token_9876543210', path: '/', secure: true, httpOnly: true }],
+    currentUrl: 'https://muse.meta.com/studio',
+  });
+  assert.ok(museFromCookie);
+  assert.equal(museFromCookie.authSource, 'cookie');
+  assert.equal(museFromCookie.cookieName, 'abra_sess');
+  assert.equal(museFromCookie.capturedCookies.length, 1);
+  assert.equal(museFromCookie.capturedCookies[0].name, 'abra_sess');
+
+  // 6. Manus capture via same-origin read-only user API probe with ZERO cookies
+  const manusFromApi = detectAuthorizedWebSession({
+    appId: 'manus',
+    cookies: [],
+    currentUrl: 'https://manus.im/app',
+    pageAuth: { sessionVerified: true, email: 'api-manus@example.com', plan: 'PRO' },
+  });
+  assert.ok(manusFromApi);
+  assert.equal(manusFromApi.authSource, 'page_api');
+  assert.equal(manusFromApi.email, 'api-manus@example.com');
+
+  // 7. Manual confirm fallback succeeds on authenticated non-login page with non-tracking domain cookie
+  const manualRes = detectAuthorizedWebSession({
+    appId: 'manus',
+    cookies: [{ domain: '.manus.im', name: 'manus_workspace_state', value: 'ws_opaque_signed_payload_123456', path: '/' }],
+    currentUrl: 'https://manus.im/app',
+    manualConfirm: true,
+  });
+  assert.ok(manualRes);
+  assert.equal(manualRes.authSource, 'manual_confirm');
+
+  // 8. Negative guards: /login URL and tracking/CSRF/Turnstile cookies MUST NEVER misfire
+  assert.equal(detectAuthorizedWebSession({
+    appId: 'manus',
+    cookies: [{ domain: '.manus.im', name: 'manus_workspace_state', value: 'ws_opaque_signed_payload_123456' }],
+    currentUrl: 'https://manus.im/login',
+    manualConfirm: true,
+  }), null);
+  assert.equal(detectAuthorizedWebSession({
+    appId: 'metamuse',
+    cookies: [
+      { domain: '.muse.ai', name: '_ga', value: 'GA1.1.1234567890.1234567890' },
+      { domain: '.muse.ai', name: 'cf_clearance', value: 'cf_clearance_token_1234567890' },
+      { domain: '.muse.ai', name: 'csrf_token', value: 'csrf_secret_1234567890abcdef' },
+      { domain: '.muse.ai', name: 'cf_turnstile_response', value: 'turnstile_1234567890abcdef' },
+    ],
+    currentUrl: 'https://muse.ai/app',
+    manualConfirm: false,
+  }), null);
+  assert.match(buildWebSessionProfileScript('manus'), /\/api\/v1\/user\/me/);
+  assert.match(buildWebSessionProfileScript('metamuse'), /\/api\/auth\/session/);
+
+  // 9. createOAuthAccountFlowManager supports focusWindow & captureNow and saves Bearer + storageSeed + capturedCookies
+  const savedAccounts = [];
+  let focusCalls = 0;
+  let capturedCallback = null;
+  const flowMgr = createOAuthAccountFlowManager({
+    onAccountAuthorized: async input => { savedAccounts.push(input); return { id: input.alias }; },
+    openWebLoginWindow: async ({ onCaptured }) => {
+      capturedCallback = onCaptured;
+      return {
+        ok: true,
+        close: () => {},
+        focus: () => { focusCalls += 1; return true; },
+        captureNow: async () => {
+          await capturedCallback({
+            accessToken: manusJwt,
+            authSource: 'bearer_header',
+            email: 'manus-user@example.com',
+            label: 'manus-user@example.com',
+            capturedCookies: [{ domain: '.manus.im', name: 'sessionUid', value: 'sid_manus_1234567890' }],
+            localStorageSeed: { manus_token: manusJwt },
+            cookieName: 'sessionUid',
+            cookieValue: 'sid_manus_1234567890',
+            cookieHeader: 'sessionUid=sid_manus_1234567890',
+          });
+          return { captured: true, message: null };
+        },
+      };
+    },
+  });
+
+  const started = await flowMgr.start({ appId: 'manus', alias: 'main' });
+  assert.equal(started.mode, 'web_window');
+  assert.equal(started.status, 'pending');
+  assert.equal(flowMgr.focusWindow({ flowId: started.flowId }).focused, true);
+  assert.equal(focusCalls, 1);
+
+  const capRes = await flowMgr.captureNow({ flowId: started.flowId });
+  assert.equal(capRes.captured, true);
+  assert.equal(capRes.status.status, 'completed');
+  assert.equal(savedAccounts.length, 1);
+  assert.equal(savedAccounts[0].oauthToken, manusJwt);
+  assert.equal(savedAccounts[0].extraMeta.authSource, 'bearer_header');
+  assert.deepEqual(savedAccounts[0].extraMeta.localStorageSeed, { manus_token: manusJwt });
+  assert.equal(savedAccounts[0].extraMeta.capturedCookies.length, 1);
+  flowMgr.dispose();
 });

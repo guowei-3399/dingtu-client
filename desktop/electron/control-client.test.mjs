@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createControlClient, CLIENT_PATHS, ControlClientError, normalizeTunnelStatus } from './control-client.mjs';
+import { createControlClient, CLIENT_PATHS, ControlClientError, normalizeHeartbeatConfigRevision, normalizeTunnelStatus } from './control-client.mjs';
 import { createPkceRequest } from './pkce.mjs';
 
 const token = 'device-token-1234567890';
@@ -416,4 +416,197 @@ test('v1.26 syncTelemetry validates extended event fields, latencySamples, backw
   }), { code: 'VALIDATION_ERROR' });
 
   assert.equal(postedBodies.length, countBefore);
+});
+
+test('v1.31 heartbeat supports bounded per-request timeoutMs, configRevision normalization, and sanitized revocation messages', async () => {
+  const fullCfgRev = 'cfg-' + 'a'.repeat(64);
+  const normalized = normalizeHeartbeatConfigRevision(fullCfgRev);
+  assert.equal(normalized.length, 64);
+  assert.equal(normalized, 'cfg-' + 'a'.repeat(60));
+  assert.equal(normalizeHeartbeatConfigRevision(42), 42);
+  assert.equal(normalizeHeartbeatConfigRevision('rev-1.2_3'), 'rev-1.2_3');
+  assert.equal(normalizeHeartbeatConfigRevision('bad revision!'), null);
+  assert.equal(normalizeHeartbeatConfigRevision(null), null);
+
+  const calls = [];
+  const client = createControlClient({
+    baseUrl: 'https://control.example.test',
+    production: false,
+    timeoutMs: 15000,
+    tokenProvider: async () => token,
+    fetch: async (_url, init) => {
+      calls.push(init);
+      return response(204, null);
+    },
+  });
+  await client.heartbeat({
+    deviceId: 'device-1',
+    clientVersion: '0.2.3',
+    configRevision: normalized,
+    localProxyState: 'running',
+    errorCode: null,
+    timeoutMs: 600,
+  });
+  assert.deepEqual(JSON.parse(calls[0].body), {
+    deviceId: 'device-1',
+    clientVersion: '0.2.3',
+    configRevision: normalized,
+    localProxy: { host: '127.0.0.1', port: 17899, state: 'running' },
+    errorCode: null,
+  });
+
+  // Per-request timeoutMs overrides client 15s default for bounded before-quit heartbeat
+  const hangingClient = createControlClient({
+    baseUrl: 'https://control.example.test',
+    production: false,
+    timeoutMs: 15000,
+    tokenProvider: async () => token,
+    fetch: async () => new Promise(() => {}),
+  });
+  const startedAt = Date.now();
+  await assert.rejects(
+    hangingClient.heartbeat({
+      deviceId: 'device-1',
+      clientVersion: '0.2.3',
+      configRevision: null,
+      localProxyState: 'stopped',
+      errorCode: null,
+      timeoutMs: 40,
+    }),
+    error => error.code === 'REQUEST_TIMEOUT',
+  );
+  assert.ok(Date.now() - startedAt < 500, 'bounded heartbeat timeout must not wait for 15s client default');
+
+  // DEVICE_REVOKED and DEVICE_MISMATCH return safe Chinese messages without leaking response secrets
+  for (const [status, code, expectedRe] of [
+    [401, 'DEVICE_REVOKED', /撤销/],
+    [403, 'DEVICE_MISMATCH', /身份校验失败/],
+    [401, 'SESSION_INVALID', /失效/],
+  ]) {
+    const errClient = createControlClient({
+      baseUrl: 'https://control.example.test',
+      production: false,
+      tokenProvider: async () => token,
+      fetch: async () => response(status, { error: { code, message: 'SECRET_LEAK', request_id: 'req_hb_err' } }),
+    });
+    await assert.rejects(
+      errClient.heartbeat({ deviceId: 'device-1', clientVersion: '0.2.3', configRevision: null, localProxyState: 'running', errorCode: null }),
+      err => err.status === status && err.code === code && expectedRe.test(err.message) && !err.message.includes('SECRET_LEAK'),
+    );
+  }
+});
+
+test('v1.33/v1.34 control client parses structured 401 DEVICE_REVOKED details, notifications, preferences, public site-config, and ticket close rating', async () => {
+  const calls = [];
+  const notifId = 'ntf_' + 'a'.repeat(32);
+  const ticketId = 'tkt_' + 'b'.repeat(32);
+  const client = createControlClient({
+    baseUrl: 'https://control.example.test',
+    production: false,
+    tokenProvider: async () => token,
+    fetch: async (url, init) => {
+      calls.push({ url, init });
+      if (url.includes('/api/v1/client/notifications/read-all')) return response(200, { ok: true, markedCount: 2, unreadCount: 0 });
+      if (url.includes(`/api/v1/client/notifications/${notifId}/read`)) return response(200, { ok: true, unreadCount: 1 });
+      if (url.includes('/api/v1/client/notifications')) return response(200, { data_source: 'real', unreadCount: 2, unreadTicketCount: 1, items: [], nextCursor: null });
+      if (url.includes('/api/v1/client/notification-preferences')) return response(200, { data_source: 'real', preferences: { emailTicketUpdates: false, emailSubscriptionNotices: true, emailQuotaWarnings: true, emailEnterpriseNotices: true }, lockedCategories: ['device_security', 'exit_ip', 'account_security', 'subscription_expired'] });
+      if (url.includes('/api/v1/public/site-config')) return response(200, { data_source: 'real', site: { announcement: '维护公告' }, releases: { minimumVersion: '0.2.3', platforms: [] } });
+      if (url.includes(`/api/v1/client/tickets/${ticketId}/messages`)) return response(200, { ticket: { ticketId, status: 'closed' }, message: null });
+      return response(200, {});
+    },
+  });
+
+  // Notifications list, read, read-all
+  const listRes = await client.listNotifications({ unreadOnly: true, category: 'exit_ip', limit: 20, cursor: 'cur_1' });
+  assert.equal(listRes.unreadCount, 2);
+  assert.equal(calls[0].url, 'https://control.example.test/api/v1/client/notifications?unreadOnly=true&category=exit_ip&limit=20&cursor=cur_1');
+  assert.equal(calls[0].init.headers.Authorization, `Bearer ${token}`);
+
+  await client.markNotificationRead(notifId);
+  assert.equal(calls[1].url, `https://control.example.test/api/v1/client/notifications/${notifId}/read`);
+  assert.equal(calls[1].init.method, 'POST');
+
+  await client.markAllNotificationsRead({ category: 'ticket' });
+  assert.equal(calls[2].url, 'https://control.example.test/api/v1/client/notifications/read-all');
+  assert.deepEqual(JSON.parse(calls[2].init.body), { category: 'ticket' });
+
+  // Notification preferences GET & PATCH
+  await client.getNotificationPreferences();
+  assert.equal(calls[3].url, 'https://control.example.test/api/v1/client/notification-preferences');
+  assert.equal(calls[3].init.method, 'GET');
+
+  await client.updateNotificationPreferences({ emailTicketUpdates: false });
+  assert.equal(calls[4].init.method, 'PATCH');
+  assert.deepEqual(JSON.parse(calls[4].init.body), { emailTicketUpdates: false });
+
+  // Public site-config (unauthenticated, no Bearer header)
+  const pubClient = createControlClient({
+    baseUrl: 'https://control.example.test',
+    production: false,
+    fetch: async (url, init) => {
+      calls.push({ url, init });
+      return response(200, { data_source: 'real', site: { announcement: '公共公告' }, releases: { minimumVersion: '0.2.3', platforms: [] } });
+    },
+  });
+  const siteCfg = await pubClient.getPublicSiteConfig();
+  assert.equal(siteCfg.site.announcement, '公共公告');
+  assert.equal(calls[5].url, 'https://control.example.test/api/v1/public/site-config');
+  assert.equal(calls[5].init.headers.Authorization, undefined);
+
+  // Ticket close with optional rating + comment & reopen
+  await client.replyTicket(ticketId, { action: 'close', body: '', rating: 5, comment: ' 响应很快 ' });
+  assert.deepEqual(JSON.parse(calls[6].init.body), { body: '', action: 'close', rating: 5, comment: '响应很快' });
+  await client.replyTicket(ticketId, { action: 'reopen', body: '现象复现' });
+  assert.deepEqual(JSON.parse(calls[7].init.body), { body: '现象复现', action: 'reopen' });
+
+  // Reject invalid inputs before dispatch
+  const beforeInvalid = calls.length;
+  await assert.rejects(client.listNotifications({ category: 'unknown_cat' }), { code: 'VALIDATION_ERROR' });
+  await assert.rejects(client.markNotificationRead('bad_id'), { code: 'VALIDATION_ERROR' });
+  await assert.rejects(client.updateNotificationPreferences({ lockedCategories: [] }), { code: 'VALIDATION_ERROR' });
+  await assert.rejects(client.updateNotificationPreferences({}), { code: 'VALIDATION_ERROR' });
+  await assert.rejects(client.replyTicket(ticketId, { action: 'close', comment: '缺少评分' }), { code: 'VALIDATION_ERROR' });
+  await assert.rejects(client.replyTicket(ticketId, { action: 'close', rating: 6 }), { code: 'VALIDATION_ERROR' });
+  await assert.rejects(client.replyTicket(ticketId, { action: 'reply', body: 'hi', rating: 5 }), { code: 'VALIDATION_ERROR' });
+  assert.equal(calls.length, beforeInvalid);
+
+  // Structured 401 DEVICE_REVOKED details parsing & sanitization + legacy compatibility
+  const revokedClient = createControlClient({
+    baseUrl: 'https://control.example.test',
+    production: false,
+    tokenProvider: async () => token,
+    fetch: async () => response(401, {
+      error: {
+        code: 'DEVICE_REVOKED',
+        message: 'RAW_UPSTREAM_TEXT',
+        request_id: 'req_rev_1',
+        details: {
+          revokeReason: 'PERSONAL_SINGLE_TERMINAL_SUPERSEDED',
+          revokedAt: '2026-11-25T12:00:00Z',
+          replacedByPlatform: 'android',
+          replacedByDeviceName: 'Pixel 9',
+          extraSecret: 'must_strip',
+        },
+      },
+    }),
+  });
+  await assert.rejects(revokedClient.getMe(), err =>
+    err.status === 401
+    && err.code === 'DEVICE_REVOKED'
+    && err.requestId === 'req_rev_1'
+    && !err.message.includes('RAW_UPSTREAM_TEXT')
+    && err.details?.revokeReason === 'PERSONAL_SINGLE_TERMINAL_SUPERSEDED'
+    && err.details?.replacedByPlatform === 'android'
+    && err.details?.replacedByDeviceName === 'Pixel 9'
+    && err.details?.extraSecret === undefined);
+
+  // Legacy 401 DEVICE_REVOKED without details still works cleanly
+  const legacyClient = createControlClient({
+    baseUrl: 'https://control.example.test',
+    production: false,
+    tokenProvider: async () => token,
+    fetch: async () => response(401, { error: { code: 'DEVICE_REVOKED', request_id: 'req_rev_old' } }),
+  });
+  await assert.rejects(legacyClient.getMe(), err =>
+    err.status === 401 && err.code === 'DEVICE_REVOKED' && err.details === undefined);
 });

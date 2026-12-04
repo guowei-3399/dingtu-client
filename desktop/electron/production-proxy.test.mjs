@@ -341,6 +341,7 @@ test('safe_tunnel hardening: starting-state deferral, wall-clock watchdog/resume
     loadTransport: () => ({ getConfig() {} }),
     environmentModeProvider: () => 'safe_tunnel',
     controlOrigin: 'https://dingtu.noyapi.cn',
+    resolveHostIps: async () => ['203.0.113.56'],
     onAudit: (event, details) => audited.push(sanitizeAuthAudit(event, details)),
     auth: {
       productionConfig: async () => {
@@ -456,4 +457,648 @@ test('isSafeBootstrapHostIp and defaultResolveHostIps reject Clash Fake-IP / pri
   });
   assert.deepEqual(mixed, ['198.51.100.88']);
   assert.equal(resolverCreated, false);
+});
+
+test('v1.30 tiered renewal backoff (3s->5s->8s), >=2 retry escalation, hardDeadline telemetry, renew emitOrigin sync, and 3-5s dead-slot fast recovery', async () => {
+  let currentTime = Date.parse('2026-11-25T00:00:00Z');
+  let running = false;
+  let round = 0;
+  let renewFailureMode = null;
+  let tcpProbeResult = { ok: true, durationMs: 28, errorCode: null, errno: null };
+  const tcpProbeCalls = [];
+  const originEvents = [];
+  const telemetryEvents = [];
+  const audited = [];
+  const promoteCalls = [];
+  const timers = new Map();
+  const intervals = new Map();
+  let timerSeq = 0;
+  let intervalSeq = 0;
+
+  const controller = createProductionProxyController({
+    now: () => currentTime,
+    schedule: (fn, delay) => { const id = ++timerSeq; timers.set(id, { fn, delay }); return id; },
+    cancelSchedule: id => { timers.delete(id); },
+    scheduleInterval: (fn, delay) => { const id = ++intervalSeq; intervals.set(id, { fn, delay }); return id; },
+    cancelInterval: id => { intervals.delete(id); },
+    watchdogIntervalMs: 15_000,
+    originProbeIntervalMs: 25_000,
+    fastRenewCooldownMs: 20_000,
+    probeOriginTcp: async (host, port, timeoutMs) => {
+      tcpProbeCalls.push({ host, port, timeoutMs });
+      return tcpProbeResult;
+    },
+    onOriginResolved: info => originEvents.push(info),
+    onTelemetryEvent: ev => telemetryEvents.push(ev),
+    onAudit: (event, details) => audited.push(sanitizeAuthAudit(event, details)),
+    binary: 'bundled-sing-box',
+    configPath: 'runtime.json',
+    hasBinary: () => true,
+    loadTransport: () => ({ getConfig() {} }),
+    resolveHostIps: async () => ['203.0.113.56'],
+    auth: {
+      productionConfig: async () => {
+        if (renewFailureMode) throw Object.assign(new Error('transient'), { code: renewFailureMode });
+        round += 1;
+        return {
+          data_source: 'production',
+          config: {
+            inbounds: [{ type: 'mixed', listen: '127.0.0.1', listen_port: 17899 }],
+            outbounds: [{
+              type: 'vless', tag: 'noya-device', server: '203.0.113.56', server_port: 29000 + round,
+              uuid: `00000000-0000-4000-8000-00000000002${round}`,
+              tls: { enabled: true, server_name: 'edge.noyapi.cn' },
+            }],
+            route: { final: 'noya-device' },
+          },
+          expiresAt: new Date(currentTime + 600_000).toISOString(),
+          bindingRevision: 'binding-5',
+          configRevision: 'cfg-' + String(round).padStart(64, '0'),
+        };
+      },
+    },
+    proxy: {
+      isRunning: () => running,
+      status: () => ({ state: running ? 'running' : 'stopped' }),
+      startConfig: async () => { running = true; return { state: 'running' }; },
+      reloadConfig: async input => {
+        promoteCalls.push({ forceNewBackend: Boolean(input.forceRestart) });
+        return { state: 'running', reused: false };
+      },
+      stop: () => { running = false; return { state: 'stopped' }; },
+    },
+  });
+
+  await controller.start();
+  assert.equal(originEvents.length, 1);
+  assert.equal(originEvents[0].originPort, 29001);
+  assert.equal(originEvents[0].isRenewal, false);
+  const originInterval = [...intervals.values()].find(i => i.delay === 25_000);
+  assert.ok(originInterval, '25s lightweight TCP origin probe interval must be armed');
+
+  // 1. Tiered backoff 3s -> 5s -> 8s and >=2 retry error escalation
+  const flushAsync = async () => { await new Promise(r => setImmediate(r)); await new Promise(r => setImmediate(r)); };
+  currentTime += 510_000;
+  renewFailureMode = 'PROXY_LISTEN_TIMEOUT';
+  const scheduledRenew = [...timers.entries()].find(([, v]) => v.delay === 510_000);
+  timers.delete(scheduledRenew[0]);
+  scheduledRenew[1].fn();
+  await flushAsync();
+  assert.ok([...timers.values()].some(t => t.delay === 3_000), '1st retry delay must be 3000ms');
+  assert.equal(telemetryEvents.at(-1).action, 'lease_renew_retry');
+  assert.equal(telemetryEvents.at(-1).status, 'warn');
+
+  currentTime += 3_000;
+  const r2 = [...timers.entries()].find(([, v]) => v.delay === 3_000);
+  timers.delete(r2[0]);
+  r2[1].fn();
+  await flushAsync();
+  assert.ok([...timers.values()].some(t => t.delay === 5_000), '2nd retry delay must be 5000ms');
+  assert.equal(telemetryEvents.at(-1).status, 'error', '2nd consecutive retry must escalate to error for fast flush');
+
+  currentTime += 5_000;
+  const r3 = [...timers.entries()].find(([, v]) => v.delay === 5_000);
+  timers.delete(r3[0]);
+  r3[1].fn();
+  await flushAsync();
+  assert.ok([...timers.values()].some(t => t.delay === 8_000), '3rd retry delay must be 8000ms');
+  assert.equal(telemetryEvents.at(-1).status, 'error');
+
+  // Recovery on 4th attempt syncs emitOrigin with new port 29002 and resets backoff
+  currentTime += 8_000;
+  renewFailureMode = null;
+  const r4 = [...timers.entries()].find(([, v]) => v.delay === 8_000);
+  timers.delete(r4[0]);
+  r4[1].fn();
+  await flushAsync();
+  assert.equal(originEvents.length, 2);
+  assert.equal(originEvents[1].originPort, 29002);
+  assert.equal(originEvents[1].isRenewal, true);
+
+  // 2. EXIT_PROBE_FAILED when jy TCP IS reachable -> MUST NOT wastefully renew!
+  tcpProbeResult = { ok: true, durationMs: 32, errorCode: null, errno: null };
+  const probeAlive = await controller.notifyExitProbeFailed();
+  assert.equal(probeAlive.slotAlive, true);
+  assert.equal(probeAlive.triggered, false);
+  assert.equal(tcpProbeCalls.at(-1)?.port, 29002, 'TCP probe must target refreshed renewal port 29002');
+  assert.equal(promoteCalls.length, 1);
+
+  // 3. 2 backend_stderr upstream dial errors within 5s -> TCP verify -> ECONNREFUSED -> instant fast renew!
+  currentTime += 1_000;
+  tcpProbeResult = { ok: false, durationMs: 12, errorCode: 'CONNECTION_REFUSED', errno: 'ECONNREFUSED' };
+  controller.notifyDataPlaneError({ source: 'backend_stderr', errorCode: 'DATA_PLANE_UPSTREAM_REFUSED' });
+  await new Promise(r => setImmediate(r));
+  assert.equal(promoteCalls.length, 1, '1st stderr error alone must not trigger probe yet');
+  currentTime += 1_000;
+  controller.notifyDataPlaneError({ source: 'backend_stderr', errorCode: 'DATA_PLANE_UPSTREAM_REFUSED' });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.equal(promoteCalls.length, 2, '2nd stderr error within 5s must verify TCP and trigger fast renew');
+  assert.equal(promoteCalls.at(-1).forceNewBackend, true);
+  assert.equal(originEvents.at(-1).originPort, 29003);
+  assert.ok(audited.some(e => e?.event === 'proxy_fast_renewal_triggered' && e?.code === 'UPSTREAM_SLOT_DEAD'));
+  assert.ok(telemetryEvents.some(e => e.stage === 'data_plane' && e.errorCode === 'UPSTREAM_SLOT_DEAD'));
+
+  // 4. Cooldown suppresses second fast-renew within 20s
+  currentTime += 5_000;
+  const cooled = controller.triggerFastRenew('upstream_slot_dead');
+  assert.equal(cooled.triggered, false);
+  assert.equal(cooled.reason, 'cooldown');
+
+  // 5. After 20s cooldown, 2 consecutive TCP timeouts on 25s origin probe trigger fast renew
+  currentTime += 25_000;
+  tcpProbeResult = { ok: false, durationMs: 1500, errorCode: 'REQUEST_TIMEOUT', errno: 'ETIMEDOUT' };
+  const activeOriginInterval = [...intervals.values()].find(i => i.delay === 25_000);
+  activeOriginInterval.fn();
+  await new Promise(r => setImmediate(r));
+  assert.equal(promoteCalls.length, 2, 'single TCP timeout must wait for 2nd consecutive timeout');
+  activeOriginInterval.fn();
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.equal(promoteCalls.length, 3, '2nd consecutive TCP timeout must trigger fast renew');
+
+  // 6. hardDeadlineTimer firing MUST emit PROXY_LEASE_EXPIRED telemetry before stop()
+  currentTime += 600_000;
+  const hardTimer = [...timers.entries()].find(([, v]) => v.delay === 600_000);
+  assert.ok(hardTimer);
+  timers.delete(hardTimer[0]);
+  hardTimer[1].fn();
+  assert.equal(running, false);
+  assert.ok(telemetryEvents.some(e => e.action === 'lease_expired' && e.errorCode === 'PROXY_LEASE_EXPIRED'));
+});
+
+test('v1.31 desktop heartbeat: state transitions with coalescing, 45s periodic while running, and renewal revision update', async () => {
+  let currentTime = Date.parse('2026-11-25T08:00:00Z');
+  let running = false;
+  let state = 'stopped';
+  let seq = 0;
+  const timers = new Map();
+  const intervals = new Map();
+  let timerSeq = 0;
+  const heartbeats = [];
+  let inFlightCount = 0;
+  let maxConcurrent = 0;
+  let blockFirstHeartbeat = null;
+  let firstHeartbeatEntered = null;
+  const firstEnteredPromise = new Promise(resolve => { firstHeartbeatEntered = resolve; });
+
+  let controller;
+  const proxy = {
+    isRunning: () => running,
+    status: () => ({ state }),
+    startConfig: async () => {
+      state = 'starting';
+      controller.notifyProxyStateChange({ state: 'starting' });
+      running = true;
+      state = 'running';
+      controller.notifyProxyStateChange({ state: 'running' });
+      return { state: 'running' };
+    },
+    reloadConfig: async () => ({ state: 'running' }),
+    stop: () => {
+      running = false;
+      state = 'stopping';
+      controller.notifyProxyStateChange({ state: 'stopping' });
+      state = 'stopped';
+      controller.notifyProxyStateChange({ state: 'stopped' });
+      return { state: 'stopped' };
+    },
+  };
+
+  controller = createProductionProxyController({
+    now: () => currentTime,
+    schedule: (fn, delay) => { const id = ++timerSeq; timers.set(id, { fn, delay }); return id; },
+    cancelSchedule: id => { timers.delete(id); },
+    scheduleInterval: (fn, delay) => { const id = ++timerSeq; intervals.set(id, { fn, delay }); return id; },
+    cancelInterval: id => { intervals.delete(id); },
+    binary: 'bundled-sing-box',
+    configPath: 'runtime.json',
+    hasBinary: () => true,
+    loadTransport: () => ({ getConfig() {} }),
+    auth: {
+      snapshot: () => ({ status: 'authenticated' }),
+      productionConfig: async () => {
+        seq += 1;
+        return {
+          data_source: 'production',
+          config: { inbounds: [], outbounds: [] },
+          expiresAt: new Date(currentTime + 600_000).toISOString(),
+          bindingRevision: `binding-${seq}`,
+          configRevision: 'cfg-' + String(seq).repeat(64).slice(0, 64),
+          requestId: `req_hb_${seq}`,
+        };
+      },
+      sendTunnelHeartbeat: async payload => {
+        inFlightCount += 1;
+        maxConcurrent = Math.max(maxConcurrent, inFlightCount);
+        heartbeats.push(payload);
+        try {
+          if (heartbeats.length === 1) {
+            firstHeartbeatEntered();
+            await new Promise(resolve => { blockFirstHeartbeat = resolve; });
+          }
+          return { ok: true };
+        } finally {
+          inFlightCount -= 1;
+        }
+      },
+    },
+    proxy,
+  });
+
+  await controller.start();
+  await firstEnteredPromise;
+  // While `starting` is still in flight, rapid transitions coalesce into latest state without concurrent overlap
+  controller.notifyProxyStateChange({ state: 'degraded', errorCode: 'EXIT_PROBE_FAILED' });
+  controller.notifyProxyStateChange({ state: 'running' });
+  blockFirstHeartbeat();
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  assert.equal(maxConcurrent, 1, 'heartbeats must never overlap concurrently');
+  assert.deepEqual(
+    heartbeats.map(h => h.localProxyState),
+    ['starting', 'running'],
+    'intermediate degraded while starting was in flight should coalesce to latest running state',
+  );
+  assert.equal(heartbeats[1].configRevision, 'cfg-' + '1'.repeat(64));
+
+  // Verify 45s periodic interval is armed while running
+  const hbInterval = [...intervals.values()].find(i => i.delay === 45_000);
+  assert.ok(hbInterval, '45s periodic heartbeat interval must be armed while running');
+
+  // Fire 45s periodic tick -> sends running heartbeat with latest configRevision
+  hbInterval.fn();
+  await new Promise(r => setImmediate(r));
+  assert.equal(heartbeats.length, 3);
+  assert.equal(heartbeats[2].localProxyState, 'running');
+  assert.equal(heartbeats[2].configRevision, 'cfg-' + '1'.repeat(64));
+
+  // Renew updates configRevision and emits updated running heartbeat
+  controller.notifySessionRefreshed();
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.equal(heartbeats.at(-1).localProxyState, 'running');
+  assert.equal(heartbeats.at(-1).configRevision, 'cfg-' + '2'.repeat(64));
+
+  // Stopping skips invalid `stopping` state, dispatches `stopped`, and disarms 45s timer
+  controller.stop();
+  await new Promise(r => setImmediate(r));
+  assert.equal(heartbeats.some(h => h.localProxyState === 'stopping'), false);
+  assert.equal(heartbeats.at(-1).localProxyState, 'stopped');
+  assert.equal([...intervals.values()].some(i => i.delay === 45_000), false, '45s interval must clear on stop');
+});
+
+test('v1.31 desktop heartbeat: 401 DEVICE_REVOKED stops forwarding immediately while transient errors keep running and retry', async () => {
+  let currentTime = Date.parse('2026-11-25T08:00:00Z');
+  let running = false;
+  let state = 'stopped';
+  const intervals = new Map();
+  let timerSeq = 0;
+  const heartbeats = [];
+  let stopCalls = 0;
+  let nextResult = { ok: true };
+
+  let controller;
+  const proxy = {
+    isRunning: () => running,
+    status: () => ({ state }),
+    startConfig: async () => {
+      running = true;
+      state = 'running';
+      controller.notifyProxyStateChange({ state: 'running' });
+      return { state: 'running' };
+    },
+    reloadConfig: async () => ({ state: 'running' }),
+    stop: () => {
+      stopCalls += 1;
+      running = false;
+      state = 'stopped';
+      controller.notifyProxyStateChange({ state: 'stopped' });
+      return { state: 'stopped' };
+    },
+  };
+
+  controller = createProductionProxyController({
+    now: () => currentTime,
+    schedule: () => ++timerSeq,
+    cancelSchedule: () => {},
+    scheduleInterval: (fn, delay) => { const id = ++timerSeq; intervals.set(id, { fn, delay }); return id; },
+    cancelInterval: id => { intervals.delete(id); },
+    binary: 'bundled-sing-box',
+    configPath: 'runtime.json',
+    hasBinary: () => true,
+    loadTransport: () => ({ getConfig() {} }),
+    auth: {
+      snapshot: () => ({ status: 'authenticated' }),
+      productionConfig: async () => ({
+        data_source: 'production',
+        config: { inbounds: [], outbounds: [] },
+        expiresAt: new Date(currentTime + 600_000).toISOString(),
+        bindingRevision: 'binding-1',
+        configRevision: 'cfg-' + 'b'.repeat(64),
+      }),
+      sendTunnelHeartbeat: async payload => {
+        heartbeats.push(payload);
+        return nextResult;
+      },
+    },
+    proxy,
+  });
+
+  await controller.start();
+  await new Promise(r => setImmediate(r));
+  const hbInterval = [...intervals.values()].find(i => i.delay === 45_000);
+  assert.ok(hbInterval);
+
+  // Transient network/5xx error preserves running proxy and retries on next 45s tick
+  nextResult = { ok: false, invalidated: false, errorCode: 'NETWORK_ERROR', status: 0, retryable: true };
+  hbInterval.fn();
+  await new Promise(r => setImmediate(r));
+  assert.equal(running, true, 'transient network error must not stop proxy');
+  assert.equal(stopCalls, 0);
+
+  // Next 45s tick succeeds cleanly
+  nextResult = { ok: true };
+  hbInterval.fn();
+  await new Promise(r => setImmediate(r));
+  assert.equal(running, true);
+  assert.equal(heartbeats.length, 3);
+
+  // 401 DEVICE_REVOKED (invalidated: true) immediately stops proxy forwarding and avoids duplicate stopped heartbeat
+  nextResult = { ok: false, invalidated: true, errorCode: 'DEVICE_REVOKED', status: 401, retryable: false };
+  hbInterval.fn();
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.equal(running, false, '401 DEVICE_REVOKED must stop local proxy immediately');
+  assert.equal(stopCalls, 1);
+  assert.equal(heartbeats.length, 4, 'must not emit redundant stopped heartbeat after 401 session invalidation');
+  assert.equal([...intervals.values()].some(i => i.delay === 45_000), false);
+});
+
+test('v1.31 shutdownAndReport stops forwarding immediately, sends bounded <=800ms stopped heartbeat, and never blocks quit on hung network', async () => {
+  let running = true;
+  let stopCalls = 0;
+  let logoutCalls = 0;
+  const calls = [];
+  const controller = createProductionProxyController({
+    binary: 'bundled-sing-box',
+    configPath: 'runtime.json',
+    hasBinary: () => true,
+    loadTransport: () => ({ getConfig() {} }),
+    auth: {
+      snapshot: () => ({ status: 'authenticated' }),
+      logout: async () => { logoutCalls += 1; },
+      productionConfig: async () => ({
+        data_source: 'production',
+        config: { inbounds: [], outbounds: [] },
+        expiresAt: new Date(Date.now() + 600_000).toISOString(),
+        bindingRevision: 'binding-1',
+        configRevision: 'cfg-' + 'c'.repeat(64),
+      }),
+      // Simulate a completely blackholed network request that never resolves
+      sendTunnelHeartbeat: payload => {
+        calls.push(payload);
+        return new Promise(() => {});
+      },
+    },
+    proxy: {
+      isRunning: () => running,
+      status: () => ({ state: running ? 'running' : 'stopped' }),
+      startConfig: async () => ({ state: 'running' }),
+      stop: () => { stopCalls += 1; running = false; return { state: 'stopped' }; },
+    },
+  });
+
+  const t0 = Date.now();
+  const res = await controller.shutdownAndReport({ timeoutMs: 120 });
+  const elapsed = Date.now() - t0;
+
+  assert.equal(running, false, 'proxy forwarding must stop immediately on shutdown');
+  assert.equal(stopCalls, 1);
+  assert.equal(logoutCalls, 0, 'normal exit must never revoke device login session');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].localProxyState, 'stopped');
+  assert.equal(calls[0].skipRefresh, true);
+  assert.ok(calls[0].timeoutMs <= 120 && calls[0].timeoutMs <= 700);
+  assert.equal(res.timedOut, true);
+  assert.ok(elapsed < 600, `bounded shutdown heartbeat took ${elapsed}ms, must never hang quit`);
+});
+
+test('v1.33 production controller emits onBindingChanged when bindingRevision updates on renewal', async () => {
+  let currentTime = Date.parse('2026-11-25T12:00:00Z');
+  let running = false;
+  let revSeq = 0;
+  const bindingEvents = [];
+  let controller;
+  const proxy = {
+    isRunning: () => running,
+    status: () => ({ state: running ? 'running' : 'stopped' }),
+    startConfig: async () => { running = true; return { state: 'running' }; },
+    reloadConfig: async () => ({ state: 'running' }),
+    stop: () => { running = false; return { state: 'stopped' }; },
+  };
+  controller = createProductionProxyController({
+    now: () => currentTime,
+    schedule: () => 1,
+    cancelSchedule: () => {},
+    scheduleInterval: () => 1,
+    cancelInterval: () => {},
+    binary: 'bundled-sing-box',
+    configPath: 'runtime.json',
+    hasBinary: () => true,
+    loadTransport: () => ({ getConfig() {} }),
+    onBindingChanged: info => bindingEvents.push(info),
+    auth: {
+      productionConfig: async () => {
+        revSeq += 1;
+        return {
+          data_source: 'production',
+          config: { inbounds: [], outbounds: [] },
+          expiresAt: new Date(currentTime + 600_000).toISOString(),
+          bindingRevision: revSeq <= 2 ? 'binding-10' : 'binding-11',
+          configRevision: 'cfg-' + String(revSeq).repeat(64).slice(0, 64),
+        };
+      },
+    },
+    proxy,
+  });
+
+  await controller.start();
+  assert.equal(bindingEvents.length, 0, 'initial binding observation must not emit a change');
+  // Same bindingRevision on 1st renewal -> no change event
+  controller.notifySessionRefreshed();
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.equal(bindingEvents.length, 0);
+  // Changed bindingRevision on 2nd renewal -> emits previous -> new
+  controller.notifySessionRefreshed();
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(bindingEvents, [{ previousBindingRevision: 'binding-10', bindingRevision: 'binding-11' }]);
+});
+
+test('dead-slot TUN-spoof fast recovery: 1ms fake tcp.ok + EOF/consecutive probe failures, notifyExitProbeSucceeded reset, local TUN stderr burst, and anti-storm sliding-window budget', async () => {
+  let currentTime = Date.parse('2026-11-26T11:00:00Z');
+  let running = false;
+  let seq = 0;
+  let tcpProbeResult = { ok: true, durationMs: 1, errorCode: null, errno: null };
+  const promoteCalls = [];
+  const audited = [];
+
+  const flushAsync = async () => {
+    for (let i = 0; i < 6; i += 1) await new Promise(r => setImmediate(r));
+  };
+
+  const controller = createProductionProxyController({
+    now: () => currentTime,
+    schedule: () => 1,
+    cancelSchedule: () => {},
+    scheduleInterval: () => 1,
+    cancelInterval: () => {},
+    binary: 'bundled-sing-box',
+    configPath: 'runtime.json',
+    hasBinary: () => true,
+    loadTransport: () => ({ getConfig() {} }),
+    resolveHostIps: async () => ['203.0.113.56'],
+    probeOriginTcp: async () => tcpProbeResult,
+    onAudit: (event, details) => audited.push({ event, ...(details || {}) }),
+    fastRenewCooldownMs: 20_000,
+    fastRenewWindowMs: 120_000,
+    fastRenewMaxPerWindow: 2,
+    recentEofWindowMs: 30_000,
+    localTunSpoofMaxTcpMs: 10,
+    stderrBurstWindowMs: 5_000,
+    stderrBurstThreshold: 2,
+    auth: {
+      productionConfig: async () => {
+        seq += 1;
+        return {
+          data_source: 'production',
+          config: {
+            inbounds: [{ type: 'mixed', tag: 'noya-local', listen: '127.0.0.1', listen_port: 17899 }],
+            outbounds: [{ type: 'vless', tag: 'noya-device', server: 'edge.noyapi.cn', server_port: 29100 + seq }],
+          },
+          expiresAt: new Date(currentTime + 600_000).toISOString(),
+          bindingRevision: 'binding-20',
+          configRevision: 'cfg-' + String(seq).padStart(64, 'a'),
+        };
+      },
+    },
+    proxy: {
+      isRunning: () => running,
+      status: () => ({ state: running ? 'running' : 'stopped' }),
+      startConfig: async () => { running = true; return { state: 'running' }; },
+      reloadConfig: async opts => { promoteCalls.push(opts); return { state: 'running', reused: false }; },
+      stop: () => { running = false; return { state: 'stopped' }; },
+    },
+  });
+
+  await controller.start();
+  assert.equal(running, true);
+  assert.equal(promoteCalls.length, 0);
+
+  // 1. Single EXIT_PROBE_FAILED with NO recent EOF and fake 1ms tcp.ok -> must NOT mis-trigger!
+  tcpProbeResult = { ok: true, durationMs: 1, errorCode: null, errno: null };
+  const singleFailNoEof = await controller.notifyExitProbeFailed();
+  assert.equal(singleFailNoEof.slotAlive, true);
+  assert.equal(singleFailNoEof.triggered, false);
+  assert.equal(promoteCalls.length, 0);
+
+  // 2. notifyExitProbeSucceeded() clears failure counter & EOF state -> next single EXIT_PROBE_FAILED still does NOT trigger!
+  controller.notifyDataPlaneError({ source: 'backend_stderr', errorCode: 'DATA_PLANE_UPSTREAM_EOF' });
+  controller.notifyExitProbeSucceeded();
+  currentTime += 1_000;
+  const afterResetSingleFail = await controller.notifyExitProbeFailed();
+  assert.equal(afterResetSingleFail.slotAlive, true);
+  assert.equal(afterResetSingleFail.triggered, false);
+  assert.equal(promoteCalls.length, 0);
+
+  // 3. 2nd consecutive EXIT_PROBE_FAILED (even with NO EOF and tcp.ok=true) -> triggers fast renew!
+  currentTime += 1_000;
+  const secondConsecFail = await controller.notifyExitProbeFailed();
+  await flushAsync();
+  assert.equal(secondConsecFail.slotAlive, false);
+  assert.equal(secondConsecFail.spoofedTcp, true);
+  assert.equal(secondConsecFail.triggered, true);
+  assert.equal(secondConsecFail.reason, 'upstream_eof_despite_tcp_ok');
+  assert.equal(promoteCalls.length, 1);
+
+  // 4. Within 20s cooldown -> blocked by cooldown (does NOT consume window budget)
+  currentTime += 5_000;
+  controller.notifyDataPlaneError({ source: 'backend_stderr', errorCode: 'DATA_PLANE_UPSTREAM_EOF' });
+  const inCooldown = await controller.notifyExitProbeFailed();
+  assert.equal(inCooldown.triggered, false);
+  assert.equal(inCooldown.reason, 'cooldown');
+  assert.equal(promoteCalls.length, 1);
+
+  // 5. After 20s cooldown: fake 1ms tcp.ok + recent DATA_PLANE_UPSTREAM_RESET + EXIT_PROBE_FAILED -> triggers 2nd fast renew in 120s window!
+  currentTime += 20_000;
+  controller.notifyExitProbeSucceeded();
+  controller.notifyDataPlaneError({ source: 'backend_stderr', errorCode: 'DATA_PLANE_UPSTREAM_RESET' });
+  currentTime += 2_000;
+  const eofPlusProbe = await controller.notifyExitProbeFailed();
+  await flushAsync();
+  assert.equal(eofPlusProbe.slotAlive, false);
+  assert.equal(eofPlusProbe.spoofedTcp, true);
+  assert.equal(eofPlusProbe.triggered, true);
+  assert.equal(eofPlusProbe.reason, 'upstream_eof_despite_tcp_ok');
+  assert.equal(promoteCalls.length, 2);
+
+  // 6. Sliding-window anti-storm budget (max 2 per 120_000ms): even after 20s cooldown (t+55s), 3rd fast renew is rate_limited!
+  currentTime += 30_000;
+  controller.notifyDataPlaneError({ source: 'backend_stderr', errorCode: 'DATA_PLANE_UPSTREAM_EOF' });
+  const budgetBlocked = await controller.notifyExitProbeFailed();
+  assert.equal(budgetBlocked.triggered, false);
+  assert.equal(budgetBlocked.reason, 'rate_limited');
+  assert.equal(promoteCalls.length, 2);
+
+  // 7. After 120_000ms elapses since 1st fast renew, stale EOF (>30s) must NOT trigger on single EXIT_PROBE_FAILED
+  currentTime += 90_000;
+  controller.notifyExitProbeSucceeded();
+  controller.notifyDataPlaneError({ source: 'backend_stderr', errorCode: 'DATA_PLANE_UPSTREAM_EOF' });
+  currentTime += 31_000;
+  const staleEofSingleFail = await controller.notifyExitProbeFailed();
+  assert.equal(staleEofSingleFail.slotAlive, true);
+  assert.equal(staleEofSingleFail.triggered, false);
+  assert.equal(promoteCalls.length, 2);
+
+  // 8. stderr_burst with real remote RTT (28ms > 10ms) does NOT trigger local TUN spoof path
+  controller.notifyExitProbeSucceeded();
+  tcpProbeResult = { ok: true, durationMs: 28, errorCode: null, errno: null };
+  for (let i = 0; i < 4; i += 1) {
+    currentTime += 200;
+    controller.notifyDataPlaneError({ source: 'backend_stderr', errorCode: 'DATA_PLANE_UPSTREAM_EOF' });
+    await flushAsync();
+  }
+  assert.equal(promoteCalls.length, 2, 'normal 28ms RTT must not trigger local TUN spoof fast renew');
+
+  // 9. stderr_burst with local TUN fake 2ms tcp.ok: 2 consecutive EOF bursts trigger upstream_eof_burst_local_tun_spoof!
+  currentTime += 35_000;
+  controller.notifyExitProbeSucceeded();
+  tcpProbeResult = { ok: true, durationMs: 2, errorCode: null, errno: null };
+  controller.notifyDataPlaneError({ source: 'backend_stderr', errorCode: 'DATA_PLANE_UPSTREAM_EOF' });
+  currentTime += 200;
+  controller.notifyDataPlaneError({ source: 'backend_stderr', errorCode: 'DATA_PLANE_UPSTREAM_EOF' });
+  await flushAsync();
+  assert.equal(promoteCalls.length, 2, '1st EOF burst without prior exit probe failure waits for 2nd burst');
+  currentTime += 500;
+  controller.notifyDataPlaneError({ source: 'backend_stderr', errorCode: 'DATA_PLANE_UPSTREAM_EOF' });
+  currentTime += 200;
+  controller.notifyDataPlaneError({ source: 'backend_stderr', errorCode: 'DATA_PLANE_UPSTREAM_EOF' });
+  await flushAsync();
+  assert.equal(promoteCalls.length, 3, '2nd consecutive EOF burst under 2ms local TUN spoof must trigger fast renew');
+
+  // 10. stderr_burst with local TUN fake 3ms tcp.ok + consecutiveExitProbeFailures >= 1 triggers immediately on 1st burst!
+  currentTime += 130_000;
+  tcpProbeResult = { ok: true, durationMs: 3, errorCode: null, errno: null };
+  const firstFail = await controller.notifyExitProbeFailed();
+  assert.equal(firstFail.triggered, false);
+  currentTime += 500;
+  controller.notifyDataPlaneError({ source: 'backend_stderr', errorCode: 'DATA_PLANE_UPSTREAM_REFUSED' });
+  currentTime += 200;
+  controller.notifyDataPlaneError({ source: 'backend_stderr', errorCode: 'DATA_PLANE_UPSTREAM_REFUSED' });
+  await flushAsync();
+  assert.equal(promoteCalls.length, 4, '1st EOF burst with prior exit probe failure under 3ms local TUN spoof must trigger fast renew');
+  assert.ok(audited.filter(e => e.event === 'proxy_fast_renewal_triggered').length >= 4);
 });

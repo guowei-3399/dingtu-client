@@ -7,10 +7,11 @@ export const AUTH_AUDIT_EVENTS = Object.freeze([
   'login_started', 'callback_received', 'session_exchange_succeeded', 'session_persisted',
   'login_failed', 'logout_started', 'logout_completed', 'account_read_started',
   'account_read_succeeded', 'account_read_failed',
-  'tunnel_authorization_received', 'proxy_start_requested', 'production_config_verified', 'proxy_start_failed',
+  'tunnel_authorization_received', 'tunnel_heartbeat_failed', 'proxy_start_requested', 'production_config_verified', 'proxy_start_failed',
   'proxy_renewal_started', 'proxy_renewal_succeeded', 'proxy_renewal_retry_scheduled', 'proxy_renewal_failed',
+  'proxy_fast_renewal_triggered', 'proxy_exit_probe_failed',
   'proxy_process_exited', 'proxy_resume_renewal', 'proxy_lease_expired',
-  'environment_mode_changed', 'ipc_operation_failed',
+  'environment_mode_changed', 'ipc_operation_failed', 'process_exception',
   'device_session_response', 'account_response',
 ]);
 const events = new Set(AUTH_AUDIT_EVENTS);
@@ -21,7 +22,7 @@ const codes = new Set([
   'AUTHORIZATION_TIMEOUT', 'AUTHORIZATION_DENIED', 'CALLBACK_INVALID',
   'SECURE_STORE_UNAVAILABLE', 'SECURE_STORE_OPERATION_FAILED', 'DEVICE_SESSION_INVALID',
   'INVALID_RESPONSE', 'REQUEST_TIMEOUT', 'NETWORK_ERROR', 'REQUEST_FAILED',
-  'DEVICE_LIMIT_REACHED', 'IDENTITY_UNAVAILABLE', 'INSUFFICIENT_SCOPE',
+  'DEVICE_LIMIT_REACHED', 'DEVICE_REVOKED', 'DEVICE_MISMATCH', 'TRAFFIC_QUOTA_EXHAUSTED', 'FORBIDDEN', 'IDENTITY_UNAVAILABLE', 'INSUFFICIENT_SCOPE',
   'VALIDATION_ERROR', 'RATE_LIMITED', 'INTERNAL_ERROR', 'AUTH_UNAVAILABLE',
   'CONFIG_AUTHORIZATION_INVALID', 'SUBSCRIPTION_DISABLED', 'PRODUCTION_MAPPING_NOT_READY',
   'BRIDGE_UNAVAILABLE', 'PRODUCTION_LEASE_UNAVAILABLE', 'PROXY_CONFIG_INVALID',
@@ -29,10 +30,14 @@ const codes = new Set([
   'PROXY_PORT_IN_USE', 'PROXY_BINARY_UNAVAILABLE', 'PROXY_START_FAILED', 'PROXY_CONTROL_FAILED',
   'PROXY_START_PENDING', 'PROXY_LEASE_EXPIRED', 'PROXY_FRONTEND_EXITED',
   'PROXY_ACCESS_DENIED', 'PROXY_DNS_ERROR', 'PROXY_ROUTE_ERROR',
-  'PROXY_SPAWN_ERROR', 'PROXY_LISTEN_TIMEOUT',
+  'PROXY_SPAWN_ERROR', 'PROXY_LISTEN_TIMEOUT', 'PROXY_CONNECT_FAILED',
+  'UPSTREAM_SLOT_DEAD', 'EXIT_PROBE_FAILED',
+  'DATA_PLANE_UPSTREAM_REFUSED', 'DATA_PLANE_UPSTREAM_EOF', 'DATA_PLANE_UPSTREAM_RESET',
+  'DATA_PLANE_UPSTREAM_TIMEOUT', 'DATA_PLANE_UPSTREAM_TLS_ERROR',
   'DESKTOP_OPERATION_FAILED', 'AGENT_STOP_FAILED', 'AGENT_STOP_UNAVAILABLE',
   'JS_TYPE_ERROR', 'JS_RANGE_ERROR', 'JS_REFERENCE_ERROR', 'JS_SYNTAX_ERROR',
   'IPC_UNCAUGHT', 'IPC_MESSAGE_INVALID', 'AGENT_ADAPTER_UNKNOWN',
+  'UNCAUGHT_EXCEPTION', 'UNHANDLED_REJECTION', 'RENDERER_PROCESS_GONE',
   'PROFILE_INVALID', 'PROFILE_TEMPLATE_INVALID', 'SAFE_ENV_INVALID',
 ]);
 

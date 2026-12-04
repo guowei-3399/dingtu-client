@@ -3,8 +3,16 @@ import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { isTunnelEnvironmentMode } from './environment-mode.mjs';
-import { buildCleanChromeUserAgent, isNonPublicLocalUrl } from './oauth-browser-window.mjs';
-import { WEB_LOGIN_TARGETS, buildWebSessionProfileScript, detectAuthorizedWebSession } from './oauth-account-flow.mjs';
+import { buildCleanChromeUserAgent, isGoogleAuthUrl, isNonPublicLocalUrl } from './oauth-browser-window.mjs';
+import {
+  WEB_LOGIN_TARGETS,
+  buildWebSessionProfileScript,
+  cookieMatchesOrigins,
+  detectAuthorizedWebSession,
+  extractAuthTokenFromRequestHeaders,
+  httpRequestWithProxy,
+  isUnauthenticatedLoginUrl,
+} from './oauth-account-flow.mjs';
 import { buildIsolatedChromeAppLaunchSpec, findSystemChromiumBrowser } from './external-oauth-browser.mjs';
 
 export const BROWSER_APPLICATIONS = Object.freeze([
@@ -82,6 +90,8 @@ export function createIsolatedBrowserHost({
   const records = new Map();
   const chromeAppRecords = new Map();
   const downloadProtected = new WeakSet();
+  const sessionBearerObservers = new WeakMap();
+  const headerHookAttached = new WeakSet();
   let epoch = 0, currentScope = null, closeBarrier = Promise.resolve();
 
   function currentMode() {
@@ -92,6 +102,17 @@ export function createIsolatedBrowserHost({
     const cleanUa = buildCleanChromeUserAgent(rawUa);
     if (typeof ses.setUserAgent === 'function') {
       ses.setUserAgent(cleanUa);
+    }
+    if (!headerHookAttached.has(ses) && typeof ses.webRequest?.onBeforeSendHeaders === 'function') {
+      headerHookAttached.add(ses);
+      ses.webRequest.onBeforeSendHeaders((details, callback) => {
+        const headers = { ...(details.requestHeaders || {}) };
+        const observer = sessionBearerObservers.get(ses);
+        if (typeof observer === 'function') {
+          try { observer(details.url, headers); } catch {}
+        }
+        callback({ requestHeaders: headers });
+      });
     }
     return { cleanUa };
   }
@@ -167,97 +188,139 @@ export function createIsolatedBrowserHost({
     })();
   }
   async function migrateOrSeedSessionCookies(ses, { appId, partitionSlot, scope, officialUrl }) {
-    if (typeof ses?.cookies?.get !== 'function' || typeof ses?.cookies?.set !== 'function') return false;
+    const normalizedApp = appId === 'gemini' ? 'gemini-web' : appId;
+    const targetOrigins = WEB_LOGIN_TARGETS[normalizedApp]?.origins || (officialUrl ? [new URL(officialUrl).origin] : []);
+    const targetHosts = targetOrigins.map(o => { try { return new URL(o).hostname.toLowerCase(); } catch { return ''; } }).filter(Boolean);
+    const seedResult = { seededCookies: false, localStorageSeed: null, targetOrigins, targetHosts };
+    if (typeof ses?.cookies?.get !== 'function' || typeof ses?.cookies?.set !== 'function') return seedResult;
     try {
       const existing = await ses.cookies.get({});
-      if (detectAuthorizedWebSession({ appId, cookies: existing })) return false;
+      const alreadyHasSessionCookie = Boolean(detectAuthorizedWebSession({ appId, cookies: existing }));
 
-      const targetOrigins = WEB_LOGIN_TARGETS[appId]?.origins || (officialUrl ? [new URL(officialUrl).origin] : []);
-      const targetHosts = targetOrigins.map(o => { try { return new URL(o).hostname.toLowerCase(); } catch { return ''; } }).filter(Boolean);
       const matchesTargetHost = domain => {
         const clean = String(domain || '').replace(/^\./, '').toLowerCase();
         if (!clean) return false;
         return targetHosts.some(h => clean === h || h.endsWith(`.${clean}`) || clean.endsWith(`.${h}`));
       };
 
-      const legacyScopes = typeof legacyScopesProvider === 'function'
-        ? (Array.isArray(legacyScopesProvider()) ? legacyScopesProvider() : [])
-        : [];
-      for (const legacyScope of legacyScopes) {
-        if (!legacyScope || legacyScope === scope) continue;
-        try {
-          const legacyHash = createHash('sha256').update(JSON.stringify([legacyScope, appId, partitionSlot])).digest('hex');
-          const legacySes = session.fromPartition('persist:dingtu-browser-' + legacyHash);
-          if (typeof legacySes?.cookies?.get !== 'function') continue;
-          const legacyCookies = await legacySes.cookies.get({});
-          if (!detectAuthorizedWebSession({ appId, cookies: legacyCookies })) continue;
-          let copied = 0;
-          for (const c of legacyCookies) {
-            if (!c?.name || typeof c.value !== 'string' || !matchesTargetHost(c.domain)) continue;
-            const host = String(c.domain).replace(/^\./, '');
-            const cookieUrl = `https://${host}${c.path && c.path.startsWith('/') ? c.path : '/'}`;
-            try {
-              await ses.cookies.set({
-                url: cookieUrl,
-                name: c.name,
-                value: c.value,
-                ...(String(c.domain).startsWith('.') ? { domain: c.domain } : {}),
-                path: c.path || '/',
-                secure: c.secure !== false,
-                httpOnly: Boolean(c.httpOnly),
-                ...(Number.isFinite(c.expirationDate) ? { expirationDate: c.expirationDate } : {}),
-                ...(c.sameSite ? { sameSite: c.sameSite } : {}),
-              });
-              copied += 1;
-            } catch {}
-          }
-          if (copied > 0) return true;
-        } catch {}
+      // 1. One-time migration from legacy device-scoped partitions belonging to this same Dingtu user
+      if (!alreadyHasSessionCookie) {
+        const legacyScopes = typeof legacyScopesProvider === 'function'
+          ? (Array.isArray(legacyScopesProvider()) ? legacyScopesProvider() : [])
+          : [];
+        for (const legacyScope of legacyScopes) {
+          if (!legacyScope || legacyScope === scope) continue;
+          try {
+            const legacyHash = createHash('sha256').update(JSON.stringify([legacyScope, appId, partitionSlot])).digest('hex');
+            const legacySes = session.fromPartition('persist:dingtu-browser-' + legacyHash);
+            if (typeof legacySes?.cookies?.get !== 'function') continue;
+            const legacyCookies = await legacySes.cookies.get({});
+            if (!detectAuthorizedWebSession({ appId, cookies: legacyCookies })) continue;
+            let copied = 0;
+            for (const c of legacyCookies) {
+              if (!c?.name || typeof c.value !== 'string' || !matchesTargetHost(c.domain)) continue;
+              const host = String(c.domain).replace(/^\./, '');
+              const cookieUrl = `https://${host}${c.path && c.path.startsWith('/') ? c.path : '/'}`;
+              try {
+                await ses.cookies.set({
+                  url: cookieUrl,
+                  name: c.name,
+                  value: c.value,
+                  ...(String(c.domain).startsWith('.') ? { domain: c.domain } : {}),
+                  path: c.path || '/',
+                  secure: c.secure !== false,
+                  httpOnly: Boolean(c.httpOnly),
+                  ...(Number.isFinite(c.expirationDate) ? { expirationDate: c.expirationDate } : {}),
+                  ...(c.sameSite ? { sameSite: c.sameSite } : {}),
+                });
+                copied += 1;
+              } catch {}
+            }
+            if (copied > 0) {
+              seedResult.seededCookies = true;
+              return seedResult;
+            }
+          } catch {}
+        }
       }
 
       if (typeof slotCookieSeedProvider === 'function') {
         const seed = await Promise.resolve(slotCookieSeedProvider({ appId, alias: partitionSlot })).catch(() => null);
         const primaryOrigin = targetOrigins[0] || (officialUrl ? new URL(officialUrl).origin : null);
-        if (seed && primaryOrigin) {
-          const pairs = [];
-          if (typeof seed.cookieHeader === 'string' && seed.cookieHeader.trim()) {
-            for (const part of seed.cookieHeader.split(';')) {
-              const eq = part.indexOf('=');
-              if (eq <= 0) continue;
-              const name = part.slice(0, eq).trim();
-              const value = part.slice(eq + 1).trim();
-              if (name && value) pairs.push([name, value]);
-            }
-          }
-          if (seed.cookieName && seed.cookieValue && !pairs.some(([n]) => n === seed.cookieName)) {
-            pairs.unshift([seed.cookieName, seed.cookieValue]);
-          }
+        if (seed?.localStorageSeed && typeof seed.localStorageSeed === 'object' && Object.keys(seed.localStorageSeed).length > 0) {
+          seedResult.localStorageSeed = seed.localStorageSeed;
+        }
+        if (!alreadyHasSessionCookie && seed && primaryOrigin) {
           let seeded = 0;
-          const primaryHost = new URL(primaryOrigin).hostname;
-          for (const [name, value] of pairs) {
-            try {
-              await ses.cookies.set({
-                url: `${primaryOrigin}/`,
-                name,
-                value,
-                domain: name.startsWith('__Host-') ? undefined : `.${primaryHost.replace(/^www\./, '')}`,
-                path: '/',
-                secure: true,
-                httpOnly: true,
-              });
-              seeded += 1;
-            } catch {
+          if (Array.isArray(seed.capturedCookies) && seed.capturedCookies.length > 0) {
+            for (const c of seed.capturedCookies) {
+              if (!c?.name || typeof c.value !== 'string') continue;
+              const rawDomain = typeof c.domain === 'string' && c.domain.trim() ? c.domain.trim() : '';
+              if (rawDomain && !matchesTargetHost(rawDomain)) continue;
+              const host = rawDomain ? rawDomain.replace(/^\./, '') : new URL(primaryOrigin).hostname;
+              const cookiePath = typeof c.path === 'string' && c.path.startsWith('/') ? c.path : '/';
+              const cookieUrl = `https://${host}${cookiePath}`;
               try {
-                await ses.cookies.set({ url: `${primaryOrigin}/`, name, value, path: '/', secure: true });
+                await ses.cookies.set({
+                  url: cookieUrl,
+                  name: c.name,
+                  value: c.value,
+                  ...(!c.name.startsWith('__Host-') && rawDomain.startsWith('.') ? { domain: rawDomain } : {}),
+                  path: cookiePath,
+                  secure: c.secure !== false,
+                  httpOnly: Boolean(c.httpOnly),
+                  ...(Number.isFinite(c.expirationDate) ? { expirationDate: c.expirationDate } : {}),
+                  ...(typeof c.sameSite === 'string' && c.sameSite ? { sameSite: c.sameSite } : {}),
+                });
                 seeded += 1;
-              } catch {}
+              } catch {
+                try {
+                  await ses.cookies.set({ url: `${primaryOrigin}/`, name: c.name, value: c.value, path: '/', secure: true });
+                  seeded += 1;
+                } catch {}
+              }
             }
           }
-          if (seeded > 0) return true;
+          if (seeded === 0) {
+            const pairs = [];
+            if (typeof seed.cookieHeader === 'string' && seed.cookieHeader.trim()) {
+              for (const part of seed.cookieHeader.split(';')) {
+                const eq = part.indexOf('=');
+                if (eq <= 0) continue;
+                const name = part.slice(0, eq).trim();
+                const value = part.slice(eq + 1).trim();
+                if (name && value) pairs.push([name, value]);
+              }
+            }
+            if (seed.cookieName && seed.cookieValue && !pairs.some(([n]) => n === seed.cookieName)) {
+              pairs.unshift([seed.cookieName, seed.cookieValue]);
+            }
+            const primaryHost = new URL(primaryOrigin).hostname;
+            for (const [name, value] of pairs) {
+              try {
+                await ses.cookies.set({
+                  url: `${primaryOrigin}/`,
+                  name,
+                  value,
+                  domain: name.startsWith('__Host-') ? undefined : `.${primaryHost.replace(/^www\./, '')}`,
+                  path: '/',
+                  secure: true,
+                  httpOnly: true,
+                });
+                seeded += 1;
+              } catch {
+                try {
+                  await ses.cookies.set({ url: `${primaryOrigin}/`, name, value, path: '/', secure: true });
+                  seeded += 1;
+                } catch {}
+              }
+            }
+          }
+          if (seeded > 0) seedResult.seededCookies = true;
         }
       }
     } catch {}
-    return false;
+    return seedResult;
   }
   async function closeAll() {
     ++epoch;
@@ -438,18 +501,25 @@ export function createIsolatedBrowserHost({
         valid: true, ses: session.fromPartition('persist:dingtu-browser-' + partitionHash),
         windows: new Set(), main: null, pending: null,
         lastCapturedDigest: null, lastProbedCookieDigest: null, lastProfileCaptured: false, lastProbedUrl: null,
+        observedBearerToken: null, pendingLocalStorageSeed: null, localStorageSeedApplied: false,
       };
       records.set(recordKey, record);
       record.ready = configureSession(record);
     }
     try { await record.ready; } catch (error) { if (records.get(recordKey) === record) records.delete(recordKey); throw error; }
     assertActive(record);
-    await migrateOrSeedSessionCookies(record.ses, {
+    const seedInfo = await migrateOrSeedSessionCookies(record.ses, {
       appId: input.appId,
       partitionSlot,
       scope,
       officialUrl: entry.officialUrl,
     });
+    if (seedInfo?.localStorageSeed && !record.localStorageSeedApplied) {
+      record.pendingLocalStorageSeed = {
+        entries: seedInfo.localStorageSeed,
+        targetHosts: seedInfo.targetHosts || [],
+      };
+    }
     assertActive(record);
     applySessionIdentity(record.ses);
     const result = {
@@ -515,34 +585,98 @@ export function createIsolatedBrowserHost({
         Promise.resolve().then(() => win.loadURL(targetUrl)).then(finishOk, finishErr);
       });
     }
+    async function applyPendingLocalStorageSeed(targetWin) {
+      const pendingSeed = record.pendingLocalStorageSeed;
+      if (!pendingSeed || record.localStorageSeedApplied || targetWin.isDestroyed?.() || !active(record)) return;
+      if (typeof targetWin.webContents?.executeJavaScript !== 'function') return;
+      const currentUrl = typeof targetWin.webContents?.getURL === 'function' ? targetWin.webContents.getURL() : '';
+      let host = '';
+      try { host = new URL(currentUrl).hostname.toLowerCase(); } catch { host = ''; }
+      if (!host || !cookieMatchesOrigins(host, pendingSeed.targetHosts || [])) return;
+      record.localStorageSeedApplied = true;
+      record.pendingLocalStorageSeed = null;
+      const entriesJson = JSON.stringify(pendingSeed.entries);
+      try {
+        const seededCount = await targetWin.webContents.executeJavaScript(`(() => {
+          try {
+            const entries = ${entriesJson};
+            let written = 0;
+            for (const [k, v] of Object.entries(entries)) {
+              if (typeof k !== 'string' || typeof v !== 'string') continue;
+              if (localStorage.getItem(k) === null) {
+                localStorage.setItem(k, v);
+                written += 1;
+              }
+            }
+            return written;
+          } catch { return 0; }
+        })()`, true);
+        if (seededCount > 0 && !targetWin.isDestroyed?.() && typeof targetWin.webContents?.reload === 'function') {
+          targetWin.webContents.reload();
+        }
+      } catch {}
+    }
+
     function attachSessionCaptureObserver(targetWin) {
       const webCaptureApps = new Set(['manus', 'metamuse', 'chatgpt', 'claude', 'grok', 'gemini']);
       if (typeof onAuthorizedSession !== 'function' || !webCaptureApps.has(record.appId) || typeof record.ses?.cookies?.get !== 'function') {
         return;
       }
+      const normalizedCaptureApp = record.appId === 'gemini' ? 'gemini-web' : record.appId;
+      const captureOrigins = WEB_LOGIN_TARGETS[normalizedCaptureApp]?.origins || [];
+      const captureHosts = captureOrigins
+        .map(o => { try { return new URL(o).hostname.toLowerCase(); } catch { return ''; } })
+        .filter(Boolean);
+      const urlOnCaptureHost = rawUrl => {
+        if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
+        try {
+          const h = new URL(rawUrl.trim()).hostname.toLowerCase();
+          return captureHosts.length ? cookieMatchesOrigins(h, captureHosts) : true;
+        } catch {
+          return false;
+        }
+      };
+
+      sessionBearerObservers.set(record.ses, (reqUrl, reqHeaders) => {
+        if (!active(record) || !urlOnCaptureHost(reqUrl)) return;
+        const tok = extractAuthTokenFromRequestHeaders(reqHeaders);
+        if (tok) record.observedBearerToken = tok;
+      });
+
       let captureTimer = null;
       let probing = false;
       const probe = async ({ fromNavigation = false } = {}) => {
         if (probing || !active(record) || targetWin.isDestroyed?.()) return;
         probing = true;
         try {
+          if (record.pendingLocalStorageSeed && !record.localStorageSeedApplied) {
+            await applyPendingLocalStorageSeed(targetWin);
+          }
           const allCookies = await record.ses.cookies.get({});
           const currentUrl = typeof targetWin.webContents?.getURL === 'function' ? targetWin.webContents.getURL() : '';
+          const onLoginPage = isUnauthenticatedLoginUrl(currentUrl);
+          const onTargetHost = !currentUrl || urlOnCaptureHost(currentUrl);
+          const observedBearerToken = record.observedBearerToken || null;
           const preCheck = detectAuthorizedWebSession({
             appId: record.appId,
             cookies: allCookies,
             currentUrl,
+            observedBearerToken,
           });
-          if (!preCheck) return;
-          const sameCookie = preCheck.digest === record.lastProbedCookieDigest;
+          if (!preCheck && !observedBearerToken && (onLoginPage || !onTargetHost)) return;
+          // Avoid injecting profile JS / fetching `/api/bootstrap` & `/usage` every 3s once this
+          // session digest has already been probed & captured. Only re-probe when digest changes
+          // or when an explicit navigation occurs while profile metadata is still incomplete.
+          const preDigest = preCheck?.digest || null;
+          const sameCookie = Boolean(preDigest && preDigest === record.lastProbedCookieDigest);
           if (sameCookie) {
             if (record.lastProfileCaptured) return;
             if (!fromNavigation || currentUrl === record.lastProbedUrl) return;
           }
-          record.lastProbedCookieDigest = preCheck.digest;
+          if (preDigest) record.lastProbedCookieDigest = preDigest;
           record.lastProbedUrl = currentUrl;
           let profile = null;
-          if (typeof targetWin.webContents?.executeJavaScript === 'function' && currentUrl && !currentUrl.startsWith('about:')) {
+          if (onTargetHost && typeof targetWin.webContents?.executeJavaScript === 'function' && currentUrl && !currentUrl.startsWith('about:')) {
             try {
               profile = await Promise.race([
                 targetWin.webContents.executeJavaScript(buildWebSessionProfileScript(record.appId), true),
@@ -557,14 +691,21 @@ export function createIsolatedBrowserHost({
             cookies: allCookies,
             currentUrl,
             pageEmail: profileEmail || null,
+            observedBearerToken,
+            pageAuth: rawProfile,
           });
           if (!detected) return;
-          if (profileEmail || rawProfile?.usageData || rawProfile?.sessionVerified) {
+          record.lastProbedCookieDigest = detected.digest;
+          if (profileEmail || rawProfile?.usageData || rawProfile?.sessionVerified || detected.accessToken) {
             record.lastProfileCaptured = true;
           }
           const captureKey = `${detected.digest}:${detected.email || ''}:${rawProfile?.plan || ''}:${rawProfile?.usageData ? '1' : '0'}`;
           if (captureKey === record.lastCapturedDigest) return;
           record.lastCapturedDigest = captureKey;
+          const localStorageSeed = rawProfile?.storageSeed && typeof rawProfile.storageSeed === 'object' && Object.keys(rawProfile.storageSeed).length
+            ? rawProfile.storageSeed
+            : null;
+          const capturedCookies = Array.isArray(detected.capturedCookies) ? detected.capturedCookies : [];
           await onAuthorizedSession({
             appId: detected.appId,
             alias: partitionSlot,
@@ -574,8 +715,17 @@ export function createIsolatedBrowserHost({
             usageData: rawProfile?.usageData || null,
             cookieName: detected.cookieName,
             cookieValue: detected.cookieValue,
+            cookieHeader: detected.cookieHeader,
+            accessToken: detected.accessToken || rawProfile?.accessToken || null,
+            refreshToken: rawProfile?.refreshToken || null,
+            capturedCookies,
+            localStorageSeed,
+            authSource: detected.authSource || 'cookie',
             extraMeta: {
               cookieHeader: detected.cookieHeader,
+              ...(capturedCookies.length ? { capturedCookies } : {}),
+              ...(localStorageSeed ? { localStorageSeed } : {}),
+              authSource: detected.authSource || 'cookie',
               capturedFrom: 'isolated-container',
             },
           });
@@ -603,6 +753,7 @@ export function createIsolatedBrowserHost({
           win.focus?.();
         }
         await loadWithDeadline(entry.officialUrl, loadTimeoutMs); assertActive(record);
+        await applyPendingLocalStorageSeed(win);
         if (!win.isDestroyed?.()) win.setTitle?.(steadyTitle);
       } catch (error) {
         try { win.webContents.stop(); win.destroy(); } catch {}

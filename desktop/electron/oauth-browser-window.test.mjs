@@ -7,7 +7,11 @@ import {
   isGoogleAuthUrl,
 } from './oauth-browser-window.mjs';
 
-function createMockElectron({ ua = 'Mozilla/5.0 Chrome/137.0.0.0 Electron/37.10.3 dingtu-desktop/0.2.0 定途/0.2.0 Safari/537.36', cookies = [] } = {}) {
+function createMockElectron({
+  ua = 'Mozilla/5.0 Chrome/137.0.0.0 Electron/37.10.3 dingtu-desktop/0.2.0 定途/0.2.0 Safari/537.36',
+  cookies = [],
+  pageProfile = null,
+} = {}) {
   const sessions = new Map();
   const windows = [];
 
@@ -15,15 +19,23 @@ function createMockElectron({ ua = 'Mozilla/5.0 Chrome/137.0.0.0 Electron/37.10.
     constructor(options) {
       this.options = options;
       this.destroyed = false;
+      this.minimized = false;
+      this.focusedCount = 0;
+      this.shownCount = 0;
+      this.restoredCount = 0;
       this.listeners = new Map();
       this.closedCount = 0;
       this.loadedUrls = [];
+      this.currentUrl = 'about:blank';
+      this.pageProfile = pageProfile;
       const wcListeners = new Map();
       this.webContents = {
         userAgent: ua,
         webrtcPolicy: null,
         windowOpenHandler: null,
         cdpCalls: [],
+        getURL: () => this.currentUrl,
+        executeJavaScript: async () => (typeof this.pageProfile === 'function' ? this.pageProfile() : this.pageProfile),
         debugger: {
           attached: false,
           isAttached: () => this.webContents.debugger.attached,
@@ -51,7 +63,11 @@ function createMockElectron({ ua = 'Mozilla/5.0 Chrome/137.0.0.0 Electron/37.10.
       this.listeners.set(ev, arr);
     }
     isDestroyed() { return this.destroyed; }
-    async loadURL(url) { this.loadedUrls.push(url); }
+    isMinimized() { return this.minimized; }
+    restore() { this.minimized = false; this.restoredCount += 1; }
+    show() { this.shownCount += 1; }
+    focus() { this.focusedCount += 1; }
+    async loadURL(url) { this.currentUrl = url; this.loadedUrls.push(url); }
     close() {
       if (this.destroyed) return;
       this.destroyed = true;
@@ -259,4 +275,85 @@ test('isGoogleAuthUrl recognizes Google auth hosts and webRequest permits safe d
   assert.deepEqual(dec, { cancel: true });
 
   handle.close();
+});
+
+test('openWebLoginWindow captures metamuse/manus via Bearer header & SPA pageAuth with zero cookies and exposes focus() + captureNow()', async () => {
+  const jwt = 'eyJhbGciOiJSUzI1NiJ9.' + Buffer.from(JSON.stringify({ email: 'manus-spa@example.com' })).toString('base64url') + '.sig1234567890abcdef';
+
+  // 1. Manus captured purely via passive Authorization: Bearer observation while preserving hardened Sec-CH-UA headers
+  const env1 = createMockElectron({ cookies: [] });
+  const browser1 = createInAppAuthBrowser({
+    BrowserWindow: env1.BrowserWindow,
+    session: env1.session,
+    environmentModeProvider: () => 'safe_tunnel',
+    proxyReadyProvider: () => true,
+    exitGeoProvider: () => ({ countryCode: 'US', timezone: 'America/Los_Angeles', locale: 'en-US' }),
+  });
+
+  let captured1 = null;
+  const handle1 = await browser1.openWebLoginWindow({
+    appId: 'manus',
+    url: 'https://manus.im/login',
+    origins: ['https://manus.im', 'https://api.manus.im'],
+    cookieNames: ['sessionUid'],
+    onCaptured: async payload => { captured1 = payload; },
+  });
+  const win1 = env1.windows[0];
+  const ses1 = [...env1.sessions.values()][0];
+
+  // Focus handle restores minimized window and focuses it
+  win1.minimized = true;
+  assert.equal(handle1.focus(), true);
+  assert.equal(win1.restoredCount, 1);
+  assert.equal(win1.focusedCount, 1);
+
+  // Manual captureNow while still on /login fails honestly
+  const earlyCap = await handle1.captureNow();
+  assert.equal(earlyCap.captured, false);
+  assert.match(earlyCap.message, /登录页/);
+
+  // SPA navigates to /app and sends Authorization: Bearer cleanly
+  win1.currentUrl = 'https://manus.im/app';
+  let modifiedHeaders = null;
+  ses1.beforeSendHeaders(
+    { url: 'https://api.manus.im/v1/user/me', requestHeaders: { Authorization: `Bearer ${jwt}`, 'sec-ch-ua': '"Electron";v="37"' } },
+    res => { modifiedHeaders = res.requestHeaders; },
+  );
+  assert.equal(modifiedHeaders?.Authorization, `Bearer ${jwt}`);
+
+  win1.webContents.emit('did-navigate-in-page');
+  await new Promise(r => setTimeout(r, 25));
+  assert.equal(captured1?.accessToken, jwt);
+  assert.equal(captured1?.authSource, 'bearer_header');
+  assert.equal(captured1?.email, 'manus-spa@example.com');
+  handle1.close();
+
+  // 2. Meta Muse captured via SPA did-navigate-in-page + localStorage pageAuth with zero cookies + manual captureNow
+  let profileReady = false;
+  const env2 = createMockElectron({
+    cookies: [],
+    pageProfile: () => (profileReady ? { accessToken: jwt, email: 'muse-spa@example.com', storageSeed: { muse_token: jwt }, hasStorageAuth: true } : null),
+  });
+  const browser2 = createInAppAuthBrowser({
+    BrowserWindow: env2.BrowserWindow,
+    session: env2.session,
+    environmentModeProvider: () => 'own_network',
+    proxyReadyProvider: () => false,
+  });
+  let captured2 = null;
+  const handle2 = await browser2.openWebLoginWindow({
+    appId: 'metamuse',
+    url: 'https://muse.ai/',
+    origins: ['https://muse.ai', 'https://muse.meta.com'],
+    cookieNames: ['abra_sess'],
+    onCaptured: async payload => { captured2 = payload; },
+  });
+  env2.windows[0].currentUrl = 'https://muse.ai/workspace';
+  profileReady = true;
+  const manualCap2 = await handle2.captureNow();
+  assert.equal(manualCap2.captured, true);
+  assert.equal(captured2?.authSource, 'page_storage');
+  assert.equal(captured2?.accessToken, jwt);
+  assert.deepEqual(captured2?.localStorageSeed, { muse_token: jwt });
+  handle2.close();
 });

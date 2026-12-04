@@ -113,15 +113,47 @@ export const WEB_LOGIN_TARGETS = Object.freeze({
   }),
   manus: Object.freeze({
     url: 'https://manus.im/',
-    origins: ['https://manus.im', 'https://api.manus.im', 'https://app.manus.im'],
-    cookieNames: ['session_id', 'session', 'manus_session', 'auth_token', 'access_token', '__Secure-next-auth.session-token', '__Host-next-auth.session-token', 'token', 'jwt', 'uid'],
+    origins: [
+      'https://manus.im',
+      'https://www.manus.im',
+      'https://api.manus.im',
+      'https://app.manus.im',
+      'https://auth.manus.im',
+      'https://manus.ai',
+      'https://www.manus.ai',
+      'https://api.manus.ai',
+      'https://app.manus.ai',
+    ],
+    cookieNames: [
+      'session_id', 'sessionId', 'sessionUid', 'session', 'sid', 'connect.sid',
+      'manus_session', 'manus_token', 'stytch_session', 'auth_token', 'access_token', 'refresh_token', 'id_token',
+      '__Secure-next-auth.session-token', '__Host-next-auth.session-token',
+      'token', 'jwt', 'uid',
+    ],
     allowAnyAuthCookie: true,
     labelPrefix: 'Manus',
   }),
   metamuse: Object.freeze({
     url: 'https://muse.ai/',
-    origins: ['https://muse.ai', 'https://www.muse.ai', 'https://api.muse.ai'],
-    cookieNames: ['sessionid', 'session', 'c_user', 'xs', 'access_token', 'auth_token', '__Secure-next-auth.session-token', 'muse_session'],
+    origins: [
+      'https://muse.ai',
+      'https://www.muse.ai',
+      'https://api.muse.ai',
+      'https://app.muse.ai',
+      'https://auth.muse.ai',
+      'https://studio.muse.ai',
+      'https://muse.meta.com',
+      'https://meta.ai',
+      'https://www.meta.ai',
+      'https://api.meta.ai',
+    ],
+    cookieNames: [
+      'sessionid', 'session', 'session_id', 'sid', 'connect.sid',
+      'c_user', 'xs', 'abra_sess',
+      'access_token', 'auth_token', 'refresh_token', 'id_token', 'token', 'jwt',
+      '__Secure-next-auth.session-token', '__Host-next-auth.session-token',
+      'muse_session', 'muse_token',
+    ],
     allowAnyAuthCookie: true,
     labelPrefix: 'Meta Muse',
   }),
@@ -133,11 +165,12 @@ export const WEB_LOGIN_TARGETS = Object.freeze({
   }),
 });
 
-const TRACKING_OR_CDN_COOKIE_PATTERN = /^(?:_ga|_gid|_gat|_fbp|_fbc|__cf_bm|cf_clearance|_cfuvid|__cfruid|__cflb|locale|lang|language|theme|csrf|xsrf|g_state|nid|aec|socs|consent|optanon|amplitude|sentry|ph_|mp_|ajs_|intercom-)/i;
-const AUTH_LIKE_COOKIE_PATTERN = /^(?:__session|__client|__client_uat|session|session_id|sessionid|_manus_session|manus_session|_muse_session|muse_session|access_token|auth_token|id_token|token|jwt|c_user|xs|uid|sb-[a-z0-9-]+-auth-token.*)$|(?:session|auth_token|auth-token|clerk|next-auth)/i;
+const TRACKING_OR_CDN_COOKIE_PATTERN = /^(?:_ga|_gid|_gat|_fbp|_fbc|__cf_bm|cf_clearance|_cfuvid|__cfruid|__cflb|locale|lang|language|theme|csrf|xsrf|captcha|turnstile|g_state|nid|aec|socs|consent|optanon|amplitude|sentry|ph_|mp_|ajs_|intercom-)/i;
+const FORBIDDEN_NON_AUTH_COOKIE_PATTERN = /(?:csrf|xsrf|captcha|turnstile)/i;
+const AUTH_LIKE_COOKIE_PATTERN = /^(?:__session|__client|__client_uat|session|session_id|sessionid|sessionuid|session_token|sid|sess|abra_sess|connect\.sid|_manus_session|manus_session|manus_token|_muse_session|muse_session|muse_token|access_token|auth_token|refresh_token|id_token|token|jwt|c_user|xs|uid|stytch_session|privy-token|ory_kratos_session|sb-[a-z0-9-]+-auth-token.*)$|(?:session|session_token|sessionid|sessionuid|abra_sess|connect\.sid|stytch_session|privy-token|ory_kratos_session|auth_token|auth-token|refresh_token|clerk|next-auth|workos|cognito|firebase|bearer)/i;
 const LOGIN_PAGE_URL_PATTERN = /^https?:\/\/(?:accounts\.google\.com|auth\.meta\.com|login\.microsoftonline\.com)\b/i;
 
-function isUnauthenticatedLoginUrl(rawUrl) {
+export function isUnauthenticatedLoginUrl(rawUrl) {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
   if (LOGIN_PAGE_URL_PATTERN.test(rawUrl.trim())) return true;
   try {
@@ -148,10 +181,17 @@ function isUnauthenticatedLoginUrl(rawUrl) {
   }
 }
 
-function cookieMatchesOrigins(cookieDomain, originHosts) {
+export function cookieMatchesOrigins(cookieDomain, originHosts) {
   const host = String(cookieDomain || '').replace(/^\./, '').toLowerCase();
   if (!host) return false;
-  return originHosts.some(oh => host === oh || oh.endsWith(`.${host}`) || host.endsWith(`.${oh}`));
+  return (originHosts || []).some(raw => {
+    let oh = String(raw || '').trim().toLowerCase();
+    if (oh.includes('://')) {
+      try { oh = new URL(oh).hostname.toLowerCase(); } catch { return false; }
+    }
+    oh = oh.replace(/^\./, '');
+    return Boolean(oh) && (host === oh || oh.endsWith(`.${host}`) || host.endsWith(`.${oh}`));
+  });
 }
 
 function validCleanEmail(candidate) {
@@ -160,21 +200,191 @@ function validCleanEmail(candidate) {
   return /^[^\s@]{1,64}@[^\s@]{1,120}\.[^\s@]{2,}$/.test(trimmed) ? trimmed : null;
 }
 
+const PLACEHOLDER_TOKEN_SET = new Set(['null', 'undefined', 'none', 'anonymous', 'guest', 'false', 'true', 'empty', 'placeholder']);
+
+function normalizeAuthTokenCandidate(raw) {
+  if (typeof raw !== 'string') return null;
+  let token = raw.trim();
+  if (/^bearer\s+/i.test(token)) token = token.replace(/^bearer\s+/i, '').trim();
+  if (token.length < 16 || token.length > 8192 || /\s/.test(token)) return null;
+  if (PLACEHOLDER_TOKEN_SET.has(token.toLowerCase())) return null;
+  return token;
+}
+
+export function extractAuthTokenFromRequestHeaders(requestHeaders) {
+  if (!requestHeaders || typeof requestHeaders !== 'object') return null;
+  for (const [k, rawVal] of Object.entries(requestHeaders)) {
+    const lower = String(k || '').toLowerCase();
+    const val = Array.isArray(rawVal) ? String(rawVal[0] || '') : String(rawVal || '');
+    if (lower === 'authorization' && /^bearer\s+/i.test(val.trim())) {
+      const tok = normalizeAuthTokenCandidate(val);
+      if (tok) return tok;
+    } else if (lower === 'x-auth-token') {
+      const tok = normalizeAuthTokenCandidate(val);
+      if (tok) return tok;
+    }
+  }
+  return null;
+}
+
+function sanitizeStorageSeedObject(seed) {
+  if (!seed || typeof seed !== 'object' || Array.isArray(seed)) return null;
+  const out = {};
+  let count = 0;
+  let totalBytes = 0;
+  for (const [rawKey, rawVal] of Object.entries(seed)) {
+    if (count >= 16) break;
+    if (typeof rawKey !== 'string' || typeof rawVal !== 'string') continue;
+    const key = rawKey.trim();
+    if (!key || key.length > 160 || /[\u0000-\u001f\u007f]/.test(key)) continue;
+    const entryBytes = Buffer.byteLength(key, 'utf8') + Buffer.byteLength(rawVal, 'utf8');
+    if (entryBytes > 16384 || totalBytes + entryBytes > 32768) continue;
+    out[key] = rawVal;
+    count += 1;
+    totalBytes += entryBytes;
+  }
+  return count > 0 ? out : null;
+}
+
 /**
- * Generates a read-only, same-origin in-page script to extract user email, plan tier, and usage buckets
- * inside an authenticated isolated browser / Web Login window (bypassing external Cloudflare blocks).
+ * Generates a read-only, same-origin in-page script to extract user email, plan tier, usage buckets,
+ * auth/session tokens, and bounded storage seed inside an authenticated isolated browser / Web Login window.
  */
 export function buildWebSessionProfileScript(appId = '') {
   const safeApp = JSON.stringify(String(appId || ''));
   return `(async () => {
     const appId = ${safeApp};
-    const out = { email: null, name: null, plan: null, usageData: null, sessionVerified: false, usageStatus: 0 };
+    const out = {
+      email: null,
+      name: null,
+      plan: null,
+      usageData: null,
+      sessionVerified: false,
+      usageStatus: 0,
+      accessToken: null,
+      refreshToken: null,
+      sessionToken: null,
+      storageSeed: {},
+    };
     const cleanEmail = v => (typeof v === 'string' && /^[^\\s@]{1,64}@[^\\s@]{1,120}\\.[^\\s@]{2,}$/.test(v.trim()) ? v.trim() : null);
-    const jsonGetWithStatus = async p => {
+    const cleanTok = v => {
+      if (typeof v !== 'string') return null;
+      let t = v.trim();
+      if (/^bearer\\s+/i.test(t)) t = t.replace(/^bearer\\s+/i, '').trim();
+      if (t.length < 16 || t.length > 8192 || /\\s/.test(t)) return null;
+      if (/^(?:null|undefined|none|anonymous|guest|false|true)$/i.test(t)) return null;
+      return t;
+    };
+    const isJwtLike = v => typeof v === 'string' && /^[A-Za-z0-9_-]{12,}\\.[A-Za-z0-9_-]{12,}\\.[A-Za-z0-9_-]{12,}$/.test(v.trim());
+    const parseJwt = tok => {
+      if (!isJwtLike(tok)) return null;
+      try {
+        const seg = tok.trim().split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+        const pad = '='.repeat((4 - (seg.length % 4)) % 4);
+        const json = atob(seg + pad);
+        const obj = JSON.parse(json);
+        return obj && typeof obj === 'object' ? obj : null;
+      } catch {
+        return null;
+      }
+    };
+    const absorbUserObject = obj => {
+      if (!obj || typeof obj !== 'object') return false;
+      const u = obj.user || obj.account || obj.profile || obj.data?.user || obj.data?.account || obj.data || obj;
+      if (!u || typeof u !== 'object') return false;
+      const em = cleanEmail(u.email || u.email_address || u.emailAddress || u.preferred_username || obj.email);
+      if (em && !out.email) out.email = em;
+      const nm = u.display_name || u.displayName || u.full_name || u.fullName || u.name || u.username || u.given_name;
+      if (!out.name && typeof nm === 'string' && nm.trim()) out.name = nm.trim().slice(0, 48);
+      const pl = u.plan || u.tier || u.plan_type || u.planType || u.subscription_tier || u.membership?.plan || obj.plan;
+      if (!out.plan && typeof pl === 'string' && pl.trim()) out.plan = pl.trim().toUpperCase().slice(0, 32);
+      const tok = cleanTok(obj.accessToken || obj.access_token || obj.token || obj.idToken || obj.id_token || u.accessToken || u.access_token);
+      if (tok && !out.accessToken) out.accessToken = tok;
+      const ref = cleanTok(obj.refreshToken || obj.refresh_token || u.refreshToken || u.refresh_token);
+      if (ref && !out.refreshToken) out.refreshToken = ref;
+      const sessTok = cleanTok(obj.sessionToken || obj.session_token || obj.sessionId || obj.session_id || obj.sid);
+      if (sessTok && !out.sessionToken) out.sessionToken = sessTok;
+      const hasIdentity = Boolean(
+        em || tok || sessTok
+        || (typeof u.id === 'string' && u.id.trim())
+        || (typeof u.id === 'number' && u.id > 0)
+        || (typeof u.uid === 'string' && u.uid.trim())
+        || (typeof u.userId === 'string' && u.userId.trim())
+        || (typeof u.user_id === 'string' && u.user_id.trim())
+        || (typeof u.sub === 'string' && u.sub.trim())
+        || obj.authenticated === true
+        || obj.loggedIn === true
+        || obj.isAuthenticated === true
+      );
+      return hasIdentity;
+    };
+    const absorbJwt = tok => {
+      const p = parseJwt(tok);
+      if (!p) return;
+      absorbUserObject(p);
+    };
+    const scanStorage = (storeObj, maxKeys) => {
+      if (!storeObj) return;
+      const skipKeyRe = /^(?:_ga|_gid|_fb|sentry|amplitude|mixpanel|posthog|intercom|ajs_|ph_|mp_|theme|color.?mode|dark.?mode|locale|lang|language|i18n|consent|optanon|cookie.?banner|csrf|xsrf|captcha|turnstile|debug|loglevel|sidebar|collapsed|layout|ui_|font)/i;
+      const authKeyRe = /auth|token|session|jwt|user|account|profile|credential|supabase|clerk|stytch|privy|cognito|firebase|workos|kratos|manus|muse|meta|sid|bearer/i;
+      let seedCount = Object.keys(out.storageSeed).length;
+      let seedBytes = Object.entries(out.storageSeed).reduce((acc, [k, v]) => acc + k.length + v.length, 0);
+      try {
+        for (let i = 0; i < Math.min(storeObj.length, maxKeys); i += 1) {
+          const k = storeObj.key(i) || '';
+          if (!k || skipKeyRe.test(k)) continue;
+          const rawVal = String(storeObj.getItem(k) || '');
+          if (!rawVal || rawVal.length > 16384) continue;
+          const looksJwt = isJwtLike(rawVal);
+          const keyMatched = authKeyRe.test(k);
+          if (!keyMatched && !looksJwt) continue;
+          if (seedCount < 16 && (seedBytes + k.length + rawVal.length) <= 32768 && !Object.prototype.hasOwnProperty.call(out.storageSeed, k)) {
+            out.storageSeed[k] = rawVal;
+            seedCount += 1;
+            seedBytes += k.length + rawVal.length;
+          }
+          if (looksJwt) {
+            if (!out.accessToken) out.accessToken = rawVal.trim();
+            absorbJwt(rawVal.trim());
+            continue;
+          }
+          if (/refresh/i.test(k)) {
+            const rt = cleanTok(rawVal);
+            if (rt && !out.refreshToken) out.refreshToken = rt;
+          } else if (/(?:access|auth|id|jwt|bearer|token)/i.test(k)) {
+            const at = cleanTok(rawVal);
+            if (at && !out.accessToken) { out.accessToken = at; absorbJwt(at); }
+          } else if (/(?:session|sid)/i.test(k)) {
+            const st = cleanTok(rawVal);
+            if (st && !out.sessionToken) { out.sessionToken = st; absorbJwt(st); }
+          }
+          if (rawVal.trim().startsWith('{') || rawVal.trim().startsWith('[')) {
+            try {
+              const parsed = JSON.parse(rawVal);
+              if (parsed && typeof parsed === 'object') {
+                absorbUserObject(parsed);
+                if (parsed.currentSession && typeof parsed.currentSession === 'object') absorbUserObject(parsed.currentSession);
+                if (parsed.session && typeof parsed.session === 'object') absorbUserObject(parsed.session);
+                if (parsed.state && typeof parsed.state === 'object') absorbUserObject(parsed.state);
+                if (out.accessToken) absorbJwt(out.accessToken);
+                if (out.sessionToken) absorbJwt(out.sessionToken);
+              }
+            } catch {}
+          }
+          if (!out.email) {
+            const m = /"email(?:_address|Address)?"\\s*:\\s*"([^"\\s@]{1,64}@[^"\\s@]{1,120}\\.[^"\\s@]{2,})"/i.exec(rawVal);
+            if (m && cleanEmail(m[1])) out.email = cleanEmail(m[1]);
+          }
+        }
+      } catch {}
+    };
+    const jsonGetWithStatus = async (p, bearerToken = null) => {
       try {
         const ctl = new AbortController();
         const t = setTimeout(() => ctl.abort(), 1600);
-        const r = await fetch(p, { credentials: 'include', headers: { Accept: 'application/json' }, signal: ctl.signal });
+        const headers = { Accept: 'application/json' };
+        if (bearerToken) headers.Authorization = 'Bearer ' + bearerToken;
+        const r = await fetch(p, { credentials: 'include', headers, signal: ctl.signal });
         clearTimeout(t);
         const data = r.ok ? await r.json().catch(() => null) : null;
         return { ok: r.ok, status: r.status, data };
@@ -183,14 +393,16 @@ export function buildWebSessionProfileScript(appId = '') {
       }
     };
     try {
+      scanStorage(globalThis.localStorage, 80);
+      scanStorage(globalThis.sessionStorage, 40);
       const host = String(location.hostname || '').toLowerCase();
       if ((appId === 'claude' || appId === 'claude-desktop') && host.endsWith('claude.ai')) {
         const bootRes = await jsonGetWithStatus('/api/bootstrap');
         const boot = bootRes.data;
         if (bootRes.ok && boot) out.sessionVerified = true;
         const bootAcct = boot?.account || boot?.user || null;
-        out.email = cleanEmail(bootAcct?.email_address || bootAcct?.email);
-        out.name = typeof (bootAcct?.display_name || bootAcct?.full_name) === 'string' ? (bootAcct.display_name || bootAcct.full_name).trim().slice(0, 48) : null;
+        out.email = cleanEmail(bootAcct?.email_address || bootAcct?.email) || out.email;
+        out.name = typeof (bootAcct?.display_name || bootAcct?.full_name) === 'string' ? (bootAcct.display_name || bootAcct.full_name).trim().slice(0, 48) : out.name;
         let orgs = Array.isArray(bootAcct?.memberships)
           ? bootAcct.memberships.map(m => m?.organization).filter(Boolean)
           : (Array.isArray(boot?.organizations) ? boot.organizations : null);
@@ -226,11 +438,29 @@ export function buildWebSessionProfileScript(appId = '') {
         const [meRes, whamRes] = await Promise.all([jsonGetWithStatus('/backend-api/me'), jsonGetWithStatus('/backend-api/wham/usage')]);
         if (meRes.ok || whamRes.ok) out.sessionVerified = true;
         out.usageStatus = whamRes.status;
-        out.email = cleanEmail(meRes.data?.email);
-        out.name = typeof meRes.data?.name === 'string' ? meRes.data.name.trim().slice(0, 48) : null;
+        out.email = cleanEmail(meRes.data?.email) || out.email;
+        out.name = typeof meRes.data?.name === 'string' ? meRes.data.name.trim().slice(0, 48) : out.name;
         if (whamRes.ok && whamRes.data && typeof whamRes.data === 'object') {
           out.usageData = whamRes.data;
           if (typeof whamRes.data.plan_type === 'string' && whamRes.data.plan_type.trim()) out.plan = whamRes.data.plan_type.trim().toUpperCase().slice(0, 32);
+        }
+      } else if (appId === 'manus' && (host.endsWith('manus.im') || host.endsWith('manus.ai'))) {
+        const probes = ['/api/v1/user/me', '/api/user/me', '/api/me', '/api/auth/session'];
+        for (const p of probes) {
+          const r = await jsonGetWithStatus(p, out.accessToken || out.sessionToken || null);
+          if (r.ok && r.data && absorbUserObject(r.data)) {
+            out.sessionVerified = true;
+            break;
+          }
+        }
+      } else if (appId === 'metamuse' && (host.endsWith('muse.ai') || host.endsWith('meta.ai') || host.endsWith('meta.com'))) {
+        const probes = ['/api/user', '/api/me', '/api/auth/session', '/api/account', '/api/v1/user'];
+        for (const p of probes) {
+          const r = await jsonGetWithStatus(p, out.accessToken || out.sessionToken || null);
+          if (r.ok && r.data && absorbUserObject(r.data)) {
+            out.sessionVerified = true;
+            break;
+          }
         }
       }
       if (!out.email) {
@@ -241,17 +471,6 @@ export function buildWebSessionProfileScript(appId = '') {
         const joined = globalThis.__next_f.map(x => (Array.isArray(x) ? String(x[1] || '') : '')).join(' ').slice(0, 120000);
         const m = /"email(?:_address)?"\\s*:\\s*"([^"\\s@]{1,64}@[^"\\s@]{1,120}\\.[^"\\s@]{2,})"/i.exec(joined);
         if (m) out.email = cleanEmail(m[1]);
-      }
-      if (!out.email) {
-        try {
-          for (let i = 0; i < Math.min(localStorage.length, 40) && !out.email; i += 1) {
-            const k = localStorage.key(i) || '';
-            if (!/user|profile|account|auth|clerk|supabase|ajs_user_traits|session/i.test(k)) continue;
-            const rawVal = String(localStorage.getItem(k) || '').slice(0, 16000);
-            const m = /"email(?:_address|Address)?"\\s*:\\s*"([^"\\s@]{1,64}@[^"\\s@]{1,120}\\.[^"\\s@]{2,})"/i.exec(rawVal);
-            if (m && cleanEmail(m[1])) out.email = cleanEmail(m[1]);
-          }
-        } catch {}
       }
       if (!out.email) {
         const meta = document.querySelector('meta[name*="email"],[data-user-email],[data-email]');
@@ -276,6 +495,9 @@ export function detectAuthorizedWebSession({
   pageEmail = null,
   origins = null,
   cookieNames = null,
+  observedBearerToken = null,
+  pageAuth = null,
+  manualConfirm = false,
 } = {}) {
   const normalizedApp = appId === 'gemini' ? 'gemini-web' : appId;
   const spec = WEB_LOGIN_TARGETS[normalizedApp];
@@ -290,44 +512,144 @@ export function detectAuthorizedWebSession({
     .filter(Boolean);
   if (!originHosts.length) return null;
 
-  const domainMatched = cookies.filter(c => c && c.name && c.value && cookieMatchesOrigins(c.domain, originHosts));
-  if (!domainMatched.length) return null;
+  const unauthLoginPage = isUnauthenticatedLoginUrl(currentUrl);
+  let currentUrlMatchesOrigin = true;
+  if (typeof currentUrl === 'string' && currentUrl.trim()) {
+    try {
+      const curHost = new URL(currentUrl.trim()).hostname.toLowerCase();
+      currentUrlMatchesOrigin = cookieMatchesOrigins(curHost, originHosts);
+    } catch {
+      currentUrlMatchesOrigin = false;
+    }
+  }
 
-  let hit = domainMatched.find(c => resolvedCookieNames.some(name => c.name === name || c.name.startsWith(`${name}.`)));
-  if (!hit && allowAnyAuthCookie && !isUnauthenticatedLoginUrl(currentUrl)) {
+  const domainMatched = cookies.filter(c => c && c.name && c.value && cookieMatchesOrigins(c.domain, originHosts));
+  const isDisallowedCookieName = name => TRACKING_OR_CDN_COOKIE_PATTERN.test(name) || FORBIDDEN_NON_AUTH_COOKIE_PATTERN.test(name);
+
+  let hit = null;
+  let authSource = null;
+
+  // Source 1: Target-domain session cookies
+  if (domainMatched.length) {
     hit = domainMatched.find(c => {
       const name = String(c.name || '');
-      const val = String(c.value || '');
-      if (TRACKING_OR_CDN_COOKIE_PATTERN.test(name)) return false;
-      if (!AUTH_LIKE_COOKIE_PATTERN.test(name)) return false;
-      if (name === '__client_uat') return /^\d+$/.test(val) && Number(val) > 0;
-      if (name === 'c_user') return /^\d{4,}$/.test(val);
-      return val.length >= 10;
+      if (isDisallowedCookieName(name)) return false;
+      return resolvedCookieNames.some(known => name === known || name.startsWith(`${known}.`));
     });
+    if (hit && unauthLoginPage && allowAnyAuthCookie) {
+      hit = null;
+    }
+    if (!hit && allowAnyAuthCookie && !unauthLoginPage) {
+      hit = domainMatched.find(c => {
+        const name = String(c.name || '');
+        const val = String(c.value || '');
+        if (isDisallowedCookieName(name)) return false;
+        if (!AUTH_LIKE_COOKIE_PATTERN.test(name)) return false;
+        if (name === '__client_uat') return /^\d+$/.test(val) && Number(val) > 0;
+        if (name === 'c_user') return /^\d{4,}$/.test(val);
+        return val.length >= 10;
+      });
+    }
+    if (hit) authSource = 'cookie';
   }
-  if (!hit) return null;
 
-  let extractedEmail = validCleanEmail(pageEmail);
-  let extractedName = null;
+  const cleanBearer = normalizeAuthTokenCandidate(observedBearerToken);
+  const safePageAuth = pageAuth && typeof pageAuth === 'object' ? pageAuth : null;
+  const pageStorageToken = normalizeAuthTokenCandidate(safePageAuth?.accessToken)
+    || normalizeAuthTokenCandidate(safePageAuth?.sessionToken);
+  const pageStorageSeed = sanitizeStorageSeedObject(safePageAuth?.storageSeed);
+  const pageVerified = safePageAuth?.sessionVerified === true;
+
+  // Source 2: Observed network Authorization: Bearer / x-auth-token on target origin
+  if (!authSource && !unauthLoginPage && currentUrlMatchesOrigin && cleanBearer) {
+    authSource = 'bearer_header';
+  }
+
+  // Source 3: Same-origin localStorage/sessionStorage auth token or verified page API session
+  if (!authSource && !unauthLoginPage && currentUrlMatchesOrigin && (pageStorageToken || pageVerified)) {
+    authSource = pageStorageToken ? 'page_storage' : 'page_api';
+  }
+
+  // Source 4: Manual confirmation fallback on authenticated target origin
+  if (!authSource && manualConfirm === true && !unauthLoginPage && currentUrlMatchesOrigin) {
+    const manualCookie = domainMatched.find(c => {
+      const name = String(c.name || '');
+      const val = String(c.value || '');
+      if (isDisallowedCookieName(name)) return false;
+      return val.length >= 8;
+    });
+    const manualEmail = validCleanEmail(pageEmail) || validCleanEmail(safePageAuth?.email);
+    if (manualCookie) {
+      hit = manualCookie;
+      authSource = 'manual_confirm';
+    } else if (pageStorageSeed || manualEmail) {
+      authSource = 'manual_confirm';
+    }
+  }
+
+  if (!authSource) return null;
+
+  const resolvedAccessToken = cleanBearer || pageStorageToken || null;
+  let extractedEmail = validCleanEmail(pageEmail) || validCleanEmail(safePageAuth?.email);
+  let extractedName = typeof safePageAuth?.name === 'string' && safePageAuth.name.trim()
+    ? safePageAuth.name.trim().slice(0, 48)
+    : null;
+
+  const jwtCandidates = [];
+  if (resolvedAccessToken) jwtCandidates.push(resolvedAccessToken);
   for (const c of domainMatched) {
-    for (const rawCandidate of [String(c.value || ''), (() => { try { return decodeURIComponent(String(c.value || '')); } catch { return ''; } })()]) {
-      if (!rawCandidate || rawCandidate.split('.').length < 3) continue;
-      const jwtPayload = decodeJwtPayloadSafe(rawCandidate);
-      if (!jwtPayload) continue;
-      extractedEmail = extractedEmail || validCleanEmail(jwtPayload.email) || validCleanEmail(jwtPayload.user?.email) || validCleanEmail(jwtPayload.preferred_username);
-      if (!extractedName && typeof jwtPayload.name === 'string' && jwtPayload.name.trim()) {
-        extractedName = jwtPayload.name.trim().slice(0, 48);
+    const raw = String(c.value || '');
+    jwtCandidates.push(raw);
+    try {
+      const dec = decodeURIComponent(raw);
+      if (dec !== raw) jwtCandidates.push(dec);
+    } catch {}
+  }
+  for (const rawCandidate of jwtCandidates) {
+    if (!rawCandidate || rawCandidate.split('.').length < 3) continue;
+    const jwtPayload = decodeJwtPayloadSafe(rawCandidate);
+    if (!jwtPayload) continue;
+    extractedEmail = extractedEmail
+      || validCleanEmail(jwtPayload.email)
+      || validCleanEmail(jwtPayload.user?.email)
+      || validCleanEmail(jwtPayload.preferred_username);
+    if (!extractedName) {
+      const candName = jwtPayload.name || jwtPayload.given_name || jwtPayload.nickname || jwtPayload.user?.name;
+      if (typeof candName === 'string' && candName.trim()) {
+        extractedName = candName.trim().slice(0, 48);
       }
     }
   }
 
-  const digest = crypto.createHash('sha256').update(`${normalizedApp}:${hit.name}:${hit.value}`).digest('hex');
+  const digestSeed = hit
+    ? `${normalizedApp}:${hit.name}:${hit.value}`
+    : resolvedAccessToken
+      ? `${normalizedApp}:token:${resolvedAccessToken}`
+      : pageStorageSeed
+        ? `${normalizedApp}:storage:${JSON.stringify(pageStorageSeed)}`
+        : `${normalizedApp}:session:${extractedEmail || extractedName || currentUrl}`;
+  const digest = crypto.createHash('sha256').update(digestSeed).digest('hex');
   const cookieHeader = domainMatched.map(c => `${c.name}=${c.value}`).join('; ');
+  const capturedCookies = domainMatched.map(c => ({
+    name: String(c.name),
+    value: String(c.value),
+    domain: typeof c.domain === 'string' ? c.domain : '',
+    path: typeof c.path === 'string' && c.path.startsWith('/') ? c.path : '/',
+    secure: c.secure !== false,
+    httpOnly: Boolean(c.httpOnly),
+    ...(typeof c.sameSite === 'string' && c.sameSite ? { sameSite: c.sameSite } : {}),
+    ...(Number.isFinite(c.expirationDate) ? { expirationDate: c.expirationDate } : {}),
+  }));
+
   return {
     appId: normalizedApp,
-    cookieName: hit.name,
-    cookieValue: hit.value,
+    cookieName: hit ? hit.name : null,
+    cookieValue: hit ? hit.value : null,
     cookieHeader,
+    capturedCookies,
+    localStorageSeed: pageStorageSeed,
+    accessToken: resolvedAccessToken,
+    authSource,
     email: extractedEmail,
     label: extractedEmail || (extractedName ? `${labelPrefix} · ${extractedName}` : `${labelPrefix} 已授权会话 #${digest.slice(0, 6)}`),
     digest,
@@ -1424,6 +1746,8 @@ export function createOAuthAccountFlowManager({
       try { flow.disposeWindow(); } catch {}
       flow.disposeWindow = null;
     }
+    flow.focusWindowHandle = null;
+    flow.captureNowHandle = null;
   }
 
   async function completeGoogleAuthorization(flow, code) {
@@ -2021,6 +2345,8 @@ export function createOAuthAccountFlowManager({
         expiryTimer: null,
         pollTimer: null,
         disposeWindow: null,
+        focusWindowHandle: null,
+        captureNowHandle: null,
       };
       flows.set(flowId, flow);
 
@@ -2045,6 +2371,15 @@ export function createOAuthAccountFlowManager({
             try {
               const cookieValue = captured?.cookieValue || '';
               const email = captured?.email || null;
+              const capturedCookies = Array.isArray(captured?.capturedCookies)
+                ? captured.capturedCookies
+                : (Array.isArray(captured?.extraMeta?.capturedCookies) ? captured.extraMeta.capturedCookies : null);
+              const localStorageSeed = sanitizeStorageSeedObject(
+                captured?.localStorageSeed || captured?.extraMeta?.localStorageSeed || null,
+              );
+              const authSource = typeof captured?.authSource === 'string' && captured.authSource.trim()
+                ? captured.authSource.trim()
+                : (typeof captured?.extraMeta?.authSource === 'string' ? captured.extraMeta.authSource.trim() : 'cookie');
               const account = await onAccountAuthorized({
                 appId,
                 alias: flow.alias,
@@ -2055,12 +2390,16 @@ export function createOAuthAccountFlowManager({
                 oauthToken: appId === 'cursor' && cookieValue.includes('%3A%3A')
                   ? decodeURIComponent(cookieValue).split('::').slice(1).join('::') || null
                   : (captured?.accessToken || null),
+                refreshToken: captured?.refreshToken || null,
                 quotaState: captured?.usageData ? 'synced' : 'local_detected',
                 source: 'oauth',
                 extraMeta: {
                   sessionCookie: cookieValue || null,
-                  cookieName: captured?.cookieName || webSpec.cookieNames[0],
+                  cookieName: captured?.cookieName || (cookieValue ? webSpec.cookieNames[0] : null),
                   ...(captured?.extraMeta || {}),
+                  ...(capturedCookies && capturedCookies.length ? { capturedCookies } : {}),
+                  ...(localStorageSeed ? { localStorageSeed } : {}),
+                  authSource,
                 },
               });
               flow.status = 'completed';
@@ -2082,6 +2421,8 @@ export function createOAuthAccountFlowManager({
           },
         });
         flow.disposeWindow = handle?.close || null;
+        flow.focusWindowHandle = typeof handle?.focus === 'function' ? handle.focus : null;
+        flow.captureNowHandle = typeof handle?.captureNow === 'function' ? handle.captureNow : null;
       } catch (err) {
         flow.status = 'failed';
         flow.error = err?.message || '无法打开内置登录窗口。';
@@ -2091,6 +2432,39 @@ export function createOAuthAccountFlowManager({
     }
 
     throw fail('OAUTH_FLOW_UNSUPPORTED', '该应用暂不支持网页 OAuth 一键登录，请使用 Token 导入、本机导入或官网登录。');
+  }
+
+  async function captureNow({ flowId }) {
+    const flow = flows.get(flowId);
+    if (!flow) throw fail('OAUTH_FLOW_NOT_FOUND', '授权会话不存在或已过期。');
+    if (flow.status === 'completed' || flow.status === 'authorized') {
+      return Object.freeze({ captured: true, message: null, status: sanitizeFlow(flow) });
+    }
+    if (flow.status !== 'pending' || typeof flow.captureNowHandle !== 'function') {
+      throw fail('OAUTH_FLOW_UNSUPPORTED', '当前授权流程不支持手动触发捕获。');
+    }
+    const res = await flow.captureNowHandle();
+    const captured = Boolean(res?.captured || flow.status === 'completed' || flow.status === 'authorized');
+    return Object.freeze({
+      captured,
+      message: captured ? null : (typeof res?.message === 'string' && res.message.trim() ? res.message.trim() : '暂未检测到已登录会话凭据，请确认已在内置登录窗完成登录后重试。'),
+      status: sanitizeFlow(flow),
+    });
+  }
+
+  function focusWindow({ flowId }) {
+    const flow = flows.get(flowId);
+    if (!flow) throw fail('OAUTH_FLOW_NOT_FOUND', '授权会话不存在或已过期。');
+    if (flow.status !== 'pending' || typeof flow.focusWindowHandle !== 'function') {
+      return Object.freeze({ focused: false, status: sanitizeFlow(flow) });
+    }
+    let focused = false;
+    try {
+      focused = Boolean(flow.focusWindowHandle());
+    } catch {
+      focused = false;
+    }
+    return Object.freeze({ focused, status: sanitizeFlow(flow) });
   }
 
   async function submitCallback({ flowId, callbackUrl }) {
@@ -2148,6 +2522,8 @@ export function createOAuthAccountFlowManager({
     start,
     submitCallback,
     status,
+    captureNow,
+    focusWindow,
     cancel,
     dispose,
   });

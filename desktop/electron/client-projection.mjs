@@ -449,7 +449,12 @@ export function projectTelemetrySyncResult(payload) {
 }
 
 function projectTicketRow(item) {
-  ownKeys(item, ['ticketId', 'subject', 'category', 'priority', 'status', 'incidentId', 'deviceId', 'userReportId', 'unreadByCustomer', 'lastMessageAt', 'createdAt', 'updatedAt']);
+  ownKeys(item, [
+    'ticketId', 'subject', 'category', 'priority', 'status',
+    'incidentId', 'deviceId', 'userReportId', 'unreadByCustomer',
+    'lastMessageAt', 'createdAt', 'updatedAt',
+    'customerConfirmedAt', 'satisfactionRating', 'satisfactionComment',
+  ]);
   if (!text(item.ticketId, 64) || !text(item.subject, 200)
     || !ticketCategories.has(item.category)
     || !(item.priority === undefined || ticketPriorities.has(item.priority))
@@ -459,6 +464,9 @@ function projectTicketRow(item) {
     || !(item.userReportId === undefined || item.userReportId === null || text(item.userReportId, 128))
     || !(item.unreadByCustomer === undefined || typeof item.unreadByCustomer === 'boolean')
     || !(item.lastMessageAt === undefined || item.lastMessageAt === null || date(item.lastMessageAt))
+    || !(item.customerConfirmedAt === undefined || item.customerConfirmedAt === null || date(item.customerConfirmedAt))
+    || !(item.satisfactionRating === undefined || item.satisfactionRating === null || (integer(item.satisfactionRating) && item.satisfactionRating >= 1 && item.satisfactionRating <= 5))
+    || !(item.satisfactionComment === undefined || item.satisfactionComment === null || text(item.satisfactionComment, 500, true))
     || !date(item.createdAt) || !date(item.updatedAt)) {
     projectionError();
   }
@@ -473,6 +481,9 @@ function projectTicketRow(item) {
     userReportId: item.userReportId ?? null,
     unreadByCustomer: Boolean(item.unreadByCustomer),
     lastMessageAt: item.lastMessageAt ? new Date(item.lastMessageAt).toISOString() : null,
+    customerConfirmedAt: item.customerConfirmedAt ? new Date(item.customerConfirmedAt).toISOString() : null,
+    satisfactionRating: item.satisfactionRating ?? null,
+    satisfactionComment: item.satisfactionComment ?? null,
     createdAt: new Date(item.createdAt).toISOString(),
     updatedAt: new Date(item.updatedAt).toISOString(),
   };
@@ -495,14 +506,16 @@ function projectTicketMessage(msg) {
 }
 
 export function projectTicketList(payload) {
-  ownKeys(payload, ['data_source', 'tickets']);
+  ownKeys(payload, ['data_source', 'tickets', 'nextCursor']);
   if ((payload.data_source !== undefined && payload.data_source !== 'real')
-    || !Array.isArray(payload.tickets) || payload.tickets.length > 100) {
+    || !Array.isArray(payload.tickets) || payload.tickets.length > 100
+    || !(payload.nextCursor === undefined || payload.nextCursor === null || (text(payload.nextCursor, 512) && !/[\r\n\t]/.test(payload.nextCursor)))) {
     projectionError();
   }
   return {
     data_source: 'real',
     tickets: payload.tickets.map(projectTicketRow),
+    nextCursor: payload.nextCursor ?? null,
   };
 }
 
@@ -546,5 +559,183 @@ export function projectTicketMutation(payload) {
   return {
     ticket: projectTicketRow(payload.ticket),
     message: payload.message ? projectTicketMessage(payload.message) : null,
+  };
+}
+
+const notificationCategories = new Set([
+  'exit_ip', 'subscription', 'quota_expiry', 'device_security',
+  'ticket', 'enterprise', 'system_announcement',
+]);
+const notificationSeverities = new Set(['info', 'warning', 'critical']);
+const notificationIdRe = /^ntf_[0-9a-f]{32}$/;
+const secretKeyRe = /secret|token|password|api.?key|cookie|credential|private.?key|vless/i;
+
+function projectNotificationMeta(meta) {
+  if (meta === undefined || meta === null) return {};
+  if (!object(meta)) projectionError();
+  const out = {};
+  const entries = Object.entries(meta);
+  if (entries.length > 32) projectionError();
+  for (const [k, v] of entries) {
+    if (!text(k, 64) || secretKeyRe.test(k)) continue;
+    if (v === null || typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v))) {
+      out[k] = v;
+    } else if (typeof v === 'string' && text(v, 512, true) && !/(?:nda_|ndr_|pah_|Bearer\s)/i.test(v)) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function projectNotificationItem(item) {
+  ownKeys(item, ['notificationId', 'category', 'eventType', 'severity', 'title', 'body', 'meta', 'read', 'readAt', 'createdAt']);
+  if (!text(item.notificationId, 64) || !notificationIdRe.test(item.notificationId)
+    || !notificationCategories.has(item.category)
+    || !text(item.eventType, 64)
+    || !notificationSeverities.has(item.severity)
+    || !text(item.title, 160)
+    || !text(item.body, 2000)
+    || typeof item.read !== 'boolean'
+    || !(item.readAt === null || item.readAt === undefined || date(item.readAt))
+    || !date(item.createdAt)) {
+    projectionError();
+  }
+  return {
+    notificationId: item.notificationId,
+    category: item.category,
+    eventType: item.eventType,
+    severity: item.severity,
+    title: item.title,
+    body: item.body,
+    meta: projectNotificationMeta(item.meta),
+    read: item.read,
+    readAt: item.readAt ? new Date(item.readAt).toISOString() : null,
+    createdAt: new Date(item.createdAt).toISOString(),
+  };
+}
+
+export function projectNotificationsList(payload) {
+  ownKeys(payload, ['data_source', 'unreadCount', 'unreadTicketCount', 'items', 'nextCursor']);
+  const unreadTicketCount = payload.unreadTicketCount === undefined ? 0 : payload.unreadTicketCount;
+  if ((payload.data_source !== undefined && payload.data_source !== 'real')
+    || !integer(payload.unreadCount) || payload.unreadCount < 0
+    || !integer(unreadTicketCount) || unreadTicketCount < 0
+    || !Array.isArray(payload.items) || payload.items.length > 100
+    || !(payload.nextCursor === undefined || payload.nextCursor === null || text(payload.nextCursor, 512))) {
+    projectionError();
+  }
+  return {
+    data_source: 'real',
+    unreadCount: payload.unreadCount,
+    unreadTicketCount,
+    items: payload.items.map(projectNotificationItem),
+    nextCursor: payload.nextCursor ?? null,
+  };
+}
+
+export function projectNotificationReadResult(payload) {
+  ownKeys(payload, ['ok', 'unreadCount', 'markedCount']);
+  if (payload.ok !== true || !integer(payload.unreadCount) || payload.unreadCount < 0
+    || (payload.markedCount !== undefined && (!integer(payload.markedCount) || payload.markedCount < 0))) {
+    projectionError();
+  }
+  return {
+    ok: true,
+    unreadCount: payload.unreadCount,
+    ...(payload.markedCount !== undefined ? { markedCount: payload.markedCount } : {}),
+  };
+}
+
+export function projectNotificationPreferences(payload) {
+  ownKeys(payload, ['data_source', 'preferences', 'lockedCategories']);
+  if ((payload.data_source !== undefined && payload.data_source !== 'real')
+    || !object(payload.preferences)
+    || !Array.isArray(payload.lockedCategories) || payload.lockedCategories.length > 16) {
+    projectionError();
+  }
+  const prefs = payload.preferences;
+  ownKeys(prefs, ['emailTicketUpdates', 'emailSubscriptionNotices', 'emailQuotaWarnings', 'emailEnterpriseNotices']);
+  if (typeof prefs.emailTicketUpdates !== 'boolean'
+    || typeof prefs.emailSubscriptionNotices !== 'boolean'
+    || typeof prefs.emailQuotaWarnings !== 'boolean'
+    || typeof prefs.emailEnterpriseNotices !== 'boolean') {
+    projectionError();
+  }
+  const locked = payload.lockedCategories.map(cat => {
+    if (!text(cat, 64) || !/^[a-z][a-z0-9_]{0,63}$/.test(cat)) projectionError();
+    return cat;
+  });
+  return {
+    data_source: 'real',
+    preferences: {
+      emailTicketUpdates: prefs.emailTicketUpdates,
+      emailSubscriptionNotices: prefs.emailSubscriptionNotices,
+      emailQuotaWarnings: prefs.emailQuotaWarnings,
+      emailEnterpriseNotices: prefs.emailEnterpriseNotices,
+    },
+    lockedCategories: [...new Set(locked)],
+  };
+}
+
+export function projectPublicSiteConfig(payload) {
+  if (!object(payload)) projectionError();
+  for (const key of Object.keys(payload)) {
+    if (secretKeyRe.test(key)) projectionError();
+  }
+  if (payload.data_source !== undefined && payload.data_source !== 'real') projectionError();
+  const rawSite = object(payload.site) ? payload.site : {};
+  const readOptText = (v, max = 1000) => (v === null || v === undefined ? null : (text(v, max, true) ? (v.trim() || null) : projectionError()));
+  const site = {
+    brand: readOptText(rawSite.brand, 120),
+    announcement: readOptText(rawSite.announcement, 2000),
+    maintenance: readOptText(rawSite.maintenance, 2000),
+    supportEmail: readOptText(rawSite.supportEmail, 254),
+  };
+  const rawReleases = object(payload.releases) ? payload.releases : {};
+  const minimumVersion = readOptText(rawReleases.minimumVersion, 64);
+  const updatedAt = rawReleases.updatedAt === null || rawReleases.updatedAt === undefined
+    ? null
+    : (date(rawReleases.updatedAt) ? new Date(rawReleases.updatedAt).toISOString() : projectionError());
+  const rawPlatforms = Array.isArray(rawReleases.platforms) ? rawReleases.platforms : [];
+  if (rawPlatforms.length > 16) projectionError();
+  const platforms = rawPlatforms.map(entry => {
+    if (!object(entry) || !platformSet.has(entry.platform)) projectionError();
+    let release = null;
+    if (entry.release !== null && entry.release !== undefined) {
+      if (!object(entry.release)) projectionError();
+      const item = entry.release;
+      for (const k of Object.keys(item)) {
+        if (secretKeyRe.test(k)) projectionError();
+      }
+      release = {
+        href: safeDownloadHref(item.href),
+        filename: readOptText(item.filename, 256),
+        version: readOptText(item.version, 64),
+        channel: readOptText(item.channel, 32),
+        arch: readOptText(item.arch, 32),
+        commit: readOptText(item.commit, 64),
+        buttonLabel: readOptText(item.buttonLabel, 64),
+        bytes: item.bytes === null || item.bytes === undefined ? null : (integer(item.bytes) && item.bytes >= 0 ? item.bytes : projectionError()),
+        sizeLabel: readOptText(item.sizeLabel, 64),
+        sha256: item.sha256 === null || item.sha256 === undefined ? null : (/^[0-9a-f]{64}$/i.test(item.sha256) ? item.sha256.toLowerCase() : projectionError()),
+        publishedAt: item.publishedAt === null || item.publishedAt === undefined ? null : (date(item.publishedAt) ? new Date(item.publishedAt).toISOString() : projectionError()),
+      };
+    }
+    return {
+      platform: entry.platform,
+      name: readOptText(entry.name, 80) || entry.platform,
+      available: Boolean(entry.available),
+      status: readOptText(entry.status, 120),
+      release,
+    };
+  });
+  return {
+    data_source: 'real',
+    site,
+    releases: {
+      minimumVersion,
+      updatedAt,
+      platforms,
+    },
   };
 }

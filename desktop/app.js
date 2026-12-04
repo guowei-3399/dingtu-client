@@ -142,16 +142,423 @@ function diagnosticJSON(){const report=localTools.buildDiagnostic({platform:stat
 async function copyDiagnostic(){const generation=authGeneration;const json=diagnosticJSON();try{if(!navigator.clipboard?.writeText)throw new Error('unavailable');await navigator.clipboard.writeText(json);if(generation!==authGeneration)return;diagnosticFallback='';render();notify('脱敏诊断已复制，未上传任何数据。')}catch{if(generation!==authGeneration)return;recordLocalEvent('copy_failed',{simulated:false});diagnosticFallback=json;render();const field=document.getElementById('diagnostic-text');if(field){field.focus({preventScroll:true});field.select()}notify('自动复制不可用，请从下方文本框手动复制。')}}
 function downloadDiagnostic(){const blob=new Blob([diagnosticJSON()],{type:'application/json;charset=utf-8'});const url=URL.createObjectURL(blob);const anchor=document.createElement('a');anchor.href=url;anchor.download='dingtu-assistant-diagnostic.json';document.body.append(anchor);anchor.click();anchor.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);notify('已生成本地诊断文件，未上传数据。')}
 
+const interactions=globalThis.DingtuInteractions||{};
+const DESKTOP_CLIENT_VERSION='0.2.3';
+const DISMISSED_ANN_KEY='dingtu-dismissed-announcement-v1';
+const DISMISSED_UPD_KEY='dingtu-dismissed-update-v1';
 let desktopAuthBusy=false;
 const isMainSite=data.mainSite;const allowSettingsAuthPrompt=isMainSite&&(['','4174'].includes(location.port));
 const authState={phase:isMainSite?'loading':'preview',user:null,csrfToken:null,expiresAt:null,error:'',syncError:'',logoutBusy:false};
 const accountOverview={phase:'idle',data:null,error:'',entitlement:null,entitlementError:'',identityDirectory:null,identityDirectoryError:'',identityDirectoryLoading:false};
 const workbench={envMode:'safe_tunnel',webContainerEngine:'electron',switchingWebEngine:false,exitGeo:null,switchingMode:false,launchingApp:null,switchingAndLaunching:null,agentProfiles:[],browserInstances:[],relays:[],relaysPhase:'idle',relaysError:'',accounts:[],activeByApp:{},detectedApps:{},groups:[],refreshingQuota:false,refreshingAccountKey:null,importingApp:null,switchingAccount:null,useManagedAcceleration:true,usageByApp:{},usageLoading:false,wakeupTasks:[],wakeupHistory:[],telemetryStatus:null,telemetrySyncing:false,tickets:[],ticketsLoading:false,activeTicketDetail:null,totpSaved:[],totpHistory:[],totpLiveResult:null};
+const inboxState={open:false,loading:false,items:[],unreadCount:0,unreadTicketCount:0,nextCursor:null,filterTab:'all',unreadOnly:false,error:'',loaded:false};
+const notificationPrefsState={loading:false,savingKey:null,preferences:{emailTicketUpdates:true,emailSubscriptionNotices:true,emailQuotaWarnings:true,emailEnterpriseNotices:true},lockedCategories:['device_security','exit_ip','account_security','subscription_expired'],loaded:false,error:''};
+const siteConfigState={loading:false,data:null,loaded:false};
+let bindingChangeNotice=null;
+let revocationState=null;
+let dismissedAnnouncementKey='';
+let dismissedUpdateVersion='';
+try{dismissedAnnouncementKey=localStorage.getItem(DISMISSED_ANN_KEY)||'';}catch{}
+try{dismissedUpdateVersion=sessionStorage.getItem(DISMISSED_UPD_KEY)||'';}catch{}
+const ticketCloseDraft={ticketId:null,rating:null,comment:'',busy:false};
 const isEnterpriseUser=()=>authState.user?.customerType==='enterprise';
 const isTunnelMode=(mode=workbench.envMode)=>mode==='safe_tunnel';
 const isSafeEnvReady=()=>workbench.envMode==='own_network'||isConnected();
-let authGeneration=0,lastUserId=null,lastAccountKey=null,accountBoundary=0,overviewRequest=0,expiryTimer=null,settingsAuthPromptPending=false,oauthPollTimer=null,totpTickTimer=null,autoRefreshTimer=null,autoQuotaRefreshAttempted=false,autoLocalImportAttempted=false;
-function resetAccountOverview(){++accountBoundary;++overviewRequest;Object.assign(accountOverview,{phase:'idle',data:null,error:'',entitlement:null,entitlementError:'',identityDirectory:null,identityDirectoryError:'',identityDirectoryLoading:false});Object.assign(workbench,{exitGeo:null,launchingApp:null,switchingAndLaunching:null,agentProfiles:[],browserInstances:[],relays:[],relaysPhase:'idle',relaysError:'',accounts:[],activeByApp:{},groups:[],refreshingQuota:false,refreshingAccountKey:null,importingApp:null,switchingAccount:null,usageByApp:{},usageLoading:false,wakeupTasks:[],wakeupHistory:[],telemetryStatus:null,telemetrySyncing:false,tickets:[],ticketsLoading:false,activeTicketDetail:null});credentialPool.bindScope(null);credentialPoolAvailable=false;}
+let authGeneration=0,lastUserId=null,lastAccountKey=null,accountBoundary=0,overviewRequest=0,expiryTimer=null,settingsAuthPromptPending=false,oauthPollTimer=null,totpTickTimer=null,autoRefreshTimer=null,inboxPollTimer=null,autoQuotaRefreshAttempted=false,autoLocalImportAttempted=false;
+function resetInboxAndPrefs(){
+  if(inboxPollTimer){clearInterval(inboxPollTimer);inboxPollTimer=null;}
+  Object.assign(inboxState,{open:false,loading:false,items:[],unreadCount:0,unreadTicketCount:0,nextCursor:null,error:'',loaded:false});
+  Object.assign(notificationPrefsState,{loading:false,savingKey:null,preferences:{emailTicketUpdates:true,emailSubscriptionNotices:true,emailQuotaWarnings:true,emailEnterpriseNotices:true},lockedCategories:['device_security','exit_ip','account_security','subscription_expired'],loaded:false,error:''});
+  bindingChangeNotice=null;
+}
+function resetAccountOverview(){++accountBoundary;++overviewRequest;Object.assign(accountOverview,{phase:'idle',data:null,error:'',entitlement:null,entitlementError:'',identityDirectory:null,identityDirectoryError:'',identityDirectoryLoading:false});Object.assign(workbench,{exitGeo:null,launchingApp:null,switchingAndLaunching:null,agentProfiles:[],browserInstances:[],relays:[],relaysPhase:'idle',relaysError:'',accounts:[],activeByApp:{},groups:[],refreshingQuota:false,refreshingAccountKey:null,importingApp:null,switchingAccount:null,usageByApp:{},usageLoading:false,wakeupTasks:[],wakeupHistory:[],telemetryStatus:null,telemetrySyncing:false,tickets:[],ticketsLoading:false,activeTicketDetail:null});resetInboxAndPrefs();credentialPool.bindScope(null);credentialPoolAvailable=false;}
+function openPortalTarget(target,fallbackPath='/console'){
+  if(globalThis.NoyaDesktop?.portal?.open){
+    void globalThis.NoyaDesktop.portal.open(target).then(res=>{
+      if(res?.ok)notify(target==='recharge'?'已在系统浏览器打开定途官网充值页面。':'已在系统浏览器打开定途官网。');
+      else notify(res?.error?.message||'无法打开官网页面，请检查默认浏览器设置。');
+    }).catch(()=>notify('无法打开官网页面，请检查默认浏览器设置。'));
+  }else{
+    window.open(mainSiteURL(fallbackPath),'_blank','noopener,noreferrer');
+  }
+}
+function openReleaseDownload(){
+  if(globalThis.NoyaDesktop?.site?.invoke){
+    void globalThis.NoyaDesktop.site.invoke('site.openDownload').then(res=>{
+      if(res?.ok)notify('已在系统浏览器打开最新版下载链接。');
+      else notify(res?.error?.message||'无法打开下载链接，请前往官网下载最新版。');
+    }).catch(()=>notify('无法打开下载链接，请前往官网下载最新版。'));
+  }else{
+    openPortalTarget('console','/console');
+  }
+}
+async function loadPublicSiteConfig({silent=true}={}){
+  if(!globalThis.NoyaDesktop?.site?.invoke||siteConfigState.loading)return;
+  siteConfigState.loading=true;
+  try{
+    const res=await globalThis.NoyaDesktop.site.invoke('site.publicConfig');
+    if(res?.ok&&res.value){
+      siteConfigState.data=res.value;
+      siteConfigState.loaded=true;
+    }
+  }catch{}finally{
+    siteConfigState.loading=false;
+    if(!silent||siteConfigState.loaded)renderPriorityBannersAndOverlays();
+  }
+}
+function scheduleInboxPolling(){
+  if(inboxPollTimer){clearInterval(inboxPollTimer);inboxPollTimer=null;}
+  if(!globalThis.NoyaDesktop?.notifications?.invoke||!authState.user)return;
+  inboxPollTimer=setInterval(()=>{
+    if(!authState.user||document.hidden)return;
+    void loadInboxNotifications({silent:true});
+  },60_000);
+}
+async function loadInboxNotifications({silent=false,append=false}={}){
+  if(!globalThis.NoyaDesktop?.notifications?.invoke||!authState.user)return;
+  if(!silent){inboxState.loading=true;inboxState.error='';renderPriorityBannersAndOverlays();}
+  try{
+    const tab=inboxState.filterTab||'all';
+    const backendCategory=['exit_ip','device_security','ticket'].includes(tab)?tab:undefined;
+    const args={
+      limit:50,
+      ...(inboxState.unreadOnly?{unreadOnly:true}:{}),
+      ...(backendCategory?{category:backendCategory}:{}),
+      ...(append&&inboxState.nextCursor?{cursor:inboxState.nextCursor}:{}),
+    };
+    const res=await globalThis.NoyaDesktop.notifications.invoke('notifications.list',args);
+    if(res?.ok&&res.value){
+      inboxState.unreadCount=Number(res.value.unreadCount)||0;
+      inboxState.unreadTicketCount=Number(res.value.unreadTicketCount)||0;
+      inboxState.nextCursor=res.value.nextCursor||null;
+      const incoming=Array.isArray(res.value.items)?res.value.items:[];
+      if(append){
+        const seen=new Set(inboxState.items.map(i=>i.notificationId));
+        inboxState.items=[...inboxState.items,...incoming.filter(i=>!seen.has(i.notificationId))];
+      }else{
+        inboxState.items=incoming;
+      }
+      inboxState.loaded=true;
+      inboxState.error='';
+    }else if(res?.error&&!silent){
+      inboxState.error=res.error.message||'读取消息中心失败。';
+    }
+  }catch{
+    if(!silent)inboxState.error='读取消息中心失败，请稍后重试。';
+  }finally{
+    inboxState.loading=false;
+    renderPriorityBannersAndOverlays();
+  }
+}
+async function markInboxItemRead(notificationId){
+  if(!notificationId||!globalThis.NoyaDesktop?.notifications?.invoke||!authState.user)return;
+  const res=await globalThis.NoyaDesktop.notifications.invoke('notifications.markRead',{notificationId}).catch(()=>null);
+  if(res?.ok){
+    inboxState.unreadCount=Number(res.value?.unreadCount)??Math.max(0,inboxState.unreadCount-1);
+    const nowIso=new Date().toISOString();
+    inboxState.items=inboxState.items.map(it=>it.notificationId===notificationId?{...it,read:true,readAt:it.readAt||nowIso}:it);
+    const target=inboxState.items.find(it=>it.notificationId===notificationId);
+    if(target?.category==='ticket'&&inboxState.unreadTicketCount>0){
+      inboxState.unreadTicketCount=Math.max(0,inboxState.unreadTicketCount-1);
+    }
+    renderPriorityBannersAndOverlays();
+  }else if(res?.error){
+    notify(res.error.message||'标记已读失败。');
+  }
+}
+async function markAllInboxRead(){
+  if(!globalThis.NoyaDesktop?.notifications?.invoke||!authState.user)return;
+  const tab=inboxState.filterTab||'all';
+  const backendCategory=['exit_ip','device_security','ticket'].includes(tab)?tab:undefined;
+  const res=await globalThis.NoyaDesktop.notifications.invoke('notifications.markAllRead',backendCategory?{category:backendCategory}:{}).catch(()=>null);
+  if(res?.ok){
+    inboxState.unreadCount=Number(res.value?.unreadCount)||0;
+    const nowIso=new Date().toISOString();
+    inboxState.items=inboxState.items.map(it=>{
+      if(!backendCategory||it.category===backendCategory)return {...it,read:true,readAt:it.readAt||nowIso};
+      return it;
+    });
+    if(!backendCategory||backendCategory==='ticket')inboxState.unreadTicketCount=0;
+    renderPriorityBannersAndOverlays();
+    notify('已全部标记为已读。');
+  }else if(res?.error){
+    notify(res.error.message||'全部已读操作失败。');
+  }
+}
+async function loadNotificationPreferences({silent=false}={}){
+  if(!globalThis.NoyaDesktop?.notifications?.invoke||!authState.user)return;
+  if(!silent){notificationPrefsState.loading=true;notificationPrefsState.error='';render();}
+  try{
+    const res=await globalThis.NoyaDesktop.notifications.invoke('notifications.preferencesGet');
+    if(res?.ok&&res.value?.preferences){
+      notificationPrefsState.preferences={...notificationPrefsState.preferences,...res.value.preferences};
+      if(Array.isArray(res.value.lockedCategories)&&res.value.lockedCategories.length){
+        notificationPrefsState.lockedCategories=res.value.lockedCategories;
+      }
+      notificationPrefsState.loaded=true;
+      notificationPrefsState.error='';
+    }else if(res?.error&&!silent){
+      notificationPrefsState.error=res.error.message||'读取通知偏好失败。';
+    }
+  }catch{
+    if(!silent)notificationPrefsState.error='读取通知偏好失败。';
+  }finally{
+    notificationPrefsState.loading=false;
+    render();
+  }
+}
+async function toggleNotificationPreference(key){
+  if(!key||!globalThis.NoyaDesktop?.notifications?.invoke||!authState.user||notificationPrefsState.savingKey)return;
+  const nextValue=!notificationPrefsState.preferences[key];
+  notificationPrefsState.savingKey=key;
+  render();
+  try{
+    const res=await globalThis.NoyaDesktop.notifications.invoke('notifications.preferencesUpdate',{[key]:nextValue});
+    if(res?.ok&&res.value?.preferences){
+      notificationPrefsState.preferences={...notificationPrefsState.preferences,...res.value.preferences};
+      if(Array.isArray(res.value.lockedCategories)&&res.value.lockedCategories.length){
+        notificationPrefsState.lockedCategories=res.value.lockedCategories;
+      }
+      notificationPrefsState.loaded=true;
+      notify('通知偏好已保存。');
+    }else{
+      notify(res?.error?.message||'保存通知偏好失败。');
+    }
+  }catch{
+    notify('保存通知偏好失败。');
+  }finally{
+    notificationPrefsState.savingKey=null;
+    render();
+  }
+}
+function getEffectiveReleaseStatus(){
+  if(typeof interactions.evaluateReleaseStatus!=='function'){
+    return {currentVersion:DESKTOP_CLIENT_VERSION,minimumVersion:null,latestVersion:null,forceUpgrade:false,updateAvailable:false,release:null};
+  }
+  return interactions.evaluateReleaseStatus({currentVersion:DESKTOP_CLIENT_VERSION,platform:state.platform||'windows',siteConfig:siteConfigState.data});
+}
+function renderRevocationCardHtml(info,{dismissible=false}={}){
+  if(!info)return '';
+  const desc=typeof interactions.describeDeviceRevocation==='function'
+    ?interactions.describeDeviceRevocation(info)
+    :{reason:info.code||'DEVICE_REVOKED',tone:'warning',title:'设备授权已失效，请重新登录',summary:info.message||'请重新授权登录。',hint:'',ctaLabel:'重新授权登录',ctaAction:'relogin',secondaryLabel:null,secondaryAction:null,revokedAt:null};
+  const ctaAttr=desc.ctaAction==='open_recharge'
+    ?'data-action="open-portal-recharge"'
+    :desc.ctaAction==='open_console'
+      ?'data-action="open-portal-console"'
+      :'data-auth-action="desktop-login"';
+  const secAttr=desc.secondaryAction==='open_console'
+    ?'data-action="open-portal-console"'
+    :desc.secondaryAction==='refresh_auth'
+      ?'data-action="refresh-auth"'
+      :desc.secondaryAction==='relogin'
+        ?'data-auth-action="desktop-login"'
+        :'';
+  const metaParts=[];
+  if(desc.reason)metaParts.push(`<code>${escapeHTML(desc.reason)}</code>`);
+  if(desc.replacedByPlatform||desc.replacedByDeviceName){
+    metaParts.push(`<span>新终端：${escapeHTML([desc.replacedByPlatform,desc.replacedByDeviceName].filter(Boolean).join(' · '))}</span>`);
+  }
+  if(desc.revokedAt)metaParts.push(`<span>时间：${escapeHTML(formatShortTime(desc.revokedAt)||desc.revokedAt)}</span>`);
+  return `<section class="revocation-card tone-${escapeHTML(desc.tone)}" role="alert" data-revocation-reason="${escapeHTML(desc.reason||'')}">
+    <div class="revocation-card-head">
+      <h3>${escapeHTML(desc.title)}</h3>
+      ${dismissible?'<button type="button" class="text-button" data-action="dismiss-revocation-card" style="min-height:28px;">收起</button>':''}
+    </div>
+    ${metaParts.length?`<div class="revocation-card-meta">${metaParts.join('')}</div>`:''}
+    <p>${escapeHTML(desc.summary)}</p>
+    ${desc.hint?`<p style="opacity:.86;font-size:12px;">${escapeHTML(desc.hint)}</p>`:''}
+    <div class="revocation-card-actions">
+      <button type="button" class="button primary compact" ${ctaAttr}>${escapeHTML(desc.ctaLabel)}</button>
+      ${desc.secondaryLabel&&secAttr?`<button type="button" class="button secondary compact" ${secAttr}>${escapeHTML(desc.secondaryLabel)}</button>`:''}
+    </div>
+  </section>`;
+}
+function renderNotificationPreferencesSection(){
+  if(!globalThis.NoyaDesktop||!authState.user)return '';
+  const fields=interactions.NOTIFICATION_PREF_FIELDS||[];
+  const lockedMeta=interactions.LOCKED_CATEGORY_META||{};
+  const prefs=notificationPrefsState.preferences;
+  const lockedList=notificationPrefsState.lockedCategories||['device_security','exit_ip','account_security','subscription_expired'];
+  const rows=fields.map(f=>`<div class="setting-row">
+    <div><strong>${escapeHTML(f.title)}</strong><p>${escapeHTML(f.description)}</p></div>
+    <button type="button" class="switch" role="switch" aria-checked="${Boolean(prefs[f.key])}" aria-label="${escapeHTML(f.title)}" data-notif-pref="${escapeHTML(f.key)}" ${notificationPrefsState.savingKey===f.key?'disabled':''}></button>
+  </div>`).join('');
+  const lockedRows=lockedList.map(cat=>{
+    const m=lockedMeta[cat]||{label:cat,description:'安全必达通知类别，系统强制保留邮件送达。'};
+    return `<div class="notif-pref-locked-row" data-locked-category="${escapeHTML(cat)}">
+      <div><strong>${escapeHTML(m.label)}</strong><small>${escapeHTML(m.description)}</small></div>
+      <span class="badge neutral">${svg('lock')}安全必达 · 不可关闭</span>
+    </div>`;
+  }).join('');
+  return `<section class="settings-section" id="notification-preferences-section" aria-label="通知偏好设置">
+    ${groupHeading('通知偏好设置','bell','blue')}
+    ${notificationPrefsState.error?`<p class="auth-error" role="alert">${escapeHTML(notificationPrefsState.error)}</p>`:''}
+    ${rows}
+    <div class="notif-prefs-locked-box">
+      <div class="notif-prefs-locked-title">${svg('shield')}安全必达类别（强制开启，不可关闭）</div>
+      ${lockedRows}
+    </div>
+    <p class="settings-save-note">关闭邮件偏好仅抑制对应类别的邮件投递，站内消息中心始终完整保留所有记录。</p>
+  </section>`;
+}
+function renderNotificationDrawer(){
+  const drawer=document.getElementById('notification-drawer');
+  const backdrop=document.getElementById('notification-drawer-backdrop');
+  if(!drawer||!backdrop)return;
+  if(!inboxState.open){
+    drawer.hidden=true;
+    backdrop.hidden=true;
+    return;
+  }
+  drawer.hidden=false;
+  backdrop.hidden=false;
+  const tabs=interactions.NOTIFICATION_FILTER_TABS||[{id:'all',label:'全部'}];
+  const catLabels=interactions.NOTIFICATION_CATEGORY_LABELS||{};
+  const visibleItems=typeof interactions.filterNotificationsByTab==='function'
+    ?interactions.filterNotificationsByTab(inboxState.items,inboxState.filterTab,{unreadOnly:inboxState.unreadOnly})
+    :inboxState.items;
+  drawer.innerHTML=`
+    <div class="notification-drawer-header">
+      <h2>${svg('bell')}消息中心${inboxState.unreadCount?`<span class="badge warning">${inboxState.unreadCount} 未读</span>`:''}</h2>
+      <div style="display:flex;align-items:center;gap:6px;">
+        <button type="button" class="button secondary compact" data-action="inbox-refresh" ${inboxState.loading?'disabled':''}>${svg('refresh')}刷新</button>
+        <button type="button" class="button secondary compact" data-action="inbox-mark-all-read" ${!authState.user||inboxState.unreadCount<=0?'disabled':''}>全部已读</button>
+        <button type="button" class="icon-button" data-action="close-notification-center" aria-label="关闭消息中心">${svg('close')}</button>
+      </div>
+    </div>
+    <div class="notification-drawer-controls">
+      <div class="notification-drawer-tabs" role="tablist" aria-label="消息分类筛选">
+        ${tabs.map(t=>`<button type="button" class="group-pill${inboxState.filterTab===t.id?' active':''}" role="tab" aria-selected="${inboxState.filterTab===t.id}" data-inbox-tab="${escapeHTML(t.id)}">${escapeHTML(t.label)}</button>`).join('')}
+      </div>
+      <div class="notification-drawer-subbar">
+        <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" data-inbox-unread-only ${inboxState.unreadOnly?'checked':''}>仅看未读</label>
+        <button type="button" class="text-button" data-action="open-local-events-from-drawer" style="min-height:26px;">查看本机事件日志 (${localEvents.list().length})</button>
+      </div>
+    </div>
+    <div class="notification-drawer-body">
+      ${!authState.user
+        ?`<div class="cockpit-empty-state" style="padding:36px 14px;">${svg('lock')}<h3>登录后查看云端消息</h3><p>出口 IP 变更、流量预警、设备安全与工单回复将实时同步至消息中心。</p><button type="button" class="button primary compact" data-action="close-drawer-go-login">前往授权登录</button></div>`
+        :inboxState.error
+          ?`<p class="auth-error" role="alert">${escapeHTML(inboxState.error)}</p>`
+          :inboxState.loading&&!visibleItems.length
+            ?'<p style="color:var(--muted);font-size:13px;margin:12px 0;">正在加载消息…</p>'
+            :visibleItems.length
+              ?visibleItems.map(item=>{
+                const act=typeof interactions.resolveNotificationAction==='function'?interactions.resolveNotificationAction(item):null;
+                return `<article class="inbox-item-card${item.read?'':' unread'}" data-notification-id="${escapeHTML(item.notificationId)}">
+                  <div class="inbox-item-top">
+                    <span class="inbox-item-title"><span class="inbox-severity-dot ${escapeHTML(item.severity||'info')}"></span>${escapeHTML(item.title)}</span>
+                    <span class="badge neutral">${escapeHTML(catLabels[item.category]||item.category)}</span>
+                  </div>
+                  <p class="inbox-item-body">${escapeHTML(item.body)}</p>
+                  <div class="inbox-item-foot">
+                    <time class="inbox-item-time">${escapeHTML(formatShortTime(item.createdAt)||'')}</time>
+                    <div class="inbox-item-actions">
+                      ${!item.read?`<button type="button" class="text-button" data-action="inbox-mark-read" data-notification-id="${escapeHTML(item.notificationId)}" style="min-height:28px;">标为已读</button>`:'<span style="font-size:11.5px;color:var(--subtle);">已读</span>'}
+                      ${act?`<button type="button" class="button secondary compact" data-action="inbox-item-action" data-notification-id="${escapeHTML(item.notificationId)}" data-target-action="${escapeHTML(act.action)}" ${act.ticketId?`data-ticket-id="${escapeHTML(act.ticketId)}"`:''} style="min-height:30px;">${escapeHTML(act.label)}</button>`:''}
+                    </div>
+                  </div>
+                </article>`;
+              }).join('')+(inboxState.nextCursor?'<button type="button" class="button secondary compact" data-action="inbox-load-more">加载更多消息</button>':'')
+              :`<div class="cockpit-empty-state" style="padding:36px 14px;">${svg('bell')}<h3>暂无消息</h3><p>当前筛选条件下没有未读或历史通知。</p></div>`}
+    </div>`;
+  iconize();
+}
+function renderPriorityBannersAndOverlays(){
+  const badgeCount=globalThis.NoyaDesktop&&authState.user?inboxState.unreadCount:localEvents.unreadCount();
+  const topBadge=document.getElementById('topbar-inbox-badge');
+  if(topBadge){
+    topBadge.textContent=badgeCount>99?'99+':String(badgeCount);
+    topBadge.hidden=badgeCount<=0;
+  }
+  const topBtn=document.getElementById('topbar-inbox-btn');
+  if(topBtn)topBtn.setAttribute('aria-label',`打开消息中心${badgeCount?`，${badgeCount} 条未读`:''}`);
+  document.querySelectorAll('[data-cockpit-inbox-badge]').forEach(el=>{
+    el.textContent=badgeCount>99?'99+':String(badgeCount);
+    el.hidden=badgeCount<=0;
+  });
+  const ticketBadge=document.getElementById('sidebar-ticket-unread-badge');
+  if(ticketBadge){
+    const fallbackTicketUnread=(workbench.tickets||[]).filter(t=>t.unreadByCustomer).length;
+    const tCount=authState.user?Math.max(inboxState.unreadTicketCount||0,fallbackTicketUnread):0;
+    ticketBadge.textContent=tCount>99?'99+':String(tCount);
+    ticketBadge.hidden=tCount<=0;
+  }
+  const evaluated=typeof interactions.evaluatePriorityBanners==='function'
+    ?interactions.evaluatePriorityBanners({
+      siteConfig:siteConfigState.data,
+      dismissedAnnouncementKey,
+      dismissedUpdateVersion,
+      notifications:authState.user?inboxState.items:[],
+      bindingChangeNotice:authState.user?bindingChangeNotice:null,
+      entitlement:authState.user?accountOverview.entitlement:null,
+      overview:authState.user?accountOverview.data:null,
+      currentVersion:DESKTOP_CLIENT_VERSION,
+      platform:state.platform||'windows',
+    })
+    :{releaseStatus:getEffectiveReleaseStatus(),banners:[]};
+  const host=document.getElementById('priority-banners-host');
+  if(host){
+    const parts=[];
+    if(revocationState&&state.page!=='settings'){
+      parts.push(renderRevocationCardHtml(revocationState,{dismissible:true}));
+    }
+    for(const b of evaluated.banners){
+      let ctaHtml='';
+      if(b.ctaAction==='exit_self_check'){
+        ctaHtml=`<button type="button" class="button primary compact" data-action="banner-exit-self-check" ${b.notificationId?`data-notification-id="${escapeHTML(b.notificationId)}"`:''}>${escapeHTML(b.ctaLabel)}</button>`;
+      }else if(b.ctaAction==='open_recharge'){
+        ctaHtml=`<button type="button" class="button primary compact" data-action="open-portal-recharge">${escapeHTML(b.ctaLabel)}</button>`;
+      }else if(b.ctaAction==='open_download'){
+        ctaHtml=`<button type="button" class="button primary compact" data-action="open-release-download">${escapeHTML(b.ctaLabel)}</button>`;
+      }
+      let dismissHtml='';
+      if(b.id==='system_announcement'&&b.dismissKey){
+        dismissHtml=`<button type="button" class="button secondary compact" data-action="dismiss-announcement" data-dismiss-key="${escapeHTML(b.dismissKey)}">${escapeHTML(b.dismissLabel||'收起公告')}</button>`;
+      }else if(b.id==='update_available'&&b.version){
+        dismissHtml=`<button type="button" class="button secondary compact" data-action="dismiss-update-banner" data-update-version="${escapeHTML(b.version)}">${escapeHTML(b.dismissLabel||'暂不提醒')}</button>`;
+      }else if(b.id==='exit_ip_changed'){
+        dismissHtml=`<button type="button" class="button secondary compact" data-action="dismiss-exit-banner" ${b.notificationId?`data-notification-id="${escapeHTML(b.notificationId)}"`:''}>知道了</button>`;
+      }
+      parts.push(`<div class="priority-banner tone-${escapeHTML(b.tone||'info')}" role="${b.tone==='critical'?'alert':'status'}" data-priority-banner="${escapeHTML(b.id)}">
+        <div class="priority-banner-copy"><strong>${escapeHTML(b.title)}</strong><p>${escapeHTML(b.body)}</p></div>
+        <div class="priority-banner-actions">${ctaHtml}${dismissHtml}</div>
+      </div>`);
+    }
+    if(parts.length){
+      host.innerHTML=parts.join('');
+      host.hidden=false;
+    }else{
+      host.innerHTML='';
+      host.hidden=true;
+    }
+  }
+  const overlay=document.getElementById('force-upgrade-overlay');
+  if(overlay){
+    const rs=evaluated.releaseStatus;
+    if(rs?.forceUpgrade){
+      const rel=rs.release;
+      overlay.innerHTML=`<div class="force-upgrade-card">
+        <h2 id="force-upgrade-title">当前客户端版本过低，需升级后继续使用</h2>
+        <p>为保障隧道加密与服务端契约安全，当前版本 <strong>v${escapeHTML(rs.currentVersion)}</strong> 低于服务端要求的最低版本 <strong>v${escapeHTML(rs.minimumVersion)}</strong>，已暂停新建连接。</p>
+        <div class="force-upgrade-meta">
+          <div>当前版本：<code>v${escapeHTML(rs.currentVersion)}</code> · 最低要求：<code>v${escapeHTML(rs.minimumVersion)}</code></div>
+          ${rs.latestVersion?`<div>最新正式版：<code>v${escapeHTML(rs.latestVersion)}</code>${rel?.sizeLabel?` · ${escapeHTML(rel.sizeLabel)}`:''}</div>`:''}
+          ${rel?.sha256?`<div>SHA-256：<code>${escapeHTML(rel.sha256)}</code></div>`:''}
+        </div>
+        <div class="dialog-actions">
+          <button type="button" class="button primary" data-action="open-release-download">${escapeHTML(rel?.buttonLabel||'立即下载新版本')}</button>
+        </div>
+      </div>`;
+      overlay.hidden=false;
+    }else{
+      overlay.innerHTML='';
+      overlay.hidden=true;
+    }
+  }
+  renderNotificationDrawer();
+}
 function mainSiteURL(path){return isMainSite?path:'http://127.0.0.1:4174'+path}
 function accountName(){return authState.user?.displayName||authState.user?.email||'访客'}
 function initialOf(value){return Array.from(String(value))[0]||'访'}
@@ -161,7 +568,7 @@ function accountGreeting(){return authState.user?'你好，'+accountName():authS
 function clearAccountSimulation(){connectionToken++;state.status='disconnected';state.hasConnectionAction=false;state.permissionGranted=false;state.connectedAt=null;autoQuotaRefreshAttempted=false;autoLocalImportAttempted=false;resetAccountOverview();data.reset();localEvents.clear();diagnosticFallback='';state.scenario='normal';document.getElementById('scenario-select').value='normal';clearInterval(oauthPollTimer);oauthPollTimer=null;state.oauthFlow=null;for(const id of ['permission-dialog','info-dialog','password-dialog','browser-instance-dialog','workbench-instance-dialog','add-account-dialog','account-meta-dialog','antigravity-launch-dialog','own-network-confirm-dialog'])document.getElementById(id)?.close()}
 function scheduleExpiry(){clearTimeout(expiryTimer);expiryTimer=null;const at=Date.parse(authState.expiresAt||'');if(!authState.user||!Number.isFinite(at))return;expiryTimer=setTimeout(()=>refreshAuth(),Math.min(Math.max(at-Date.now(),0)+1000,2147483647))}
 function signedOut(phase){clearTimeout(expiryTimer);expiryTimer=null;if(lastUserId!==null||authState.user)clearAccountSimulation();else resetAccountOverview();lastUserId=null;lastAccountKey=null;Object.assign(authState,{phase,user:null,csrfToken:null,expiresAt:null,syncError:'',error:''});if(globalThis.NoyaDesktop&&catalogApi?.previewApps)loadDesktopBuiltinCatalog(state.platform);}
-function commitAccount(payload){const accountKey=[payload.user.id,payload.user.customerType,payload.user.memberRole].join(':');const changed=lastAccountKey!==accountKey;if(changed&&lastAccountKey!==null)clearAccountSimulation();const unchanged=!changed&&authState.phase==='authenticated'&&!authState.syncError&&JSON.stringify(authState.user)===JSON.stringify(payload.user);lastUserId=payload.user.id;lastAccountKey=accountKey;Object.assign(authState,{phase:'authenticated',user:payload.user,csrfToken:payload.csrfToken,expiresAt:payload.expiresAt||null,syncError:'',error:''});scheduleExpiry();if(unchanged){const members=view('tenant');if(members.error&&members.error.code!=='ENTERPRISE_ONLY')loadMembers();if(catalogState.phase!=='ready')loadCatalog();if(globalThis.NoyaDesktop)void syncDesktopWorkbench();if((globalThis.NoyaDesktop||state.page==='settings'||state.page==='egress')&&accountOverview.phase==='idle')void loadOverview().then(()=>syncDesktopWorkbench());return}render();loadMembers();loadCatalog();if(globalThis.NoyaDesktop){void syncDesktopWorkbench();void loadRelays();}if((globalThis.NoyaDesktop||state.page==='settings'||state.page==='egress')&&accountOverview.phase==='idle')void loadOverview().then(()=>syncDesktopWorkbench())}
+function commitAccount(payload){const accountKey=[payload.user.id,payload.user.customerType,payload.user.memberRole].join(':');const changed=lastAccountKey!==accountKey;if(changed&&lastAccountKey!==null)clearAccountSimulation();const unchanged=!changed&&authState.phase==='authenticated'&&!authState.syncError&&JSON.stringify(authState.user)===JSON.stringify(payload.user);lastUserId=payload.user.id;lastAccountKey=accountKey;revocationState=null;Object.assign(authState,{phase:'authenticated',user:payload.user,csrfToken:payload.csrfToken,expiresAt:payload.expiresAt||null,syncError:'',error:''});scheduleExpiry();scheduleInboxPolling();if(unchanged){const members=view('tenant');if(members.error&&members.error.code!=='ENTERPRISE_ONLY')loadMembers();if(catalogState.phase!=='ready')loadCatalog();if(globalThis.NoyaDesktop)void syncDesktopWorkbench();if((globalThis.NoyaDesktop||state.page==='settings'||state.page==='egress')&&accountOverview.phase==='idle')void loadOverview().then(()=>syncDesktopWorkbench());return}render();loadMembers();loadCatalog();if(globalThis.NoyaDesktop){void syncDesktopWorkbench();void loadRelays();void loadInboxNotifications({silent:true});}if((globalThis.NoyaDesktop||state.page==='settings'||state.page==='egress')&&accountOverview.phase==='idle')void loadOverview().then(()=>syncDesktopWorkbench())}
 // Every adapter 401 lands here: a previously signed-in user sees the expiry message, never a silent login prompt.
 function handleUnauthorized(){if(authState.logoutBusy)return;const wasAuthenticated=!!authState.user||authState.phase==='expired';signedOut(wasAuthenticated?'expired':'anonymous');render()}
 data.onUnauthorized(handleUnauthorized);
@@ -238,7 +645,7 @@ document.getElementById('launch-slogan-image').addEventListener('error',()=>docu
 document.getElementById('launch-slogan-image').addEventListener('load',()=>document.getElementById('launch-promotion-title').classList.remove('artwork-unavailable'));
 document.addEventListener('visibilitychange',()=>{document.getElementById('launch-promotion-dialog').dataset.paused=String(document.hidden)});
 document.addEventListener('click',event=>{if(event.target.closest('[data-action="replay-launch"]'))showLaunchPromotion({force:true})});
-function authFormPanel(preview,expired){if(globalThis.NoyaDesktop)return (authState.error?'<p class="auth-error" role="alert">'+escapeHTML(authState.error)+'</p>':'')+'<section class="auth-panel auth-inline" aria-label="桌面账号授权"><span class="auth-avatar">'+svg('lock')+'</span><h2>登录定途桌面端</h2><p>内置浏览器完成主站授权后，账号权限会回到本机桌面端。</p><button class="button primary" type="button" data-auth-action="desktop-login">在内置浏览器中登录</button><p class="auth-form-note">账号权限与主站一致，授权信息仅由本机安全存储保管。</p></section>';const title=preview?'登录你的定途账号':expired?'会话已过期，请重新登录':'登录你的定途账号';const copy=preview?'这是独立助手预览；真实登录只在同源助手内提交。':expired?'主站会话已结束，请重新登录后继续使用助手。':'登录后在连接助手内管理账号、套餐与本机偏好。';return '<section class="auth-panel auth-inline" aria-label="账号登录"><span class="auth-avatar">'+svg(expired?'lock':'user')+'</span><h2 '+(expired?'role="alert"':'')+'>'+title+'</h2><p>'+escapeHTML(copy)+'</p><div class="auth-mode-options" role="group" aria-label="账号操作"><button type="button" data-auth-mode="login" aria-pressed="true">登录</button><button type="button" data-auth-mode="register" aria-pressed="false">注册</button></div><form id="assistant-auth-form"><label id="auth-name-label" hidden>昵称<input id="auth-display-name" name="displayName" autocomplete="nickname" maxlength="120" placeholder="你的昵称"></label><label>邮箱<input id="auth-email" name="email" type="email" autocomplete="email" maxlength="254" required placeholder="you@example.com"></label><label>密码<span class="auth-password-field"><input id="auth-password" name="password" type="password" autocomplete="current-password" maxlength="256" required aria-describedby="auth-password-rule"><button type="button" data-auth-action="toggle-password" aria-label="显示密码" aria-pressed="false">显示</button></span></label><p id="auth-password-rule" class="auth-form-note">输入你的账号密码。</p><label id="auth-confirm-label" hidden>确认密码<input id="auth-confirm-password" name="confirmPassword" type="password" autocomplete="new-password" maxlength="256" placeholder="再次输入密码"></label><p id="auth-form-message" class="auth-form-message" role="status" aria-live="polite" tabindex="-1"></p><button id="auth-form-submit" class="button primary" type="submit">登录</button></form><p id="auth-preview-note" class="auth-form-note" hidden>独立预览不接收口令；当前不会跳转或跨站提交。</p><p class="auth-dialog-footnote">注册为个人账号，套餐与出口需另行开通；企业成员使用已有邀请。</p></section>'}
+function authFormPanel(preview,expired){if(globalThis.NoyaDesktop)return (revocationState?renderRevocationCardHtml(revocationState,{dismissible:false}):(authState.error?'<p class="auth-error" role="alert">'+escapeHTML(authState.error)+'</p>':''))+'<section class="auth-panel auth-inline" aria-label="桌面账号授权"><span class="auth-avatar">'+svg('lock')+'</span><h2>登录定途桌面端</h2><p>内置浏览器完成主站授权后，账号权限会回到本机桌面端。</p><button class="button primary" type="button" data-auth-action="desktop-login">在内置浏览器中登录</button><p class="auth-form-note">账号权限与主站一致，授权信息仅由本机安全存储保管。</p></section>';const title=preview?'登录你的定途账号':expired?'会话已过期，请重新登录':'登录你的定途账号';const copy=preview?'这是独立助手预览；真实登录只在同源助手内提交。':expired?'主站会话已结束，请重新登录后继续使用助手。':'登录后在连接助手内管理账号、套餐与本机偏好。';return '<section class="auth-panel auth-inline" aria-label="账号登录"><span class="auth-avatar">'+svg(expired?'lock':'user')+'</span><h2 '+(expired?'role="alert"':'')+'>'+title+'</h2><p>'+escapeHTML(copy)+'</p><div class="auth-mode-options" role="group" aria-label="账号操作"><button type="button" data-auth-mode="login" aria-pressed="true">登录</button><button type="button" data-auth-mode="register" aria-pressed="false">注册</button></div><form id="assistant-auth-form"><label id="auth-name-label" hidden>昵称<input id="auth-display-name" name="displayName" autocomplete="nickname" maxlength="120" placeholder="你的昵称"></label><label>邮箱<input id="auth-email" name="email" type="email" autocomplete="email" maxlength="254" required placeholder="you@example.com"></label><label>密码<span class="auth-password-field"><input id="auth-password" name="password" type="password" autocomplete="current-password" maxlength="256" required aria-describedby="auth-password-rule"><button type="button" data-auth-action="toggle-password" aria-label="显示密码" aria-pressed="false">显示</button></span></label><p id="auth-password-rule" class="auth-form-note">输入你的账号密码。</p><label id="auth-confirm-label" hidden>确认密码<input id="auth-confirm-password" name="confirmPassword" type="password" autocomplete="new-password" maxlength="256" placeholder="再次输入密码"></label><p id="auth-form-message" class="auth-form-message" role="status" aria-live="polite" tabindex="-1"></p><button id="auth-form-submit" class="button primary" type="submit">登录</button></form><p id="auth-preview-note" class="auth-form-note" hidden>独立预览不接收口令；当前不会跳转或跨站提交。</p><p class="auth-dialog-footnote">注册为个人账号，套餐与出口需另行开通；企业成员使用已有邀请。</p></section>'}
 function membersCard(){const user=authState.user;if(!user||user.customerType!=='enterprise')return '';const envelope=view('tenant');if(envelope.error?.code==='ENTERPRISE_ONLY')return '';const manager=['owner','admin'].includes(user.memberRole);let body,count='';if(envelope.error)body=`<p class="auth-error" role="alert">${escapeHTML(envelope.error.message)}</p>`;else if(!envelope.data)body='<p class="members-empty" aria-busy="true">正在读取企业成员…</p>';else{const all=Array.isArray(envelope.data.members)?envelope.data.members:[];const list=manager?all:all.filter(member=>member.userId===user.id);count=manager?list.length+' 人':'仅显示本人';body=list.length?`<ul class="member-list">${list.map(member=>{const name=member.displayName||member.email||'未命名成员';return `<li class="member-row" data-member-id="${escapeHTML(member.userId)}"><span class="member-avatar" aria-hidden="true">${escapeHTML(initialOf(name))}</span><div><strong>${escapeHTML(name)}${member.userId===user.id?' <small>（我）</small>':''}</strong><p>${escapeHTML(member.email||'')}</p></div><span class="badge neutral">${escapeHTML(data.labels.role(member.role))}</span><span class="badge ${member.status==='active'?'':'warning'}">${escapeHTML(data.labels.status(member.status))}</span></li>`}).join('')}</ul>`:'<p class="members-empty">暂无可显示的成员。</p>'}return `<section class="settings-section members-card" aria-label="企业成员"><div class="members-heading">${groupHeading('企业成员','user','green')}${count?`<span class="setting-value">${count}</span>`:''}</div>${body}<div class="members-footer"><p>成员邀请与停用在网站完成，助手内只读。</p><a class="button secondary" href="${mainSiteURL('/console')}" data-manage-members>在网站管理成员 ${svg('arrow-up-right')}</a></div></section>`}
 function accountPanel(){
   if(authState.phase==='authorizing')return '<section class="auth-panel auth-inline" aria-label="等待桌面授权"><span class="auth-avatar">'+svg('lock')+'</span><h2>请在内置授权窗口中完成登录</h2><p role="status">在内置授权窗口完成定途主站登录并点击允许，授权完成后会自动同步账号。</p><button class="button secondary" type="button" data-auth-action="cancel-desktop-login">取消授权</button></section>';
@@ -810,7 +1217,7 @@ function cockpitOverviewPage(){
         <button type="button" class="button gradient-cta${canOperate?'':' is-disabled'}${workbench.launchingApp===selectedCommon.id?' is-spinning':''}" data-action="quick-launch-app" data-app-id="${escapeHTML(selectedCommon.id)}" aria-disabled="${!canOperate}">${svg(workbench.launchingApp===selectedCommon.id?'loader':'play')}${workbench.launchingApp===selectedCommon.id?(selHasContainer?'正在打开…':'正在启动…'):(selHasContainer?'打开容器':'启动 '+escapeHTML(selectedCommon.short))}</button>
         <button type="button" class="button secondary" data-action="open-add-account-dialog" data-app-id="${escapeHTML(selectedCommon.id)}">+ 添加账号</button>
         <button type="button" class="button secondary" data-action="import-local-account" data-app-id="${escapeHTML(selectedCommon.id)}">导入本机</button>
-        <button type="button" class="button secondary" data-action="refresh-app-quotas" data-app-id="${escapeHTML(selectedCommon.id)}" ${workbench.refreshingQuota?'disabled':''}>${svg('refresh')}刷新额度</button>
+        <button type="button" class="button secondary${isActiveRefreshing?' is-spinning':''}" data-action="refresh-single-quota" data-app-id="${escapeHTML(selectedCommon.id)}" data-account-id="${escapeHTML(selActive?.id||'')}" title="${selActive?'刷新当前账号额度':'尚未绑定活跃账号'}" ${!selActive||workbench.refreshingQuota?'disabled':''}>${svg('refresh')}刷新额度</button>
         <button type="button" class="button secondary" data-open-workspace="${escapeHTML(selectedCommon.id)}">账号工作台 ${svg('arrow')}</button>
       </div>
     </div>
@@ -873,7 +1280,7 @@ function cockpitOverviewPage(){
         <button type="button" class="button secondary" data-action="sync-local-accounts">同步本机账号</button>
         <button type="button" class="icon-pill-btn ${state.privacyMask?'active':''}" data-action="toggle-privacy-mask" title="隐私模式：隐藏邮箱">${svg(state.privacyMask?'eye-off':'eye')}</button>
         <button type="button" class="button secondary${globalThis.NoyaDesktop&&authState.user&&isSafeEnvReady()?'':' is-disabled'}" data-action="browser-test" aria-disabled="${!(globalThis.NoyaDesktop&&authState.user&&isSafeEnvReady())}">${svg('external')}应用容器</button>
-        <button class="icon-button notification-button" data-action="notifications" aria-label="查看本机通知${localEvents.unreadCount()?'，'+localEvents.unreadCount()+'条未读':''}">${svg('bell')}${localEvents.unreadCount()?`<span class="notification-count">${localEvents.unreadCount()}</span>`:''}</button>
+        <button class="icon-button notification-button" data-action="${globalThis.NoyaDesktop?'open-notification-center':'notifications'}" aria-label="打开消息中心${(globalThis.NoyaDesktop&&authState.user?inboxState.unreadCount:localEvents.unreadCount())?'，'+(globalThis.NoyaDesktop&&authState.user?inboxState.unreadCount:localEvents.unreadCount())+'条未读':''}">${svg('bell')}<span class="notification-count" data-cockpit-inbox-badge ${(globalThis.NoyaDesktop&&authState.user?inboxState.unreadCount:localEvents.unreadCount())<=0?'hidden':''}>${(globalThis.NoyaDesktop&&authState.user?inboxState.unreadCount:localEvents.unreadCount())>99?'99+':(globalThis.NoyaDesktop&&authState.user?inboxState.unreadCount:localEvents.unreadCount())}</span></button>
         <button class="icon-button home-theme" data-action="toggle-theme" aria-label="${state.theme==='dark'?'切换浅色主题':'切换深色主题'}">${svg(state.theme==='dark'?'sun':'moon')}</button>
       </div>
     </header>
@@ -1262,7 +1669,7 @@ function appWorkspacePage(app){
       </div>
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
         ${quietChannelStatusPill()}
-        <span class="cockpit-version-pill">桌面版 v0.2.2</span>
+        <span class="cockpit-version-pill">桌面版 v0.2.3</span>
         <button type="button" class="plaza-pin-btn ${isPinned?'pinned':''}" data-toggle-pin="${escapeHTML(app.id)}">${isPinned?'✓ 已在常用':'+ 加入常用'}</button>
       </div>
     </div>
@@ -1424,10 +1831,25 @@ function switchRow(key,title,copy){return `<div class="setting-row"><div><strong
 function credentialPoolSection(){
   if(authState.user?.customerType!=='enterprise'||!['owner','admin'].includes(authState.user.memberRole))return '';
   if(accountOverview.phase!=='ready')return `<section class="settings-section credential-pool-section" aria-label="本地订阅池">${groupHeading('本地订阅池','lock','purple')}<p class="credential-empty">同步当前账号权限后，才能显示这台设备上的凭据槽位。</p></section>`;
+  const isDesktop=Boolean(globalThis.NoyaDesktop);
   const slots=credentialPool.snapshot().slots,statusLabel={active:'可用',cooldown:'冷却中',exhausted:'额度用尽',revoked:'已停用'};
   const providers={anthropic:'Claude',openai:'OpenAI',google:'Google',xai:'xAI'};
-  const rows=slots.length?slots.map(slot=>`<li class="credential-slot-row"><span class="credential-slot-mark" aria-hidden="true">${escapeHTML(initialOf(slot.label))}</span><div><strong>${escapeHTML(slot.label)}</strong><small>${escapeHTML(providers[slot.provider]||slot.provider)} · 当前企业账号 · 仅本机</small></div><div class="credential-slot-actions"><span class="badge ${slot.status==='active'?'neutral':slot.status==='cooldown'?'warning':'danger'}">${statusLabel[slot.status]}</span>${slot.status!=='revoked'?`<button class="text-button" data-action="credential-pool-revoke" data-slot-id="${escapeHTML(slot.id)}" aria-label="停用 ${escapeHTML(slot.label)}">停用</button>`:''}</div></li>`).join(''):'<li class="credential-empty">当前账号在这台设备上没有凭据槽位。安全添加需要原生客户端；网页不接收密钥。</li>';
-  return `<section class="settings-section credential-pool-section" aria-label="本地订阅池">${groupHeading('本地订阅池','lock','purple')}<p class="credential-pool-note">只显示当前账号在本机的订阅槽位。原始凭据不上传，接力不改变服务端绑定的出口。</p><ul class="credential-slot-list">${rows}</ul><div class="application-links"><button class="button muted" disabled>安全添加待原生客户端</button><button class="button secondary" data-action="credential-pool-refresh">刷新本地状态</button></div><p class="settings-save-note">${credentialPoolAvailable?'此浏览器只保存槽位元数据；停用槽位会停止调度，不删除系统安全存储中的凭据。':'浏览器存储不可用，本机槽位状态无法持久保存。'}</p></section>`;
+  const emptyRow=isDesktop?'<li class="credential-empty">当前账号在这台设备上尚未配置企业本地凭据槽位。</li>':'<li class="credential-empty">当前账号在这台设备上没有凭据槽位。安全添加需要原生客户端；网页不接收密钥。</li>';
+  const rows=slots.length?slots.map(slot=>`<li class="credential-slot-row"><span class="credential-slot-mark" aria-hidden="true">${escapeHTML(initialOf(slot.label))}</span><div><strong>${escapeHTML(slot.label)}</strong><small>${escapeHTML(providers[slot.provider]||slot.provider)} · 当前企业账号 · 仅本机</small></div><div class="credential-slot-actions"><span class="badge ${slot.status==='active'?'neutral':slot.status==='cooldown'?'warning':'danger'}">${statusLabel[slot.status]}</span>${slot.status!=='revoked'?`<button class="text-button" data-action="credential-pool-revoke" data-slot-id="${escapeHTML(slot.id)}" aria-label="停用 ${escapeHTML(slot.label)}">停用</button>`:''}</div></li>`).join(''):emptyRow;
+  const addSlotBtn=isDesktop?'<button class="button muted" disabled>企业凭据槽位管理开发中</button>':'<button class="button muted" disabled>安全添加待原生客户端</button>';
+  const saveNote=credentialPoolAvailable?(isDesktop?'本机仅保存槽位元数据；停用槽位会停止调度，不删除系统安全存储中的凭据。':'此浏览器只保存槽位元数据；停用槽位会停止调度，不删除系统安全存储中的凭据。'):(isDesktop?'本地存储不可用，本机槽位状态无法持久保存。':'浏览器存储不可用，本机槽位状态无法持久保存。');
+  return `<section class="settings-section credential-pool-section" aria-label="本地订阅池">${groupHeading('本地订阅池','lock','purple')}<p class="credential-pool-note">只显示当前账号在本机的订阅槽位。原始凭据不上传，接力不改变服务端绑定的出口。</p><ul class="credential-slot-list">${rows}</ul><div class="application-links">${addSlotBtn}<button class="button secondary" data-action="credential-pool-refresh">刷新本地状态</button></div><p class="settings-save-note">${saveNote}</p></section>`;
+}
+function formatDevicesSummary(summary){
+  const d=summary?.devices;
+  if(d?.status==='known'){
+    const authorized=d.authorized??0;
+    const limitPart=d.limit!=null?` / ${d.limit}`:'';
+    const onlinePart=d.online!=null?` · 当前在线 ${d.online} 台`:'';
+    return `已授权 ${authorized}${limitPart} 台${onlinePart}`;
+  }
+  if(globalThis.NoyaDesktop)return '当前设备已登录（设备数同步中）';
+  return '请在客户端查看设备状态';
 }
 function overviewSection(){
   if(!authState.user)return '';
@@ -1437,7 +1859,7 @@ function overviewSection(){
   if(data.CLIENT_API_READY!==true)body='<p class="overview-empty">运营端状态投影尚未归位，当前不读取演示资源。</p>';
   else if(accountOverview.phase==='loading')body='<p class="overview-empty" aria-busy="true">正在读取账号资源…</p>';
   else if(accountOverview.phase==='error')body=`<p class="auth-error" role="alert">${escapeHTML(accountOverview.error||'暂时无法读取账号资源。')}</p>`;
-  else if(summary){const ent=accountOverview.entitlement?.entitlement;const tv=resolveTrafficView(ent,summary);const reset=tv.resetLabel||(ent?'待配置':'未开通');const trafficMeta=tv.remaining!==null?[reset,tv.detail].filter(Boolean).join(' · '):[reset,accountOverview.entitlementError?'待接入':tv.detail].filter(Boolean).join(' · ');body=`<dl class="overview-grid"><div><dt>订阅额度 · ${status[summary.subscription.status]}</dt><dd>${summary.subscription.primaryIpQuota??'未提供'} 主出口 · ${summary.subscription.standbyIpQuota??'未提供'} 备用</dd></div><div><dt>剩余流量</dt><dd>${escapeHTML(tv.primary)}<small>${escapeHTML(trafficMeta)}</small></dd></div><div><dt>到期时间</dt><dd>${ent?.expiresAt?new Date(ent.expiresAt).toLocaleDateString('zh-CN'):summary.subscription.expiresAt?new Date(summary.subscription.expiresAt).toLocaleDateString('zh-CN'):'未提供'}</dd></div><div><dt>设备状态</dt><dd>${summary.devices.status==='unknown'?'待设备服务接入':`${summary.devices.authorized??'未提供'} 台已授权 · ${summary.devices.online??'未提供'} 台在线`}</dd></div><div><dt>出口分配 · ${status[summary.egress.status]}</dt><dd>${summary.egress.primaryAllocated??'未提供'} 主出口 · ${summary.egress.standbyAllocated??'未提供'} 备用<small>服务端控制绑定；不代表当前已连接</small></dd></div><div><dt>已分配身份</dt><dd>${summary.identitiesTotal} 个${summary.customer.role==='member'?'本人':'授权'}身份</dd></div><div><dt>数据时间</dt><dd>${new Date(summary.generatedAt).toLocaleString('zh-CN',{hour12:false})}</dd></div></dl>`;}
+  else if(summary){const ent=accountOverview.entitlement?.entitlement;const tv=resolveTrafficView(ent,summary);const reset=tv.resetLabel||(ent?'待配置':'未开通');const trafficMeta=tv.remaining!==null?[reset,tv.detail].filter(Boolean).join(' · '):[reset,accountOverview.entitlementError?'待接入':tv.detail].filter(Boolean).join(' · ');body=`<dl class="overview-grid"><div><dt>订阅额度 · ${status[summary.subscription.status]}</dt><dd>${summary.subscription.primaryIpQuota??'未提供'} 主出口 · ${summary.subscription.standbyIpQuota??'未提供'} 备用</dd></div><div><dt>剩余流量</dt><dd>${escapeHTML(tv.primary)}<small>${escapeHTML(trafficMeta)}</small></dd></div><div><dt>到期时间</dt><dd>${ent?.expiresAt?new Date(ent.expiresAt).toLocaleDateString('zh-CN'):summary.subscription.expiresAt?new Date(summary.subscription.expiresAt).toLocaleDateString('zh-CN'):'未提供'}</dd></div><div><dt>设备状态</dt><dd>${escapeHTML(formatDevicesSummary(summary))}</dd></div><div><dt>出口分配 · ${status[summary.egress.status]}</dt><dd>${summary.egress.primaryAllocated??'未提供'} 主出口 · ${summary.egress.standbyAllocated??'未提供'} 备用<small>服务端控制绑定；不代表当前已连接</small></dd></div><div><dt>已分配身份</dt><dd>${summary.identitiesTotal} 个${summary.customer.role==='member'?'本人':'授权'}身份</dd></div><div><dt>数据时间</dt><dd>${new Date(summary.generatedAt).toLocaleString('zh-CN',{hour12:false})}</dd></div></dl>`;}
   return `<section class="settings-section assistant-overview-section" aria-label="账号资源">${groupHeading('账号资源','network','blue')}${body}<div class="application-links"><button class="button secondary" data-action="refresh-overview" ${accountOverview.phase==='loading'?'disabled':''}>${accountOverview.phase==='loading'?'读取中…':'刷新资源'} ${svg('refresh')}</button></div><p class="overview-note">按当前账号权限显示。出口绑定与备用切换由服务端管理。</p></section>`;
 }
 async function loadOverview(){
@@ -1469,9 +1891,10 @@ async function loadOverview(){
   }
   render();
 }
-function settingsInventory(){const row=(title,copy,value)=>'<div class="setting-row"><div><strong>'+title+'</strong><p>'+copy+'</p></div><span class="setting-value">'+value+'</span></div>';const summary=accountOverview.data;const ent=accountOverview.entitlement?.entitlement;const tv=resolveTrafficView(ent,summary);const traffic=tv.remaining!==null?`剩余 ${tv.primary}`:(tv.limit!==null?tv.primary:'未开通');const quota=summary?`${traffic} · ${summary.subscription.primaryIpQuota??'未提供'} 主出口 · ${summary.subscription.standbyIpQuota??'未提供'} 备用`:'点击上方刷新';const devices=summary?.devices?.status==='unknown'?'待原生客户端接入':summary?.devices?`${summary.devices.authorized??'未提供'} 台已授权`:'待接入设备服务';const egress=summary?.egress?.binding==='server'?'服务端管理':'待接入';return '<section class="settings-section">'+groupHeading('套餐与设备','user','blue')+row('流量与到期','额度摘要、周期用量、重置日期与套餐到期时间',quota)+row('设备与客户端','已授权设备、在线客户端、套餐上限与撤销授权',devices)+'</section><section class="settings-section">'+groupHeading('网络与保护','shield','purple')+row('入口与重连','自动优选入口；网络恢复后重连，保持已绑定出口','已内置')+'<div class="setting-row"><div><strong>出口与备用策略</strong><p>独立 IP、备用池、故障切换与粘性由服务端统一控制</p></div><span class="setting-value">'+egress+'</span></div></section><section class="settings-section">'+groupHeading('应用与维护','grid','green')+row('应用接入','常用应用工作台与独立配置目录','连接页管理')+row('客户端版本','离线便携版本 · MIT 开源许可','v0.2.2')+row('日志与隐私','当前可导出本机脱敏诊断；不会上传账号凭据','本机诊断可用')+'</section>'}
+function settingsInventory(){const row=(title,copy,value)=>'<div class="setting-row"><div><strong>'+title+'</strong><p>'+copy+'</p></div><span class="setting-value">'+value+'</span></div>';const summary=accountOverview.data;const ent=accountOverview.entitlement?.entitlement;const tv=resolveTrafficView(ent,summary);const traffic=tv.remaining!==null?`剩余 ${tv.primary}`:(tv.limit!==null?tv.primary:'未开通');const quota=summary?`${traffic} · ${summary.subscription.primaryIpQuota??'未提供'} 主出口 · ${summary.subscription.standbyIpQuota??'未提供'} 备用`:'点击上方刷新';const devices=escapeHTML(formatDevicesSummary(summary));const egress=summary?.egress?.binding==='server'?'服务端管理':'待接入';return '<section class="settings-section">'+groupHeading('套餐与设备','user','blue')+row('流量与到期','额度摘要、周期用量、重置日期与套餐到期时间',quota)+row('设备与客户端','已授权设备、在线客户端、套餐上限与撤销授权',devices)+'</section><section class="settings-section">'+groupHeading('网络与保护','shield','purple')+row('入口与重连','自动优选入口；网络恢复后重连，保持已绑定出口','已内置')+'<div class="setting-row"><div><strong>出口与备用策略</strong><p>独立 IP、备用池、故障切换与粘性由服务端统一控制</p></div><span class="setting-value">'+egress+'</span></div></section><section class="settings-section">'+groupHeading('应用与维护','grid','green')+row('应用接入','常用应用工作台与独立配置目录','连接页管理')+row('客户端版本','离线便携版本 · MIT 开源许可','v0.2.3')+row('日志与隐私','当前可导出本机脱敏诊断；不会上传账号凭据','本机诊断可用')+'</section>'}
 function settingsPage(){
   if(!authState.user)return heading('我的','账号与设备设置。')+accountPanel();
+  const isDesktop=Boolean(globalThis.NoyaDesktop);
   const accelChecked=workbench.useManagedAcceleration!==false;
   const envHint=workbench.envMode==='own_network'
     ?'当前使用本机自有网络环境，不占用安全隧道，仅保留本地应用多开与配置隔离。'
@@ -1481,7 +1904,10 @@ function settingsPage(){
     ?'默认通过本机隔离 Chrome/Edge App 模式打开 Web 容器（独立账号目录、强制走 17899、原生支持 Google 登录）。'
     :'默认使用内置安全容器（免配置，支持网页 Cookie 与额度采集）；需要 Google 登录时也可在应用工作区一键切换隔离 Chrome/Edge。';
   const webEngineRowHtml=platform().mobile?'':`<div class="setting-row web-engine-setting-row"><div><strong>Web 容器默认引擎</strong><p>${escapeHTML(webEngineHint)}</p></div><div class="theme-options" role="group" aria-label="选择 Web 容器默认引擎"><button type="button" class="theme-option ${workbench.webContainerEngine!=='chrome_app'?'selected':''}" data-web-container-engine="electron" aria-pressed="${workbench.webContainerEngine!=='chrome_app'}" ${workbench.switchingWebEngine?'disabled':''}>${svg('shield')}内置安全容器</button><button type="button" class="theme-option ${workbench.webContainerEngine==='chrome_app'?'selected':''}" data-web-container-engine="chrome_app" aria-pressed="${workbench.webContainerEngine==='chrome_app'}" ${workbench.switchingWebEngine?'disabled':''}>${svg('globe')}隔离 Chrome/Edge</button></div></div>`;
-  return heading('我的','定途账号、网络接入方式与本机偏好设置。')+accountPanel()+renderTelemetrySyncBar()+`<section class="settings-section" aria-label="连接与通道">${groupHeading('通道与出口','shield','purple')}${envRowHtml}${webEngineRowHtml}<div class="setting-row"><div><strong>优先使用后台托管加速通道</strong><p>启用后，启动支持的 AI 工具时自动选择更稳定的连接路径，无需手动配置。</p></div><button class="switch" role="switch" aria-checked="${accelChecked}" aria-label="优先使用后台托管加速通道" data-toggle-acceleration></button></div><button class="setting-help-row" data-page="egress"><span><strong>出口与备用节点详情</strong><small>查看当前分配的专属出口、身份绑定与备用池状态</small></span>${svg('arrow')}</button></section>`+overviewSection()+credentialPoolSection()+settingsInventory()+`<section class="settings-section">${groupHeading('连接偏好','network','blue')}${platform().mobile?'':switchRow('startup','登录系统后启动','偏好可保存，原生客户端接入前不执行开机启动。')}${switchRow('autoConnect',platform().mobile?'打开助手后自动连接':'启动后自动连接',platform().mobile?'偏好可保存；原生权限与后台能力待接入。':'偏好可保存；当前不会自动建立真实连接。')}${switchRow('notify','连接异常时通知','暂停时仍记本机事件，但不新增未读提醒。')}</section><section class="settings-section">${groupHeading('外观','sun','purple')}<div class="setting-row"><div><strong>界面主题</strong><p>手机默认深色，Windows / Mac 默认浅色。</p></div><div class="theme-options" aria-label="界面主题"><button class="theme-option ${state.theme==='light'?'selected':''}" data-theme-choice="light" aria-pressed="${state.theme==='light'}">${svg('sun')}浅色</button><button class="theme-option ${state.theme==='dark'?'selected':''}" data-theme-choice="dark" aria-pressed="${state.theme==='dark'}">${svg('moon')}深色</button></div></div></section><section class="settings-section">${groupHeading('帮助与说明','help','green')}<button class="setting-help-row" data-page="tickets"><span><strong>工单支持</strong><small>提交故障工单（附带本机脱敏诊断）与查看运营回复</small></span>${svg('arrow')}</button><button class="setting-help-row" data-page="notifications"><span><strong>本机通知</strong><small>${localEvents.unreadCount()} 条未读，仅本页面的本地事件</small></span>${svg('arrow')}</button><button class="setting-help-row" data-page="help"><span><strong>帮助与故障排查</strong><small>开始使用、官方入口与常见问题</small></span>${svg('arrow')}</button><button class="setting-help-row" data-page="diagnostics"><span><strong>本机诊断</strong><small>脱敏 JSON 下载与复制，不上传</small></span>${svg('arrow')}</button><button class="setting-help-row" data-action="permission-help"><span><strong>系统网络权限</strong><small>${platform().label} 授权流程说明</small></span>${svg('arrow')}</button><button class="setting-help-row" data-action="replay-launch"><span><strong>重播开屏</strong><small>查看品牌字稿与开屏动画</small></span>${svg('arrow')}</button><div class="setting-row"><div><strong>关于定途客户端</strong><p>${globalThis.NoyaDesktop?'定途 AI 应用工作台 · MIT 开源底座（本机入口 127.0.0.1:17899）':'UI 交互原型，无真实网络客户端功能。'}</p></div><span class="setting-value">${globalThis.NoyaDesktop?'v0.2.2':'UI 原型'}</span></div></section><button class="text-button restore-preferences" data-action="reset-preferences">恢复本助手默认偏好</button><p class="settings-save-note" role="status">${storageAvailable?'偏好保存在此浏览器，刷新后保留。不会执行系统开机启动或自动连接。':'浏览器存储不可用，偏好仅临时生效。'}</p>`;
+  const startupCopy=isDesktop?'偏好将保存在本机配置中（开机自启将在后续版本开放）。':'偏好可保存，原生客户端接入前不执行开机启动。';
+  const autoConnectCopy=platform().mobile?'偏好可保存；原生权限与后台能力待接入。':(isDesktop?'偏好将保存在本机配置中（自动连接将在后续版本开放）。':'偏好可保存；当前不会自动建立真实连接。');
+  const saveNoteCopy=storageAvailable?(isDesktop?'本机偏好已保存至客户端本地配置。':'偏好保存在此浏览器，刷新后保留。不会执行系统开机启动或自动连接。'):(isDesktop?'本地存储不可用，偏好仅临时生效。':'浏览器存储不可用，偏好仅临时生效。');
+  return heading('我的','定途账号、网络接入方式与本机偏好设置。')+accountPanel()+renderTelemetrySyncBar()+`<section class="settings-section" aria-label="连接与通道">${groupHeading('通道与出口','shield','purple')}${envRowHtml}${webEngineRowHtml}<div class="setting-row"><div><strong>优先使用后台托管加速通道</strong><p>启用后，启动支持的 AI 工具时自动选择更稳定的连接路径，无需手动配置。</p></div><button class="switch" role="switch" aria-checked="${accelChecked}" aria-label="优先使用后台托管加速通道" data-toggle-acceleration></button></div><button class="setting-help-row" data-page="egress"><span><strong>出口与备用节点详情</strong><small>查看当前分配的专属出口、身份绑定与备用池状态</small></span>${svg('arrow')}</button></section>`+overviewSection()+credentialPoolSection()+settingsInventory()+renderNotificationPreferencesSection()+`<section class="settings-section">${groupHeading('连接偏好','network','blue')}${platform().mobile?'':switchRow('startup','登录系统后启动',startupCopy)}${switchRow('autoConnect',platform().mobile?'打开助手后自动连接':'启动后自动连接',autoConnectCopy)}${switchRow('notify','连接异常时通知','暂停时仍记本机事件，但不新增未读提醒。')}</section><section class="settings-section">${groupHeading('外观','sun','purple')}<div class="setting-row"><div><strong>界面主题</strong><p>手机默认深色，Windows / Mac 默认浅色。</p></div><div class="theme-options" aria-label="界面主题"><button class="theme-option ${state.theme==='light'?'selected':''}" data-theme-choice="light" aria-pressed="${state.theme==='light'}">${svg('sun')}浅色</button><button class="theme-option ${state.theme==='dark'?'selected':''}" data-theme-choice="dark" aria-pressed="${state.theme==='dark'}">${svg('moon')}深色</button></div></div></section><section class="settings-section">${groupHeading('帮助与说明','help','green')}<button class="setting-help-row" data-page="tickets"><span><strong>工单支持</strong><small>提交故障工单（附带本机脱敏诊断）与查看运营回复</small></span>${svg('arrow')}</button><button class="setting-help-row" data-page="notifications"><span><strong>本机通知</strong><small>${localEvents.unreadCount()} 条未读，仅本页面的本地事件</small></span>${svg('arrow')}</button><button class="setting-help-row" data-page="help"><span><strong>帮助与故障排查</strong><small>开始使用、官方入口与常见问题</small></span>${svg('arrow')}</button><button class="setting-help-row" data-page="diagnostics"><span><strong>本机诊断</strong><small>脱敏 JSON 下载与复制，不上传</small></span>${svg('arrow')}</button><button class="setting-help-row" data-action="permission-help"><span><strong>系统网络权限</strong><small>${platform().label} 授权流程说明</small></span>${svg('arrow')}</button><button class="setting-help-row" data-action="replay-launch"><span><strong>重播开屏</strong><small>查看品牌字稿与开屏动画</small></span>${svg('arrow')}</button><div class="setting-row"><div><strong>关于定途客户端</strong><p>${isDesktop?'定途 AI 应用工作台 · MIT 开源底座（本机入口 127.0.0.1:17899）':'UI 交互原型，无真实网络客户端功能。'}</p></div><span class="setting-value">${isDesktop?'v0.2.3':'UI 原型'}</span></div></section><button class="text-button restore-preferences" data-action="reset-preferences">恢复本助手默认偏好</button><p class="settings-save-note" role="status">${saveNoteCopy}</p>`;
 }
 
 const TICKET_STATUS_META={
@@ -1617,6 +2043,7 @@ function ticketsPage(){
             <span class="ticket-status-badge ${detMeta.tone}">${escapeHTML(detMeta.label)}</span>
           </div>
           ${detail.diagnosticSnapshot?`<details style="background:#f8fafc;border:1px solid var(--line);border-radius:10px;padding:8px 10px;font-size:12px;"><summary style="cursor:pointer;font-weight:600;">已附带脱敏诊断快照</summary><div style="margin-top:6px;color:var(--muted);">版本：<code>${escapeHTML(detail.diagnosticSnapshot.appVersion||'')}</code> · 系统：<code>${escapeHTML(detail.diagnosticSnapshot.platform||'')}</code> · 环境：<code>${escapeHTML(detail.diagnosticSnapshot.environmentMode||'')}</code> · 代理：<code>${escapeHTML(detail.diagnosticSnapshot.proxyState||'')}</code>${detail.diagnosticSnapshot.recentErrorCodes?.length?` · 错误码：<code>${escapeHTML(detail.diagnosticSnapshot.recentErrorCodes.join(', '))}</code>`:''}${detail.diagnosticSnapshot.recentRequestIds?.length?` · 请求号：<code>${escapeHTML(detail.diagnosticSnapshot.recentRequestIds.join(', '))}</code>`:''}</div></details>`:''}
+          ${(detTicket.customerConfirmedAt||detTicket.satisfactionRating)?`<div class="ticket-confirmed-banner"><strong>客户已确认解决${detTicket.satisfactionRating?` · ${'★'.repeat(detTicket.satisfactionRating)}${'☆'.repeat(5-detTicket.satisfactionRating)}（${detTicket.satisfactionRating}/5）`:''}</strong>${detTicket.customerConfirmedAt?`<span>确认时间：${escapeHTML(formatShortTime(detTicket.customerConfirmedAt)||detTicket.customerConfirmedAt)}</span>`:''}${detTicket.satisfactionComment?`<span>评价说明：${escapeHTML(detTicket.satisfactionComment)}</span>`:''}</div>`:''}
           <div class="ticket-thread">
             ${(detail.messages||[]).map(msg=>`<div class="ticket-msg-bubble ${escapeHTML(msg.authorRole)}">
               <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--muted);"><strong>${msg.authorRole==='ops'?'定途运营支持':msg.authorRole==='system'?'系统通知':(escapeHTML(msg.authorName||'我'))}</strong><span>${escapeHTML(formatShortTime(msg.createdAt)||'')}</span></div>
@@ -1625,10 +2052,10 @@ function ticketsPage(){
           </div>
           <form id="ticket-reply-form" class="modal-form-stack" style="border-top:1px solid var(--line);padding-top:10px;">
             <input type="hidden" name="ticketId" value="${escapeHTML(detTicket.ticketId)}">
-            ${canCustomerAction?`<textarea name="body" rows="3" maxlength="8000" placeholder="补充更多现象或回复运营团队…" required></textarea>`:''}
+            ${canCustomerAction?`<textarea name="body" rows="3" maxlength="8000" placeholder="补充更多现象或回复运营团队…" required></textarea>`:(canReopen?`<textarea name="reopenBody" rows="2" maxlength="2000" placeholder="如需重新打开，可填写补充说明（可选）…"></textarea>`:'')}
             <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;">
               ${canReopen?`<button type="button" class="button secondary compact" data-action="ticket-reopen" data-ticket-id="${escapeHTML(detTicket.ticketId)}">重新打开工单</button>`:''}
-              ${canCustomerAction?`<button type="button" class="button secondary compact" data-action="ticket-close" data-ticket-id="${escapeHTML(detTicket.ticketId)}">确认解决并关闭</button><button type="submit" class="button primary compact">发送回复</button>`:''}
+              ${canCustomerAction?`<button type="button" class="button secondary compact" data-action="open-ticket-close-dialog" data-ticket-id="${escapeHTML(detTicket.ticketId)}">确认已解决（评分）</button><button type="submit" class="button primary compact">发送回复</button>`:''}
             </div>
           </form>
         `:`<div class="cockpit-empty-state" style="padding:40px 16px;">${svg('info')}<h3>请选择左侧工单</h3><p>点击左侧工单查看运营排查进度、关联事件状态及回复对话。</p></div>`}
@@ -1749,8 +2176,8 @@ function ensureTotpTimer(){
   },1000);
 }
 
-function render(){const main=document.getElementById('main-content');const focused=document.activeElement;let focusTarget=null;if(focused&&main.contains(focused)){for(const attr of ['data-focus-key','data-action','data-select-app','data-overview-select-app','data-setting','data-theme-choice','data-page','data-category','data-open-workspace','data-workspace-tab','data-account-filter','data-account-view','data-toggle-pin','data-totp-tab']){const value=focused.getAttribute(attr);if(value!==null){focusTarget={attr,value,start:focused.selectionStart,end:focused.selectionEnd};break}}}main.classList.toggle('connection-view',state.page==='connection');const pages={connection:connectionPage,egress:egressPage,settings:settingsPage,notifications:notificationsPage,help:helpPage,diagnostics:diagnosticsPage,totp:totpPage,tickets:ticketsPage};document.getElementById('main-content').innerHTML=pages[state.page]();const activeAppName=state.activeWorkspaceApp?availableApps().find(a=>a.id===state.activeWorkspaceApp)?.name:'';const titles={connection:state.libraryExpanded?'应用广场':(activeAppName||'接入概览'),egress:'出口与备用',settings:'我的',notifications:'本机通知',help:'帮助与故障排查',diagnostics:'本机诊断',totp:'2FA 管理',tickets:'工单支持'};document.getElementById('breadcrumb-current').textContent=titles[state.page];document.querySelectorAll('.nav-item').forEach(el=>{const pageTarget=['help','diagnostics'].includes(state.page)?'settings':state.page;const libraryActive=state.page==='connection'&&state.libraryExpanded;const active=el.dataset.action==='toggle-app-library'?libraryActive:(el.dataset.page===pageTarget&&!libraryActive);el.classList.toggle('active',active);el.setAttribute('aria-current',active?'page':'false');if(el.dataset.action==='toggle-app-library')el.setAttribute('aria-pressed',String(libraryActive));el.classList.toggle('library-open',el.dataset.action==='toggle-app-library'&&libraryActive)});renderPinnedRail();ensureTotpTimer();if(document.getElementById('assistant-auth-form'))setAuthMode(authFormMode);document.getElementById('workspace-name').textContent=accountName();document.getElementById('workspace-plan').textContent=accountCaption();document.getElementById('sidebar-account-name').textContent=accountName();document.getElementById('account-caption').textContent=accountCaption();document.querySelectorAll('[data-account-initial]').forEach(el=>el.textContent=accountInitial());document.getElementById('platform-label').textContent=platform().label+' · '+(globalThis.NoyaDesktop?'桌面客户端':isMainSite?'网页账号中心':'设计预览');document.querySelectorAll('[data-app-count]').forEach(el=>el.textContent=String(availableApps().length));document.documentElement.dataset.platform=state.platform;document.documentElement.dataset.page=state.page;const protoBar=document.querySelector('.prototype-bar');if(protoBar)protoBar.hidden=Boolean(globalThis.NoyaDesktop||isMainSite);updateConnectionControl();iconize();if(focusTarget){const replacement=Array.from(main.querySelectorAll('['+focusTarget.attr+']')).find(el=>el.getAttribute(focusTarget.attr)===focusTarget.value&&!el.disabled);if(replacement){replacement.focus({preventScroll:true});if(typeof replacement.setSelectionRange==='function'&&typeof focusTarget.start==='number'){try{replacement.setSelectionRange(focusTarget.start,focusTarget.end)}catch{}}}}}
-function go(page,updateHistory=true){if(page==='applications'){page='connection';state.libraryExpanded=true;state.activeWorkspaceApp=null;}else if(page==='connection'){state.libraryExpanded=false;state.activeWorkspaceApp=null;}if(!routes.has(page))page='connection';state.page=page;settingsAuthPromptPending=page==='settings'&&!authState.user;if(page==='notifications')localEvents.markAllRead();if(updateHistory&&window.location.hash!=='#'+page)window.history.pushState({assistantLibrary:page==='connection'&&state.libraryExpanded},'','#'+page);render();if(page==='totp')void refreshTotpData();if(page==='tickets')void loadTickets();if((page==='settings'||page==='egress')&&authState.user&&accountOverview.phase==='idle')loadOverview();maybePromptSettingsAuth();document.getElementById('main-content').focus({preventScroll:true});window.scrollTo({top:0,behavior:'instant'})}
+function render(){const main=document.getElementById('main-content');const focused=document.activeElement;let focusTarget=null;if(focused&&main.contains(focused)){for(const attr of ['data-focus-key','data-action','data-select-app','data-overview-select-app','data-setting','data-theme-choice','data-page','data-category','data-open-workspace','data-workspace-tab','data-account-filter','data-account-view','data-toggle-pin','data-totp-tab']){const value=focused.getAttribute(attr);if(value!==null){focusTarget={attr,value,start:focused.selectionStart,end:focused.selectionEnd};break}}}main.classList.toggle('connection-view',state.page==='connection');const pages={connection:connectionPage,egress:egressPage,settings:settingsPage,notifications:notificationsPage,help:helpPage,diagnostics:diagnosticsPage,totp:totpPage,tickets:ticketsPage};document.getElementById('main-content').innerHTML=pages[state.page]();const activeAppName=state.activeWorkspaceApp?availableApps().find(a=>a.id===state.activeWorkspaceApp)?.name:'';const titles={connection:state.libraryExpanded?'应用广场':(activeAppName||'接入概览'),egress:'出口与备用',settings:'我的',notifications:'本机通知',help:'帮助与故障排查',diagnostics:'本机诊断',totp:'2FA 管理',tickets:'工单支持'};document.getElementById('breadcrumb-current').textContent=titles[state.page];document.querySelectorAll('.nav-item').forEach(el=>{const pageTarget=['help','diagnostics'].includes(state.page)?'settings':state.page;const libraryActive=state.page==='connection'&&state.libraryExpanded;const active=el.dataset.action==='toggle-app-library'?libraryActive:(el.dataset.page===pageTarget&&!libraryActive);el.classList.toggle('active',active);el.setAttribute('aria-current',active?'page':'false');if(el.dataset.action==='toggle-app-library')el.setAttribute('aria-pressed',String(libraryActive));el.classList.toggle('library-open',el.dataset.action==='toggle-app-library'&&libraryActive)});renderPinnedRail();ensureTotpTimer();if(document.getElementById('assistant-auth-form'))setAuthMode(authFormMode);document.getElementById('workspace-name').textContent=accountName();document.getElementById('workspace-plan').textContent=accountCaption();document.getElementById('sidebar-account-name').textContent=accountName();document.getElementById('account-caption').textContent=accountCaption();document.querySelectorAll('[data-account-initial]').forEach(el=>el.textContent=accountInitial());document.getElementById('platform-label').textContent=platform().label+' · '+(globalThis.NoyaDesktop?'桌面客户端':isMainSite?'网页账号中心':'设计预览');document.querySelectorAll('[data-app-count]').forEach(el=>el.textContent=String(availableApps().length));document.documentElement.dataset.platform=state.platform;document.documentElement.dataset.page=state.page;const protoBar=document.querySelector('.prototype-bar');if(protoBar)protoBar.hidden=Boolean(globalThis.NoyaDesktop||isMainSite);updateConnectionControl();renderPriorityBannersAndOverlays();iconize();if(focusTarget){const replacement=Array.from(main.querySelectorAll('['+focusTarget.attr+']')).find(el=>el.getAttribute(focusTarget.attr)===focusTarget.value&&!el.disabled);if(replacement){replacement.focus({preventScroll:true});if(typeof replacement.setSelectionRange==='function'&&typeof focusTarget.start==='number'){try{replacement.setSelectionRange(focusTarget.start,focusTarget.end)}catch{}}}}}
+function go(page,updateHistory=true){if(page==='applications'){page='connection';state.libraryExpanded=true;state.activeWorkspaceApp=null;}else if(page==='connection'){state.libraryExpanded=false;state.activeWorkspaceApp=null;}if(!routes.has(page))page='connection';state.page=page;settingsAuthPromptPending=page==='settings'&&!authState.user;if(page==='notifications')localEvents.markAllRead();if(updateHistory&&window.location.hash!=='#'+page)window.history.pushState({assistantLibrary:page==='connection'&&state.libraryExpanded},'','#'+page);render();if(page==='totp')void refreshTotpData();if(page==='tickets'){void loadTickets();void loadInboxNotifications({silent:true});}if(page==='settings'&&authState.user&&globalThis.NoyaDesktop&&!notificationPrefsState.loaded)void loadNotificationPreferences({silent:true});if((page==='settings'||page==='egress')&&authState.user&&accountOverview.phase==='idle')loadOverview();maybePromptSettingsAuth();document.getElementById('main-content').focus({preventScroll:true});window.scrollTo({top:0,behavior:'instant'})}
 window.addEventListener('hashchange',()=>go(routeFromHash(),false));
 window.addEventListener('popstate',()=>go(routeFromHash(),false));
 
@@ -1781,6 +2208,11 @@ async function watchDesktopConnection(attemptId){
   }
 }
 async function connect(){
+  if(globalThis.NoyaDesktop&&getEffectiveReleaseStatus().forceUpgrade){
+    notify('当前客户端版本低于最低要求，请先下载升级新版本。');
+    renderPriorityBannersAndOverlays();
+    return;
+  }
   if(globalThis.NoyaDesktop?.proxy&&!authState.user){go('settings');return}
   state.hasConnectionAction=true;
   if(globalThis.NoyaDesktop?.proxy){
@@ -1793,10 +2225,10 @@ async function connect(){
     try {
       const result=await globalThis.NoyaDesktop.proxy.invoke('proxy.start');
       if(attemptId!==connectionToken)return;
-      if(!result?.ok) throw Object.assign(new Error(result?.error?.message||'本机代理启动失败。'),{code:result?.error?.code});
+      if(!result?.ok) throw Object.assign(new Error(result?.error?.message||'本机代理启动失败。'),{code:result?.error?.code,details:result?.error?.details||null});
       let runtime=result.value;for(let attempt=0;runtime?.state==='starting'&&attempt<180;attempt++){await wait(125);const check=await globalThis.NoyaDesktop.proxy.invoke('proxy.status');if(!check?.ok)throw new Error('无法确认本机代理状态。');if(attemptId!==connectionToken)return;runtime=check.value;}if(runtime?.state!=='running')throw new Error(describeProxyExitFailure(runtime));
       state.status='connected'; state.connectedAt=Date.now(); autoQuotaRefreshAttempted=false; recordLocalEvent('connection_connected',{simulated:false}); void syncDesktopWorkbench().then(()=>render()); render(); notify('定途本机代理已连接，应用可使用 17899。'); void watchDesktopConnection(attemptId);
-    } catch(error) { if(attemptId!==connectionToken)return;state.status=error?.code==='AUTH_REQUIRED'?'unavailable':'failed'; state.connectionError=error?.message||'本机代理启动失败。'; recordLocalEvent('connection_failed',{simulated:false}); render(); notify(state.connectionError); }
+    } catch(error) { if(attemptId!==connectionToken)return;if(['DEVICE_REVOKED','SUBSCRIPTION_DISABLED','TRAFFIC_QUOTA_EXHAUSTED'].includes(error?.code)){revocationState={code:error.code,details:error.details||null,message:error.message||''};}state.status=error?.code==='AUTH_REQUIRED'?'unavailable':'failed'; state.connectionError=error?.message||'本机代理启动失败。'; recordLocalEvent('connection_failed',{simulated:false}); render(); notify(state.connectionError); }
     return;
   }
   if(isMainSite){state.status='unavailable';state.permissionGranted=false;render();return}render();if(state.status==='expired'){recordLocalEvent('connection_expired');explain('服务方案','正式产品会打开网页账号中心处理续费。当前仅为套餐到期的交互示例。');return}if(state.status==='no-spare'){recordLocalEvent('no_spare');explain('联系支持','正式产品会携带当前连接的诊断编号进入支持流程，不会上传 Agent 登录信息。当前仅展示支持入口。');return}if(state.status==='connecting'||isConnected()){const wasConnected=isConnected();connectionToken++;state.status='disconnected';state.connectedAt=null;recordLocalEvent(wasConnected?'connection_disconnected':'connection_cancelled');render();notify(wasConnected?'模拟连接已断开。':'模拟连接已取消。');return}if(!state.permissionGranted){showPermission();return}const token=++connectionToken;state.status='connecting';recordLocalEvent('connection_started');state.step=0;render();for(let i=0;i<3;i++){state.step=i;render();await wait(750);if(token!==connectionToken)return}if(state.scenario==='failed'){state.status='failed';recordLocalEvent('connection_failed')}else if(state.scenario==='expired'){state.status='expired';recordLocalEvent('connection_expired')}else if(state.scenario==='no-spare'){state.status='no-spare';recordLocalEvent('no_spare')}else if(state.scenario==='failover'&&!spareAvailable()){state.status='no-spare';recordLocalEvent('no_spare')}else{state.status='connected';recordLocalEvent('connection_connected');state.connectedAt=Date.now();if(state.scenario==='failover'&&!adopted()&&data.mock.failover(state.connectedAt))recordLocalEvent('failover')}data.mock.setRuntime(state.status);render()}
@@ -1953,6 +2385,12 @@ async function syncDesktopWorkbench(){
     }
     if(state.activeWorkspaceApp&&!workbench.usageByApp[state.activeWorkspaceApp]&&!workbench.usageLoading){
       void loadUsageForApp(state.activeWorkspaceApp);
+    }
+    if(!siteConfigState.loaded&&!siteConfigState.loading){
+      void loadPublicSiteConfig({silent:true});
+    }
+    if(authState.user&&globalThis.NoyaDesktop.notifications?.invoke&&!inboxState.loading){
+      void loadInboxNotifications({silent:true});
     }
   }catch{}
   render();
@@ -2327,15 +2765,17 @@ function renderAddAccountDialogBody(){
     let flowHtml='';
     if(flow){
       const isDone=flow.status==='completed'||flow.status==='authorized';
+      const isWebWindowFlow=flow.mode==='web_window';
       const copyableUrl=flow.authUrl||flow.verificationUri||'';
       flowHtml=`<div class="oauth-code-box">
         <strong>授权状态：${isDone?'已成功完成授权':flow.status==='failed'?'授权未完成':flow.status==='cancelled'?'已取消':flow.status==='expired'?'授权已超时':'等待您完成登录授权…'}</strong>
         ${flow.userCode?`<div>验证码：<span class="oauth-device-code">${escapeHTML(flow.userCode)}</span> <small>(${escapeHTML(flow.verificationUri||'')})</small></div>`:''}
-        ${flow.browserFallback&&flow.status==='pending'?`<p style="margin:4px 0 0;font-size:12px;color:var(--muted);">本机未检测到 Chrome / Edge，已改用系统默认浏览器打开；若未自动弹出，可点击「复制授权链接」手动访问。</p>`:''}
-        ${flow.status==='pending'&&copyableUrl?`<label style="display:block;margin-top:6px;font-size:12px;color:var(--muted);">授权链接（可一键复制或选中手动复制）：<input id="oauth-auth-url-preview" type="text" readonly spellcheck="false" value="${escapeHTML(copyableUrl)}" style="width:100%;margin-top:4px;font-family:ui-monospace,Consolas,monospace;font-size:11.5px;"></label>`:''}
+        ${flow.status==='pending'&&isWebWindowFlow?`<p style="margin:6px 0 0;font-size:12px;color:var(--muted);line-height:1.55;">请在已弹出的定途内置隔离登录窗中完成登录，登录成功后将自动捕获凭据；若窗口已进入主页但尚未自动绑定，可点击下方「我已登录，立即捕获」。</p>`:''}
+        ${!isWebWindowFlow&&flow.browserFallback&&flow.status==='pending'?`<p style="margin:4px 0 0;font-size:12px;color:var(--muted);">本机未检测到 Chrome / Edge，已改用系统默认浏览器打开；若未自动弹出，可点击「复制授权链接」手动访问。</p>`:''}
+        ${flow.status==='pending'&&copyableUrl?`<label style="display:block;margin-top:6px;font-size:12px;color:var(--muted);">${isWebWindowFlow?'当前官方登录地址（仅供核验，请勿复制到外部浏览器）：':'授权链接（可一键复制或选中手动复制）：'}<input id="oauth-auth-url-preview" type="text" readonly spellcheck="false" value="${escapeHTML(copyableUrl)}" style="width:100%;margin-top:4px;font-family:ui-monospace,Consolas,monospace;font-size:11.5px;"></label>`:''}
         ${flow.error?`<p class="auth-error" role="alert">${escapeHTML(flow.error)}</p>`:''}
-        ${flow.status==='pending'&&flow.mode!=='device_code'&&flow.mode!=='web_window'?`<form id="add-oauth-callback-form" class="modal-form-stack" style="margin-top:6px;"><label>若未自动跳转，可粘贴浏览器地址栏完整回调 URL：<input id="oauth-manual-callback" type="url" placeholder="http://127.0.0.1:.../oauth-callback?code=..." required></label><button type="submit" class="button secondary compact">提交回调地址完成绑定</button></form>`:''}
-        <div class="dialog-actions">${flow.status==='pending'&&copyableUrl?`<button type="button" class="button secondary compact" data-action="copy-oauth-url">复制授权链接</button>`:''}<button type="button" class="button secondary compact" data-action="cancel-oauth-flow">取消本次授权</button></div>
+        ${flow.status==='pending'&&flow.mode!=='device_code'&&!isWebWindowFlow?`<form id="add-oauth-callback-form" class="modal-form-stack" style="margin-top:6px;"><label>若未自动跳转，可粘贴浏览器地址栏完整回调 URL：<input id="oauth-manual-callback" type="url" placeholder="http://127.0.0.1:.../oauth-callback?code=..." required></label><button type="submit" class="button secondary compact">提交回调地址完成绑定</button></form>`:''}
+        <div class="dialog-actions">${flow.status==='pending'&&isWebWindowFlow?`<button type="button" class="button secondary compact" data-action="focus-oauth-window">置顶登录窗口</button><button type="button" class="button primary compact" data-action="capture-oauth-now">我已登录，立即捕获</button>`:(flow.status==='pending'&&copyableUrl?`<button type="button" class="button secondary compact" data-action="copy-oauth-url">复制授权链接</button>`:'')}<button type="button" class="button secondary compact" data-action="cancel-oauth-flow">取消本次授权</button></div>
         <div id="oauth-copy-feedback" class="oauth-copy-feedback" aria-live="polite" style="margin-top:4px;font-size:12px;color:var(--ok);min-height:16px;"></div>
       </div>`;
     }
@@ -2458,6 +2898,53 @@ async function copyOAuthAuthorizationUrl(buttonEl){
     if(previewInput){previewInput.focus({preventScroll:true});previewInput.select();}
     if(feedbackEl){feedbackEl.style.color='var(--warn, #b45309)';feedbackEl.textContent='自动复制不可用，已选中上方链接，请按 Ctrl+C 复制。';}
     notify('自动复制不可用，已选中授权链接，请按 Ctrl+C 复制。');
+  }
+}
+
+async function focusOAuthWindowFromModal(){
+  const flow=state.oauthFlow;
+  const feedbackEl=document.getElementById('oauth-copy-feedback');
+  if(!flow?.flowId||!globalThis.NoyaDesktop?.accounts?.invoke)return;
+  try{
+    const res=await globalThis.NoyaDesktop.accounts.invoke('accounts.oauthFocusWindow',{flowId:flow.flowId});
+    if(res?.ok&&res.value?.focused){
+      if(feedbackEl){feedbackEl.style.color='var(--ok)';feedbackEl.textContent='已置顶定途内置隔离登录窗口。';}
+    }else{
+      const msg=res?.error?.message||'登录窗口当前不可用，请取消后重新发起授权。';
+      if(feedbackEl){feedbackEl.style.color='var(--warn, #b45309)';feedbackEl.textContent=msg;}
+    }
+  }catch(error){
+    if(feedbackEl){feedbackEl.style.color='var(--danger)';feedbackEl.textContent=error?.message||'置顶登录窗口失败。';}
+  }
+}
+
+async function captureOAuthNowFromModal(buttonEl){
+  const flow=state.oauthFlow;
+  const feedbackEl=document.getElementById('oauth-copy-feedback');
+  if(!flow?.flowId||!globalThis.NoyaDesktop?.accounts?.invoke)return;
+  const origLabel=buttonEl?.textContent||'我已登录，立即捕获';
+  if(buttonEl){buttonEl.disabled=true;buttonEl.textContent='正在捕获凭据…';}
+  if(feedbackEl){feedbackEl.style.color='var(--muted)';feedbackEl.textContent='正在检测内置登录窗口的会话凭据…';}
+  try{
+    const res=await globalThis.NoyaDesktop.accounts.invoke('accounts.oauthCaptureNow',{flowId:flow.flowId});
+    if(!res?.ok)throw new Error(res?.error?.message||'手动捕获凭据未完成，请稍后重试。');
+    if(res.value?.captured){
+      stopOAuthPolling();
+      document.getElementById('add-account-dialog')?.close();
+      state.oauthFlow=null;
+      await syncDesktopWorkbench();
+      notify('已捕获内置登录窗口凭据，账号已加入安全槽位。');
+      return;
+    }
+    const msg=res.value?.message||'暂未检测到已登录会话凭据，请确认已在内置登录窗完成登录后重试。';
+    if(feedbackEl){feedbackEl.style.color='var(--warn, #b45309)';feedbackEl.textContent=msg;}
+    notify(msg);
+  }catch(error){
+    const msg=error?.message||'手动捕获凭据未完成，请确认已在内置登录窗完成登录后重试。';
+    if(feedbackEl){feedbackEl.style.color='var(--danger)';feedbackEl.textContent=msg;}
+    notify(msg);
+  }finally{
+    if(buttonEl&&buttonEl.isConnected){buttonEl.disabled=false;buttonEl.textContent=origLabel;}
   }
 }
 
@@ -2957,8 +3444,43 @@ document.addEventListener('submit',async event=>{
     if(res?.ok){
       await loadTickets({silent:true});
       await loadTicketDetail(tid,{silent:true});
+      void loadInboxNotifications({silent:true});
       notify('回复已发送。');
     }else notify(res?.error?.message||'回复发送失败。');
+    return;
+  }
+  if(formId==='ticket-close-form'){
+    event.preventDefault();
+    if(!globalThis.NoyaDesktop?.tickets?.invoke||ticketCloseDraft.busy)return;
+    const f=event.target;
+    const tid=f.elements.ticketId?.value||ticketCloseDraft.ticketId;
+    const comment=f.elements.comment?.value||'';
+    const errEl=document.getElementById('ticket-close-error');
+    if(errEl){errEl.textContent='';errEl.hidden=true;}
+    const check=typeof interactions.validateTicketClosePayload==='function'
+      ?interactions.validateTicketClosePayload({rating:ticketCloseDraft.rating,comment})
+      :{ok:true,payload:{action:'close',body:'',...(ticketCloseDraft.rating?{rating:ticketCloseDraft.rating}:{}),...(comment.trim()?{comment:comment.trim()}:{})}};
+    if(!check.ok){
+      if(errEl){errEl.textContent=check.error;errEl.hidden=false;}
+      return;
+    }
+    ticketCloseDraft.busy=true;
+    try{
+      const res=await globalThis.NoyaDesktop.tickets.invoke('tickets.reply',{ticketId:tid,...check.payload});
+      if(res?.ok){
+        document.getElementById('ticket-close-dialog')?.close();
+        ticketCloseDraft.rating=null;ticketCloseDraft.comment='';ticketCloseDraft.ticketId=null;
+        await loadTickets({silent:true});
+        await loadTicketDetail(tid,{silent:true});
+        void loadInboxNotifications({silent:true});
+        notify(check.payload.rating?`工单已确认解决并提交 ${check.payload.rating} 星评价，感谢反馈。`:'工单已确认解决并关闭。');
+      }else if(errEl){
+        errEl.textContent=res?.error?.message||'确认关闭工单失败，请重试。';
+        errEl.hidden=false;
+      }
+    }finally{
+      ticketCloseDraft.busy=false;
+    }
     return;
   }
   if(formId==='add-oauth-callback-form'){
@@ -3082,12 +3604,20 @@ if(action==='toggle-select-all-accounts'){
 if(action==='batch-remove-accounts'){void batchRemoveAppAccounts(target.dataset.appId||state.activeWorkspaceApp);return;}
 if(action==='export-app-accounts'){void exportAccountsJson(target.dataset.appId||state.activeWorkspaceApp);return;}
 if(action==='export-single-account'){void exportAccountsJson(target.dataset.appId,[target.dataset.accountId]);return;}
-if(action==='refresh-single-quota'){void refreshQuotas(target.dataset.appId,target.dataset.accountId);return;}
+if(action==='refresh-single-quota'){if(!target.dataset.accountId){notify('当前应用尚未绑定活跃账号。');return;}void refreshQuotas(target.dataset.appId,target.dataset.accountId);return;}
 if(action==='open-add-account-dialog'){openAddAccountDialog(target.dataset.appId||state.activeWorkspaceApp);return;}
 if(action==='close-add-account-dialog'){stopOAuthPolling();state.oauthFlow=null;document.getElementById('add-account-dialog')?.close();return;}
 if(action==='start-oauth-flow'){void startOAuthFlowFromModal(target.dataset.appId||state.addModalAppId);return;}
 if(action==='copy-oauth-url'){
   void copyOAuthAuthorizationUrl(target);
+  return;
+}
+if(action==='focus-oauth-window'){
+  void focusOAuthWindowFromModal();
+  return;
+}
+if(action==='capture-oauth-now'){
+  void captureOAuthNowFromModal(target);
   return;
 }
 if(action==='cancel-oauth-flow'){
@@ -3108,11 +3638,82 @@ if(action==='open-new-ticket-dialog'){document.getElementById('new-ticket-error'
 if(action==='close-new-ticket-dialog'){document.getElementById('new-ticket-dialog')?.close();return;}
 if(action==='refresh-tickets'){void loadTickets();return;}
 if(action==='select-ticket'){void loadTicketDetail(target.dataset.ticketId);return;}
+if(action==='open-ticket-close-dialog'){openTicketCloseDialog(target.dataset.ticketId);return;}
+if(action==='close-ticket-close-dialog'){document.getElementById('ticket-close-dialog')?.close();return;}
+if(action==='clear-ticket-rating'){ticketCloseDraft.rating=null;syncTicketRatingButtons();return;}
+if(action==='open-notification-center'){
+  inboxState.open=true;
+  renderNotificationDrawer();
+  if(authState.user&&globalThis.NoyaDesktop?.notifications?.invoke)void loadInboxNotifications();
+  return;
+}
+if(action==='close-notification-center'){inboxState.open=false;renderNotificationDrawer();return;}
+if(action==='open-local-events-from-drawer'){inboxState.open=false;renderNotificationDrawer();go('notifications');return;}
+if(action==='close-drawer-go-login'){inboxState.open=false;renderNotificationDrawer();go('settings');return;}
+if(action==='inbox-refresh'){void loadInboxNotifications();return;}
+if(action==='inbox-mark-read'){void markInboxItemRead(target.dataset.notificationId);return;}
+if(action==='inbox-mark-all-read'){void markAllInboxRead();return;}
+if(action==='inbox-load-more'){void loadInboxNotifications({append:true});return;}
+if(action==='inbox-item-action'){
+  const nid=target.dataset.notificationId;
+  const act=target.dataset.targetAction;
+  const tid=target.dataset.ticketId;
+  if(nid)void markInboxItemRead(nid);
+  inboxState.open=false;
+  renderNotificationDrawer();
+  if(act==='exit_self_check'){
+    go('egress');
+  }else if(act==='open_recharge'){
+    openPortalTarget('recharge','/console?tab=orders');
+  }else if(act==='open_ticket'){
+    if(tid)state.selectedTicketId=tid;
+    go('tickets');
+    if(tid)void loadTicketDetail(tid);
+  }else if(act==='open_settings'){
+    go('settings');
+  }
+  return;
+}
+if(action==='banner-exit-self-check'){
+  const nid=target.dataset.notificationId;
+  if(nid)void markInboxItemRead(nid);
+  bindingChangeNotice=null;
+  go('egress');
+  return;
+}
+if(action==='dismiss-exit-banner'){
+  const nid=target.dataset.notificationId;
+  if(nid)void markInboxItemRead(nid);
+  bindingChangeNotice=null;
+  renderPriorityBannersAndOverlays();
+  return;
+}
+if(action==='dismiss-announcement'){
+  const key=target.dataset.dismissKey||'';
+  if(key){dismissedAnnouncementKey=key;try{localStorage.setItem(DISMISSED_ANN_KEY,key);}catch{}}
+  renderPriorityBannersAndOverlays();
+  return;
+}
+if(action==='dismiss-update-banner'){
+  const ver=target.dataset.updateVersion||'';
+  if(ver){dismissedUpdateVersion=ver;try{sessionStorage.setItem(DISMISSED_UPD_KEY,ver);}catch{}}
+  renderPriorityBannersAndOverlays();
+  return;
+}
+if(action==='dismiss-revocation-card'){
+  revocationState=null;
+  renderPriorityBannersAndOverlays();
+  return;
+}
+if(action==='open-release-download'){openReleaseDownload();return;}
+if(action==='open-portal-console'){openPortalTarget('console','/console');return;}
 if(action==='ticket-close'||action==='ticket-reopen'){
   const tid=target.dataset.ticketId;if(!tid||!globalThis.NoyaDesktop?.tickets?.invoke)return;
-  const act=action==='ticket-close'?'close':'reopen';
-  void globalThis.NoyaDesktop.tickets.invoke('tickets.reply',{ticketId:tid,action:act,body:''}).then(r=>{
-    if(r?.ok){void loadTickets({silent:true});void loadTicketDetail(tid,{silent:true});notify(act==='close'?'已关闭该工单。':'已重新打开工单。');}
+  if(action==='ticket-close'){openTicketCloseDialog(tid);return;}
+  const form=document.getElementById('ticket-reply-form');
+  const reopenBody=(form?.elements?.reopenBody?.value||'').trim();
+  void globalThis.NoyaDesktop.tickets.invoke('tickets.reply',{ticketId:tid,action:'reopen',body:reopenBody}).then(r=>{
+    if(r?.ok){void loadTickets({silent:true});void loadTicketDetail(tid,{silent:true});void loadInboxNotifications({silent:true});notify('已重新打开工单。');}
     else notify(r?.error?.message||'操作未完成。');
   });
   return;
@@ -3263,10 +3864,95 @@ showLaunchPromotion();
 render();
 document.documentElement.dataset.appReady='true';
 if(!isMainSite||globalThis.NoyaDesktop)loadCatalog();
+function syncTicketRatingButtons(){
+  document.querySelectorAll('#ticket-rating-stars [data-ticket-rating]').forEach(btn=>{
+    const val=Number(btn.dataset.ticketRating);
+    const active=ticketCloseDraft.rating!==null&&val<=ticketCloseDraft.rating;
+    btn.classList.toggle('active',active);
+    btn.setAttribute('aria-pressed',String(ticketCloseDraft.rating===val));
+  });
+}
+function openTicketCloseDialog(ticketId){
+  const dlg=document.getElementById('ticket-close-dialog');
+  if(!dlg||!ticketId)return;
+  ticketCloseDraft.ticketId=ticketId;
+  ticketCloseDraft.rating=null;
+  ticketCloseDraft.comment='';
+  const idEl=document.getElementById('ticket-close-id');
+  const cmEl=document.getElementById('ticket-close-comment');
+  const errEl=document.getElementById('ticket-close-error');
+  if(idEl)idEl.value=ticketId;
+  if(cmEl)cmEl.value='';
+  if(errEl){errEl.textContent='';errEl.hidden=true;}
+  syncTicketRatingButtons();
+  dlg.showModal();
+}
+document.addEventListener('change',event=>{
+  if(event.target?.matches?.('[data-inbox-unread-only]')){
+    inboxState.unreadOnly=Boolean(event.target.checked);
+    void loadInboxNotifications();
+  }
+});
+document.addEventListener('click',event=>{
+  const ratingBtn=event.target.closest('[data-ticket-rating]');
+  if(ratingBtn){
+    const val=Number(ratingBtn.dataset.ticketRating);
+    ticketCloseDraft.rating=ticketCloseDraft.rating===val?null:val;
+    syncTicketRatingButtons();
+    const errEl=document.getElementById('ticket-close-error');
+    if(errEl){errEl.textContent='';errEl.hidden=true;}
+    return;
+  }
+  const inboxTabBtn=event.target.closest('[data-inbox-tab]');
+  if(inboxTabBtn){
+    inboxState.filterTab=inboxTabBtn.dataset.inboxTab||'all';
+    void loadInboxNotifications();
+    return;
+  }
+  const prefBtn=event.target.closest('[data-notif-pref]');
+  if(prefBtn){
+    void toggleNotificationPreference(prefBtn.dataset.notifPref);
+    return;
+  }
+});
 if(globalThis.NoyaDesktop){
+  void loadPublicSiteConfig({silent:true});
   void syncDesktopWorkbench();
   if(globalThis.NoyaDesktop.accounts?.onUpdated){
     globalThis.NoyaDesktop.accounts.onUpdated(()=>{void syncDesktopWorkbench();});
+  }
+  if(globalThis.NoyaDesktop.proxy?.onBindingChanged){
+    globalThis.NoyaDesktop.proxy.onBindingChanged(info=>{
+      if(!info?.bindingRevision)return;
+      bindingChangeNotice={
+        previousBindingRevision:info.previousBindingRevision||null,
+        bindingRevision:info.bindingRevision,
+        detectedAt:new Date().toISOString(),
+      };
+      renderPriorityBannersAndOverlays();
+      if(authState.user)void loadInboxNotifications({silent:true});
+    });
+  }
+  if(globalThis.NoyaDesktop.auth?.onSessionInvalid){
+    globalThis.NoyaDesktop.auth.onSessionInvalid(info=>{
+      if(authState.logoutBusy)return;
+      const wasAuthenticated=!!authState.user||authState.phase==='expired';
+      if(!wasAuthenticated&&!info?.details)return;
+      signedOut('expired');
+      revocationState={
+        code:info?.code||'DEVICE_REVOKED',
+        details:info?.details||null,
+        message:'',
+      };
+      const desc=typeof interactions.describeDeviceRevocation==='function'
+        ?interactions.describeDeviceRevocation(revocationState)
+        :null;
+      authState.error=desc?.title||(info?.code==='DEVICE_REVOKED'
+        ?'当前设备授权已被撤销，请重新登录。'
+        :(info?.code==='DEVICE_MISMATCH'?'设备身份校验失败，请重新登录。':'设备会话已失效，请重新登录。'));
+      recordLocalEvent('account_sync_failed',{simulated:false});
+      render();
+    });
   }
 }
 if(isMainSite)refreshAuth();

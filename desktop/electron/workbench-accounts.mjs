@@ -4055,7 +4055,12 @@ export function createWorkbenchAccountManager({
     const candidates = [
       matching.find(item => item.id === normAlias),
       normAlias === 'main' && activeId ? matching.find(item => item.id === activeId) : null,
-      normAlias === 'main' ? matching.find(item => item.extraMeta?.sessionCookie || item.extraMeta?.cookieHeader) : null,
+      normAlias === 'main'
+        ? matching.find(item => item.extraMeta?.sessionCookie
+            || item.extraMeta?.cookieHeader
+            || (Array.isArray(item.extraMeta?.capturedCookies) && item.extraMeta.capturedCookies.length > 0)
+            || (item.extraMeta?.localStorageSeed && typeof item.extraMeta.localStorageSeed === 'object' && Object.keys(item.extraMeta.localStorageSeed).length > 0))
+        : null,
     ].filter(Boolean);
     for (const rec of candidates) {
       const cookieValue = typeof rec.extraMeta?.sessionCookie === 'string' && rec.extraMeta.sessionCookie.trim()
@@ -4064,13 +4069,24 @@ export function createWorkbenchAccountManager({
       const cookieHeader = typeof rec.extraMeta?.cookieHeader === 'string' && rec.extraMeta.cookieHeader.trim()
         ? rec.extraMeta.cookieHeader.trim()
         : null;
-      if (cookieValue || cookieHeader) {
+      const capturedCookies = Array.isArray(rec.extraMeta?.capturedCookies) && rec.extraMeta.capturedCookies.length > 0
+        ? rec.extraMeta.capturedCookies.map(c => ({ ...c }))
+        : null;
+      const localStorageSeed = rec.extraMeta?.localStorageSeed
+        && typeof rec.extraMeta.localStorageSeed === 'object'
+        && !Array.isArray(rec.extraMeta.localStorageSeed)
+        && Object.keys(rec.extraMeta.localStorageSeed).length > 0
+        ? { ...rec.extraMeta.localStorageSeed }
+        : null;
+      if (cookieValue || cookieHeader || capturedCookies || localStorageSeed) {
         return Object.freeze({
           cookieName: typeof rec.extraMeta?.cookieName === 'string' && rec.extraMeta.cookieName.trim()
             ? rec.extraMeta.cookieName.trim()
             : (mappedApp === 'claude' ? 'sessionKey' : null),
           cookieValue,
           cookieHeader,
+          ...(capturedCookies ? { capturedCookies } : {}),
+          ...(localStorageSeed ? { localStorageSeed } : {}),
         });
       }
     }

@@ -39,4 +39,12 @@ test('v1.12 audit correlates verified configuration without copying handles or d
     path: '/api/v1/client/device/sessions', body: 'private' }), {
     event: 'device_session_response', status: 201, request_id: 'req_exchange',
   });
+  assert.deepEqual(sanitizeAuthAudit('tunnel_heartbeat_failed', { status: 401, code: 'DEVICE_REVOKED',
+    requestId: 'req_hb_1', accessToken: 'nda_secret' }), {
+    event: 'tunnel_heartbeat_failed', status: 401, code: 'DEVICE_REVOKED', request_id: 'req_hb_1',
+  });
+  assert.deepEqual(sanitizeAuthAudit('tunnel_heartbeat_failed', { status: 403, code: 'DEVICE_MISMATCH',
+    requestId: 'req_hb_2', cookie: 'secret' }), {
+    event: 'tunnel_heartbeat_failed', status: 403, code: 'DEVICE_MISMATCH', request_id: 'req_hb_2',
+  });
 });

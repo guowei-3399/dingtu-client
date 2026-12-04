@@ -4,7 +4,7 @@ import path from 'node:path';
 import { existsSync, openSync, writeFileSync, readFileSync, closeSync, unlinkSync, mkdirSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { buildPreloadArguments, resolvePortalUrl, resolveSingBoxBinary } from './runtime-contract.mjs';
-import { createControlClient } from './control-client.mjs';
+import { createControlClient, sanitizeRevokeDetails } from './control-client.mjs';
 import { loadProductionTrust } from './production-trust.mjs';
 import { createProductionTunnelClient } from './production-tunnel.mjs';
 import { createProductionProxyController } from './production-proxy.mjs';
@@ -28,7 +28,7 @@ import { createInAppAuthBrowser } from './oauth-browser-window.mjs';
 import { createExternalOAuthBrowser } from './external-oauth-browser.mjs';
 import { createLocalUsageScanner } from './local-usage-scanner.mjs';
 import { createWakeupScheduler } from './wakeup-scheduler.mjs';
-import { createTelemetrySyncer } from './telemetry-sync.mjs';
+import { createTelemetrySyncer, classifyProcessErrorCode } from './telemetry-sync.mjs';
 import { projectClientRead } from './client-projection.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -135,6 +135,22 @@ async function createWindow() {
   win.on('closed', () => { if (mainWindow === win) mainWindow = null; });
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (event, raw) => { if (!matchesDesktopUrl(raw, localPortalUrl)) event.preventDefault(); });
+  win.webContents.on('render-process-gone', (_event, details) => {
+    const code = details?.reason === 'oom' ? 'ENOMEM' : 'RENDERER_PROCESS_GONE';
+    try { authAudit?.write?.('process_exception', { code }); } catch {}
+    try {
+      telemetrySyncer?.recordEvent?.({
+        category: 'diagnostic',
+        action: 'renderer_process_gone',
+        stage: 'core_crash',
+        status: 'error',
+        severity: 'fatal',
+        errorCode: code,
+        retryable: true,
+      });
+      void telemetrySyncer?.flushFast?.().catch(() => {});
+    } catch {}
+  });
   if (!authHost) {
     const baseUrl = process.env.NOYA_API_BASE || new URL(portalUrl).origin;
     const backend = createElectronDeviceSessionBackend({ platform: process.platform, safeStorage,
@@ -155,6 +171,9 @@ async function createWindow() {
         if (value.state !== 'running' && isTunnelEnvironmentMode(environmentController?.getMode())) {
           void isolatedBrowser?.closeAll();
         }
+      },
+      onDataPlaneError: info => {
+        try { proxyController?.notifyDataPlaneError?.(info); } catch {}
       },
     });
     const inAppAuthBrowser = createInAppAuthBrowser({
@@ -188,7 +207,19 @@ async function createWindow() {
       onAudit: authAudit.write,
       onTelemetryEvent: payload => { try { telemetrySyncer?.recordEvent?.(payload); } catch {} },
       onLatencySample: sample => { try { telemetrySyncer?.recordLatencySample?.(sample); } catch {} },
-      onSessionInvalid: () => { relayDirectoryCache?.clear(); concurrencyPolicy?.clear(); accountScopeStore?.clearActiveSession?.(); environmentController?.updateExitGeo(null); proxyController?.stop(); telemetrySyncer?.notifyProxyStateChange?.({ state: 'stopped' }); },
+      onSessionInvalid: info => {
+        relayDirectoryCache?.clear();
+        concurrencyPolicy?.clear();
+        accountScopeStore?.clearActiveSession?.();
+        environmentController?.updateExitGeo(null);
+        proxyController?.stop();
+        telemetrySyncer?.notifyProxyStateChange?.({ state: 'stopped' });
+        if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
+          const code = typeof info?.code === 'string' && /^[A-Z0-9_]{1,64}$/.test(info.code) ? info.code : 'SESSION_INVALID';
+          const details = sanitizeRevokeDetails(info?.details);
+          mainWindow.webContents.send('noya:auth-invalidated', details ? { code, details } : { code });
+        }
+      },
       onSessionRefreshed: () => { proxyController?.notifySessionRefreshed(); telemetrySyncer?.notifySessionReady?.(); } });
     accountScopeStore = createStableAccountScopeStore({
       filePath: path.join(app.getPath('userData'), 'noya-account-scope-v1.json'),
@@ -216,16 +247,28 @@ async function createWindow() {
       onAudit: authAudit.write,
       onTelemetryEvent: payload => { try { telemetrySyncer?.recordEvent?.(payload); } catch {} },
       onLatencySample: sample => { try { telemetrySyncer?.recordLatencySample?.(sample); } catch {} },
+      onBindingChanged: info => {
+        try {
+          if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
+            mainWindow.webContents.send('noya:binding-changed', {
+              previousBindingRevision: typeof info?.previousBindingRevision === 'string' ? info.previousBindingRevision : null,
+              bindingRevision: typeof info?.bindingRevision === 'string' ? info.bindingRevision : null,
+            });
+          }
+        } catch {}
+      },
       onOriginResolved: info => {
         try {
           telemetrySyncer?.setActiveOrigin?.(info);
-          void telemetrySyncer?.runLatencyProbe?.({
-            trigger: 'connect',
-            originHost: info?.originHost || null,
-            originIp: info?.originIp || null,
-            originPort: info?.originPort || 443,
-            dnsMs: info?.dnsMs ?? null,
-          }).catch(() => {});
+          if (!info?.isRenewal) {
+            void telemetrySyncer?.runLatencyProbe?.({
+              trigger: 'connect',
+              originHost: info?.originHost || null,
+              originIp: info?.originIp || null,
+              originPort: info?.originPort || 443,
+              dnsMs: info?.dnsMs ?? null,
+            }).catch(() => {});
+          }
         } catch {}
       },
       loadTransport() {
@@ -266,12 +309,17 @@ async function createWindow() {
           label: payload.label || '',
           plan: payload.plan || null,
           usageData: payload.usageData || null,
+          oauthToken: payload.accessToken || null,
+          refreshToken: payload.refreshToken || null,
           quotaState: payload.usageData ? 'synced' : 'container_ready',
           source: 'isolated-container',
           extraMeta: {
             cookieName: payload.cookieName || null,
             sessionCookie: payload.cookieValue || null,
             ...(payload.cookieHeader ? { cookieHeader: payload.cookieHeader } : {}),
+            ...(Array.isArray(payload.capturedCookies) && payload.capturedCookies.length ? { capturedCookies: payload.capturedCookies } : {}),
+            ...(payload.localStorageSeed && typeof payload.localStorageSeed === 'object' ? { localStorageSeed: payload.localStorageSeed } : {}),
+            ...(payload.authSource ? { authSource: payload.authSource } : {}),
             ...(payload.extraMeta || {}),
           },
         });
@@ -328,6 +376,13 @@ async function createWindow() {
       accounts: workbenchAccounts,
       platform: ({ win32: 'windows', darwin: 'macos', linux: 'linux' }[process.platform] || 'windows'),
       appVersion: app.getVersion(),
+      onAudit: authAudit.write,
+      onExitProbeFailed: info => {
+        try { void proxyController?.notifyExitProbeFailed?.(info); } catch {}
+      },
+      onExitProbeSucceeded: info => {
+        try { proxyController?.notifyExitProbeSucceeded?.(info); } catch {}
+      },
     });
     telemetrySyncer.start(15 * 60_000);
     const pickDirectory = async ({ appId } = {}) => {
@@ -362,7 +417,46 @@ async function createWindow() {
   await win.loadURL(localPortalUrl);
 }
 
+let processExceptionHooksArmed = false;
+function armProcessExceptionHooks() {
+  if (processExceptionHooksArmed) return;
+  processExceptionHooksArmed = true;
+  process.on('uncaughtException', error => {
+    const code = classifyProcessErrorCode(error, 'UNCAUGHT_EXCEPTION');
+    try { authAudit?.write?.('process_exception', { code }); } catch {}
+    try {
+      telemetrySyncer?.recordEvent?.({
+        category: 'diagnostic',
+        action: 'main_uncaught_exception',
+        stage: 'core_crash',
+        status: 'error',
+        severity: 'fatal',
+        errorCode: code,
+        retryable: false,
+      });
+      void telemetrySyncer?.flushFast?.().catch(() => {});
+    } catch {}
+  });
+  process.on('unhandledRejection', reason => {
+    const code = classifyProcessErrorCode(reason, 'UNHANDLED_REJECTION');
+    try { authAudit?.write?.('process_exception', { code }); } catch {}
+    try {
+      telemetrySyncer?.recordEvent?.({
+        category: 'diagnostic',
+        action: 'main_unhandled_rejection',
+        stage: 'core_crash',
+        status: 'error',
+        severity: 'fatal',
+        errorCode: code,
+        retryable: false,
+      });
+      void telemetrySyncer?.flushFast?.().catch(() => {});
+    } catch {}
+  });
+}
+
 app.whenReady().then(async () => {
+  armProcessExceptionHooks();
   const ownsLocks = await ensureLocksForLaunch();
   if (!ownsLocks) {
     if (!instanceOwner) await activateExistingInstance();
@@ -389,16 +483,54 @@ app.whenReady().then(async () => {
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 });
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
-app.on('before-quit', () => {
+let quitCleanupCompleted = false;
+let quitCleanupInProgress = false;
+app.on('before-quit', event => {
   if (!singleInstanceLock || !instanceOwner) return;
-  releaseInstanceFileLock();
+  if (quitCleanupCompleted) return;
+  if (quitCleanupInProgress) {
+    event.preventDefault();
+    return;
+  }
+  const finishQuitCleanup = () => {
+    releaseInstanceFileLock();
+    try { telemetrySyncer?.dispose?.(); } catch {}
+    try { wakeupScheduler?.dispose?.(); } catch {}
+    try { oauthFlowManager?.dispose?.(); } catch {}
+    try { externalOAuthBrowser?.dispose?.(); } catch {}
+    try { proxyController?.stop(); } catch {}
+    try { isolatedBrowser?.closeAll(); } catch {}
+    try { localProxy?.stop(); } catch {}
+    try { unregisterDesktopIpc?.(); } catch {}
+    try { authHost?.close?.(); } catch {}
+  };
+  const shouldReportShutdownHeartbeat = Boolean(
+    proxyController?.shutdownAndReport
+    && authHost?.snapshot?.().status === 'authenticated',
+  );
+  if (!shouldReportShutdownHeartbeat) {
+    quitCleanupCompleted = true;
+    finishQuitCleanup();
+    return;
+  }
+  event.preventDefault();
+  quitCleanupInProgress = true;
+  // Stop background timers/browsers immediately and send a bounded <=800ms stopped heartbeat
+  // without revoking the persisted device login session.
   try { telemetrySyncer?.dispose?.(); } catch {}
   try { wakeupScheduler?.dispose?.(); } catch {}
   try { oauthFlowManager?.dispose?.(); } catch {}
   try { externalOAuthBrowser?.dispose?.(); } catch {}
-  try { proxyController?.stop(); } catch {}
   try { isolatedBrowser?.closeAll(); } catch {}
-  try { localProxy?.stop(); } catch {}
-  try { unregisterDesktopIpc?.(); } catch {}
-  try { authHost?.close?.(); } catch {}
+  void Promise.resolve(proxyController.shutdownAndReport({ timeoutMs: 800 }))
+    .catch(() => {})
+    .finally(() => {
+      quitCleanupCompleted = true;
+      quitCleanupInProgress = false;
+      releaseInstanceFileLock();
+      try { localProxy?.stop(); } catch {}
+      try { unregisterDesktopIpc?.(); } catch {}
+      try { authHost?.close?.(); } catch {}
+      app.quit();
+    });
 });

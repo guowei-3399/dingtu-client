@@ -279,7 +279,7 @@ test('hardcoded blacklist blocks PUBLIC_TEST_ONLY_DO_NOT_DEPLOY vector keys and 
     const electronDir = path.join(sourceDir, 'electron');
     await fs.mkdir(path.join(sourceDir, 'assets'), { recursive: true });
     await fs.mkdir(path.join(electronDir, 'assets'), { recursive: true });
-    for (const file of ['index.html', 'styles.css', 'app.js', 'assistant-data.js', 'assistant-catalog.js', 'local-tools.js', 'totp-qr.js']) {
+    for (const file of ['index.html', 'styles.css', 'app.js', 'assistant-data.js', 'assistant-catalog.js', 'local-tools.js', 'totp-qr.js', 'interaction-helpers.js']) {
       await fs.writeFile(path.join(sourceDir, file), `/* ${file} */\n`, 'utf8');
     }
 

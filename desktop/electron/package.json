@@ -1,6 +1,6 @@
 {
   "name": "dingtu-desktop",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -59,6 +59,7 @@
       "assistant-catalog.js",
       "local-tools.js",
       "totp-qr.js",
+      "interaction-helpers.js",
       "assets/**/*",
       "auth-audit.mjs",
       "isolated-browser.mjs",

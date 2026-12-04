@@ -468,3 +468,132 @@ test('safeResource allows data:/blob:https:// while blocking local/LAN blobs, de
     rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('isolated-browser re-seeds capturedCookies + localStorageSeed and captures Bearer/pageAuth session for metamuse/manus without cookie preCheck', async () => {
+  const jwt = 'eyJhbGciOiJSUzI1NiJ9.' + Buffer.from(JSON.stringify({ email: 'muse-container@example.com' })).toString('base64url') + '.sig1234567890abcdef';
+  const windows = [];
+  const sessions = new Map();
+  const cookiesByPartition = new Map();
+  const capturedSessions = [];
+  const execScripts = [];
+  let reloadCount = 0;
+
+  class Contents extends EventEmitter {
+    constructor() {
+      super();
+      this.currentUrl = 'about:blank';
+      this.debugger = {
+        attached: false,
+        isAttached: () => this.debugger.attached,
+        attach: () => { this.debugger.attached = true; },
+        sendCommand: async () => ({}),
+      };
+    }
+    getURL() { return this.currentUrl; }
+    setUserAgent() {}
+    setWindowOpenHandler() {}
+    setWebRTCIPHandlingPolicy() {}
+    reload() { reloadCount += 1; }
+    async executeJavaScript(script) {
+      execScripts.push(String(script));
+      if (String(script).includes('localStorage.setItem')) return 1;
+      if (this.currentUrl.includes('manus.im')) return null;
+      return { email: 'muse-container@example.com', accessToken: jwt, storageSeed: { muse_token: jwt }, hasStorageAuth: true };
+    }
+    stop() {}
+  }
+
+  class Window extends EventEmitter {
+    constructor(options) {
+      super();
+      this.options = options;
+      this.webContents = new Contents();
+      this.destroyed = false;
+      windows.push(this);
+    }
+    show() {}
+    focus() {}
+    async loadURL(url) {
+      this.webContents.currentUrl = url;
+      if (url.startsWith('https://')) this.webContents.emit('did-finish-load');
+    }
+    isDestroyed() { return this.destroyed; }
+    destroy() { this.destroyed = true; this.emit('closed'); }
+  }
+
+  const session = {
+    fromPartition(partition) {
+      if (!sessions.has(partition)) {
+        cookiesByPartition.set(partition, []);
+        const ses = new EventEmitter();
+        ses.partition = partition;
+        ses.getUserAgent = () => 'Mozilla/5.0 Chrome/137.0.0.0 Safari/537.36';
+        ses.setUserAgent = () => {};
+        ses.cookies = {
+          get: async () => [...(cookiesByPartition.get(partition) || [])],
+          set: async cookie => {
+            const list = cookiesByPartition.get(partition) || [];
+            list.push({ domain: cookie.domain || '.muse.ai', name: cookie.name, value: cookie.value, path: cookie.path || '/' });
+            cookiesByPartition.set(partition, list);
+          },
+        };
+        ses.webRequest = {
+          onBeforeRequest(fn) { ses.requestHandler = fn; },
+          onBeforeSendHeaders(fn) { ses.beforeSendHeaders = fn; },
+        };
+        ses.setProxy = async () => {};
+        ses.closeAllConnections = async () => {};
+        ses.setPermissionRequestHandler = () => {};
+        ses.setPermissionCheckHandler = () => {};
+        sessions.set(partition, ses);
+      }
+      return sessions.get(partition);
+    },
+  };
+
+  const host = createIsolatedBrowserHost({
+    BrowserWindow: Window,
+    session,
+    isAuthenticated: () => true,
+    isProxyReady: () => true,
+    scopeProvider: () => 'cust-muse:user-1',
+    slotCookieSeedProvider: ({ appId }) => (
+      appId === 'metamuse'
+        ? {
+            capturedCookies: [{ domain: '.muse.ai', name: 'muse_session', value: 'muse_cookie_seed_123456', path: '/', secure: true }],
+            localStorageSeed: { muse_token: jwt },
+          }
+        : null
+    ),
+    exitGeoProvider: () => ({ countryCode: 'US', timezone: 'America/Los_Angeles', locale: 'en-US' }),
+    onAuthorizedSession: async payload => { capturedSessions.push(payload); },
+  });
+
+  // 1. Meta Muse seeds capturedCookies & localStorageSeed and reloads once
+  await host.open({ appId: 'metamuse', instanceId: 'main', appShell: true });
+  await new Promise(r => setTimeout(r, 30));
+  const museSes = windows[0].options.webPreferences.session;
+  assert.equal((cookiesByPartition.get(museSes.partition) || []).some(c => c.name === 'muse_session'), true);
+  assert.equal(execScripts.some(s => s.includes('localStorage.setItem')), true);
+  assert.equal(reloadCount, 1);
+
+  // 2. Manus with ZERO cookies captures passive Authorization: Bearer on did-navigate-in-page
+  await host.open({ appId: 'manus', instanceId: 'main', appShell: true });
+  const manusWin = windows[1];
+  const manusSes = manusWin.options.webPreferences.session;
+  manusWin.webContents.currentUrl = 'https://manus.im/app';
+  let outHeaders = null;
+  manusSes.beforeSendHeaders(
+    { url: 'https://api.manus.im/v1/me', requestHeaders: { Authorization: `Bearer ${jwt}`, 'sec-ch-ua': '"Electron";v="37"' } },
+    res => { outHeaders = res.requestHeaders; },
+  );
+  assert.equal(outHeaders?.Authorization, `Bearer ${jwt}`);
+  manusWin.webContents.emit('did-navigate-in-page');
+  await new Promise(r => setTimeout(r, 30));
+  const manusCap = capturedSessions.find(c => c.appId === 'manus');
+  assert.ok(manusCap);
+  assert.equal(manusCap.accessToken, jwt);
+  assert.equal(manusCap.authSource, 'bearer_header');
+
+  await host.closeAll();
+});

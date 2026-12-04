@@ -8,13 +8,14 @@ import { ENVIRONMENT_MODES, isTunnelEnvironmentMode } from './environment-mode.m
 export const TELEMETRY_STAGES = Object.freeze([
   'pkce_login', 'session_refresh', 'tunnel_authorize', 'tunnel_config_fetch',
   'config_verify', 'core_start', 'tun_setup', 'dns_probe', 'exit_probe',
-  'lease_renew', 'core_crash', 'workbench_launch', 'account_switch', 'logout',
+  'lease_renew', 'data_plane', 'core_crash', 'workbench_launch', 'account_switch', 'logout',
 ]);
 export const TELEMETRY_SEVERITIES = Object.freeze(['info', 'warn', 'error', 'fatal']);
 export const LATENCY_TRIGGERS = Object.freeze(['connect', 'periodic', 'self_check', 'error_slow']);
 export const LATENCY_STATUSES = Object.freeze(['ok', 'degraded', 'timeout', 'error']);
 export const SLOW_LATENCY_THRESHOLD_MS = 2500;
 export const FAST_FLUSH_DEBOUNCE_MS = 30_000;
+export const DATA_PLANE_DEDUP_WINDOW_MS = 30_000;
 export const PERIODIC_PROBE_BASE_MS = 4 * 60_000;
 export const PERIODIC_PROBE_JITTER_RATIO = 0.2;
 
@@ -34,6 +35,7 @@ const FATAL_ERROR_CODES = new Set([
   'PROXY_FRONTEND_EXITED',
   'SECURE_STORE_UNAVAILABLE', 'JS_TYPE_ERROR', 'JS_RANGE_ERROR',
   'JS_REFERENCE_ERROR', 'JS_SYNTAX_ERROR', 'IPC_UNCAUGHT',
+  'UNCAUGHT_EXCEPTION', 'UNHANDLED_REJECTION', 'RENDERER_PROCESS_GONE',
 ]);
 const WARN_ERROR_CODES = new Set([
   'AUTHORIZATION_CANCELLED', 'PROXY_START_CANCELLED',
@@ -91,9 +93,26 @@ export function deriveEventRetryable({ errorCode = null, httpStatus = null, stag
   return true;
 }
 
+/**
+ * Strictly maps arbitrary runtime errors/rejections to a whitelisted uppercase error code.
+ * Never reads err.message or err.stack so user paths, tokens, or prompts can never leak.
+ */
+export function classifyProcessErrorCode(error, fallback = 'UNCAUGHT_EXCEPTION') {
+  const errName = typeof error?.name === 'string' ? error.name : '';
+  if (errName === 'TypeError') return 'JS_TYPE_ERROR';
+  if (errName === 'RangeError') return 'JS_RANGE_ERROR';
+  if (errName === 'ReferenceError') return 'JS_REFERENCE_ERROR';
+  if (errName === 'SyntaxError') return 'JS_SYNTAX_ERROR';
+  const rawCode = typeof error?.code === 'string' ? error.code.trim().toUpperCase() : '';
+  if (['EPERM', 'EACCES', 'ENOENT', 'EADDRINUSE', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'ENOMEM', 'ENOSPC'].includes(rawCode)) {
+    return rawCode;
+  }
+  return sanitizeCode(fallback) || 'UNCAUGHT_EXCEPTION';
+}
+
 export function measureTcpConnectMs(host, port, timeoutMs = 4000) {
   if (typeof host !== 'string' || !host.trim() || !Number.isSafeInteger(port) || port < 1 || port > 65535) {
-    return Promise.resolve({ ok: false, durationMs: null, errorCode: 'INVALID_TARGET' });
+    return Promise.resolve({ ok: false, durationMs: null, errorCode: 'INVALID_TARGET', errno: null });
   }
   const boundedMs = Math.max(300, Math.min(15_000, Number(timeoutMs) || 4000));
   const startedAt = Date.now();
@@ -107,13 +126,19 @@ export function measureTcpConnectMs(host, port, timeoutMs = 4000) {
     };
     const socket = net.createConnection({ host: host.trim(), port });
     socket.setTimeout(boundedMs, () => {
-      finish({ ok: false, durationMs: clampDurationMs(Date.now() - startedAt), errorCode: 'REQUEST_TIMEOUT' });
+      finish({ ok: false, durationMs: clampDurationMs(Date.now() - startedAt), errorCode: 'REQUEST_TIMEOUT', errno: 'ETIMEDOUT' });
     });
     socket.once('connect', () => {
-      finish({ ok: true, durationMs: clampDurationMs(Date.now() - startedAt), errorCode: null });
+      finish({ ok: true, durationMs: clampDurationMs(Date.now() - startedAt), errorCode: null, errno: null });
     });
-    socket.once('error', () => {
-      finish({ ok: false, durationMs: clampDurationMs(Date.now() - startedAt), errorCode: 'NETWORK_ERROR' });
+    socket.once('error', err => {
+      const errno = typeof err?.code === 'string' ? err.code.toUpperCase() : null;
+      finish({
+        ok: false,
+        durationMs: clampDurationMs(Date.now() - startedAt),
+        errorCode: errno === 'ECONNREFUSED' ? 'CONNECTION_REFUSED' : 'NETWORK_ERROR',
+        errno,
+      });
     });
   });
 }
@@ -201,7 +226,7 @@ export function measureProxyHttpLatency({
       tlsSocket = tls.connect({ socket, servername: targetHost, rejectUnauthorized: true }, () => {
         if (settled) return;
         tlsSocket.write(
-          `GET ${targetPath} HTTP/1.1\r\nHost: ${targetHost}\r\nUser-Agent: DingtuDesktop/0.2.2\r\nConnection: close\r\n\r\n`,
+          `GET ${targetPath} HTTP/1.1\r\nHost: ${targetHost}\r\nUser-Agent: DingtuDesktop/0.2.3\r\nConnection: close\r\n\r\n`,
         );
       });
       let ttfbMs = null;
@@ -254,9 +279,10 @@ export function createTelemetrySyncer({
   proxy,
   accounts,
   platform = ({ win32: 'windows', darwin: 'macos', linux: 'linux' }[process.platform] || 'windows'),
-  appVersion = '0.2.2',
+  appVersion = '0.2.3',
   now = Date.now,
   fastFlushDebounceMs = FAST_FLUSH_DEBOUNCE_MS,
+  dataPlaneDedupWindowMs = DATA_PLANE_DEDUP_WINDOW_MS,
   backoffBaseMs = FAST_FLUSH_DEBOUNCE_MS,
   backoffMaxMs = 600_000,
   periodicBaseMs = PERIODIC_PROBE_BASE_MS,
@@ -264,6 +290,9 @@ export function createTelemetrySyncer({
   random = Math.random,
   measureTcp = measureTcpConnectMs,
   probeLink = measureProxyHttpLatency,
+  onAudit = null,
+  onExitProbeFailed = null,
+  onExitProbeSucceeded = null,
   schedule = setTimeout,
   cancelSchedule = clearTimeout,
   scheduleInterval = setInterval,
@@ -272,9 +301,13 @@ export function createTelemetrySyncer({
   const safePlatform = PLATFORM_SET.has(platform) ? platform : 'windows';
   const safeVersion = typeof appVersion === 'string' && appVersion.trim()
     ? appVersion.trim().slice(0, 32)
-    : '0.2.2';
+    : '0.2.3';
+  const boundedDedupWindowMs = Number.isFinite(dataPlaneDedupWindowMs) && dataPlaneDedupWindowMs >= 0
+    ? Math.min(300_000, Math.round(dataPlaneDedupWindowMs))
+    : DATA_PLANE_DEDUP_WINDOW_MS;
   const pendingEvents = [];
   const pendingLatencySamples = [];
+  const dataPlaneDedupSeenAt = new Map();
   let timer = null;
   let fastFlushTimer = null;
   let backoffTimer = null;
@@ -380,6 +413,22 @@ export function createTelemetrySyncer({
       : (cleanStage || cleanStatus === 'error' || cleanSeverity === 'error' || cleanSeverity === 'fatal'
         ? computeEventFingerprint({ stage: cleanStage, errorCode: cleanErr, httpStatus: cleanHttp, action: cleanAction })
         : null);
+
+    // 30s-window deduplication for high-frequency data_plane runtime errors (Contract v1.30 §24.3)
+    if (cleanStage === 'data_plane' && boundedDedupWindowMs > 0) {
+      const t = nowMs();
+      const dedupKey = `${cleanAction}|${cleanErr || 'NONE'}`;
+      const lastAt = dataPlaneDedupSeenAt.get(dedupKey);
+      if (lastAt !== undefined && t - lastAt < boundedDedupWindowMs) {
+        return null;
+      }
+      dataPlaneDedupSeenAt.set(dedupKey, t);
+      if (dataPlaneDedupSeenAt.size > 128) {
+        for (const [k, seenTs] of dataPlaneDedupSeenAt) {
+          if (t - seenTs >= boundedDedupWindowMs) dataPlaneDedupSeenAt.delete(k);
+        }
+      }
+    }
 
     const entry = {
       eventId: `evt_${crypto.randomBytes(12).toString('hex')}`,
@@ -628,8 +677,12 @@ export function createTelemetrySyncer({
     try {
       const targetHost = originIp || originHost;
       let clientToOriginMs = null;
+      let tcpOk = null;
+      let tcpErrorCode = null;
       if (targetHost && Number.isSafeInteger(originPort) && originPort > 0 && typeof measureTcp === 'function') {
         const tcp = await Promise.resolve(measureTcp(targetHost, originPort, 4000)).catch(() => null);
+        tcpOk = Boolean(tcp?.ok);
+        tcpErrorCode = tcp?.ok ? null : (tcp?.errorCode || 'NETWORK_ERROR');
         if (tcp?.ok && tcp.durationMs !== null) {
           clientToOriginMs = tcp.durationMs;
         }
@@ -654,16 +707,42 @@ export function createTelemetrySyncer({
         errorCode: httpProbe?.ok ? null : (httpProbe?.errorCode || 'EXIT_PROBE_FAILED'),
       });
       if (!httpProbe?.ok) {
+        const probeErrCode = httpProbe?.errorCode || 'EXIT_PROBE_FAILED';
+        try {
+          onAudit?.('proxy_exit_probe_failed', {
+            code: probeErrCode,
+            status: httpProbe?.httpStatus ?? undefined,
+          });
+        } catch {}
         recordEvent({
           category: 'tunnel',
           action: `${trigger}_exit_probe_failed`,
           stage: 'exit_probe',
           status: 'error',
-          errorCode: httpProbe?.errorCode || 'EXIT_PROBE_FAILED',
+          errorCode: probeErrCode,
           durationMs: httpProbe?.totalMs ?? null,
           httpStatus: httpProbe?.httpStatus ?? null,
           retryable: true,
         });
+        try {
+          onExitProbeFailed?.({
+            trigger,
+            errorCode: probeErrCode,
+            clientToOriginMs,
+            tcpOk,
+            tcpErrorCode,
+          });
+        } catch {}
+      } else if (trigger === 'connect' || trigger === 'periodic') {
+        try {
+          onExitProbeSucceeded?.({
+            trigger,
+            clientToOriginMs,
+            e2eTtfbMs: httpProbe?.e2eTtfbMs ?? null,
+            totalMs: httpProbe?.totalMs ?? clientToOriginMs,
+            httpStatus: httpProbe?.httpStatus ?? null,
+          });
+        } catch {}
       }
       return sample;
     } finally {

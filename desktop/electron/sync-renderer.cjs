@@ -4,7 +4,7 @@ const { pathToFileURL } = require('node:url');
 
 // One renderer source for the web assistant and the packaged desktop app.
 // electron-builder calls this hook even when invoked directly through npx.
-const rendererFiles = ['index.html', 'styles.css', 'app.js', 'assistant-data.js', 'assistant-catalog.js', 'local-tools.js', 'totp-qr.js'];
+const rendererFiles = ['index.html', 'styles.css', 'app.js', 'assistant-data.js', 'assistant-catalog.js', 'local-tools.js', 'totp-qr.js', 'interaction-helpers.js'];
 async function syncRenderer(options = {}) {
   const electronDir = options?.electronDir ? path.resolve(options.electronDir) : __dirname;
   const source = options?.sourceDir ? path.resolve(options.sourceDir) : path.resolve(electronDir, '..');
