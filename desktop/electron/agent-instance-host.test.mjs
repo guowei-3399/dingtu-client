@@ -148,3 +148,45 @@ test('forceClearApp resets stuck stopping records after OS process termination s
   assert.equal(host.start('antigravity-main').status, 'starting');
   assert.equal(launches, 2);
 });
+
+test('instance host ensure idempotently reuses same-app profiles and syncs relayId while rejecting cross-app conflicts and preserving strict create', () => {
+  let launches = 0;
+  const resolvedRelays = [];
+  const host = createAgentInstanceHost({
+    platform: 'windows',
+    isAuthenticated: () => true,
+    isProxyReady: () => true,
+    relayResolver: id => {
+      resolvedRelays.push(id);
+      return { id, protocol: 'openai', baseUrl: `https://${id}.example.test/v1` };
+    },
+    launcher: {
+      plan: app => ({ appId: app.id, adapter: app.template.adapter, activation: 'restart-required', command: app.template.launch.argv[0] }),
+      launch: () => { launches += 1; const p = child(); p.kill = () => true; return p; },
+    },
+  });
+
+  const p1 = host.ensure({ alias: 'antigravity-main', appId: 'antigravity', credentialSlotIds: [], relayId: 'relay-us-1' });
+  assert.equal(p1.id, 'antigravity-main');
+  assert.equal(p1.relayId, 'relay-us-1');
+
+  // Repeat ensure for the same appId succeeds idempotently and updates relayId
+  const p2 = host.ensure({ alias: 'antigravity-main', appId: 'antigravity', credentialSlotIds: [], relayId: 'relay-jp-2' });
+  assert.equal(p2.id, 'antigravity-main');
+  assert.equal(p2.relayId, 'relay-jp-2');
+  assert.equal(host.list().length, 1);
+
+  // Strict create MUST still throw PROFILE_ALIAS_CONFLICT on duplicate alias (same or cross app)
+  assert.throws(() => host.create({ alias: 'antigravity-main', appId: 'antigravity', credentialSlotIds: [] }), { code: 'PROFILE_ALIAS_CONFLICT' });
+  assert.throws(() => host.create({ alias: 'antigravity-main', appId: 'cursor', credentialSlotIds: [] }), { code: 'PROFILE_ALIAS_CONFLICT' });
+
+  // Cross-app ensure MUST strictly throw PROFILE_ALIAS_CONFLICT and never overwrite existing appId
+  assert.throws(() => host.ensure({ alias: 'antigravity-main', appId: 'codex-desktop', credentialSlotIds: [] }), { code: 'PROFILE_ALIAS_CONFLICT' });
+  assert.equal(host.list()[0].appId, 'antigravity');
+  assert.equal(host.list()[0].relayId, 'relay-jp-2');
+
+  // Starting the ensured profile resolves the updated relayId cleanly
+  assert.equal(host.start('antigravity-main').status, 'starting');
+  assert.equal(launches, 1);
+  assert.deepEqual(resolvedRelays, ['relay-jp-2']);
+});

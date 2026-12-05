@@ -12,6 +12,8 @@ import {
   extractAuthTokenFromRequestHeaders,
   httpRequestWithProxy,
   isUnauthenticatedLoginUrl,
+  normalizeMetaMuseViewerId,
+  probeMetaMuseWithFetch,
 } from './oauth-account-flow.mjs';
 import { buildIsolatedChromeAppLaunchSpec, findSystemChromiumBrowser } from './external-oauth-browser.mjs';
 
@@ -678,9 +680,10 @@ export function createIsolatedBrowserHost({
           let profile = null;
           if (onTargetHost && typeof targetWin.webContents?.executeJavaScript === 'function' && currentUrl && !currentUrl.startsWith('about:')) {
             try {
+              const probeTimeoutMs = record.appId === 'metamuse' ? 4500 : 1800;
               profile = await Promise.race([
                 targetWin.webContents.executeJavaScript(buildWebSessionProfileScript(record.appId), true),
-                new Promise(r => setTimeout(() => r(null), 1800)),
+                new Promise(r => setTimeout(() => r(null), probeTimeoutMs)),
               ]);
             } catch {}
           }
@@ -695,11 +698,14 @@ export function createIsolatedBrowserHost({
             pageAuth: rawProfile,
           });
           if (!detected) return;
+          const resolvedViewerId = detected.viewerId || normalizeMetaMuseViewerId(rawProfile?.viewerId) || null;
           record.lastProbedCookieDigest = detected.digest;
-          if (profileEmail || rawProfile?.usageData || rawProfile?.sessionVerified || detected.accessToken) {
+          if (record.appId === 'metamuse') {
+            if (rawProfile?.usageData) record.lastProfileCaptured = true;
+          } else if (profileEmail || rawProfile?.usageData || rawProfile?.sessionVerified || detected.accessToken) {
             record.lastProfileCaptured = true;
           }
-          const captureKey = `${detected.digest}:${detected.email || ''}:${rawProfile?.plan || ''}:${rawProfile?.usageData ? '1' : '0'}`;
+          const captureKey = `${detected.digest}:${detected.email || ''}:${resolvedViewerId || ''}:${rawProfile?.plan || ''}:${rawProfile?.usageData ? '1' : '0'}`;
           if (captureKey === record.lastCapturedDigest) return;
           record.lastCapturedDigest = captureKey;
           const localStorageSeed = rawProfile?.storageSeed && typeof rawProfile.storageSeed === 'object' && Object.keys(rawProfile.storageSeed).length
@@ -710,6 +716,7 @@ export function createIsolatedBrowserHost({
             appId: detected.appId,
             alias: partitionSlot,
             email: detected.email || profileEmail || null,
+            viewerId: resolvedViewerId,
             label: detected.email || profileEmail || detected.label,
             plan: rawProfile?.plan || null,
             usageData: rawProfile?.usageData || null,
@@ -723,6 +730,7 @@ export function createIsolatedBrowserHost({
             authSource: detected.authSource || 'cookie',
             extraMeta: {
               cookieHeader: detected.cookieHeader,
+              ...(resolvedViewerId ? { viewerId: resolvedViewerId } : {}),
               ...(capturedCookies.length ? { capturedCookies } : {}),
               ...(localStorageSeed ? { localStorageSeed } : {}),
               authSource: detected.authSource || 'cookie',
@@ -791,26 +799,34 @@ export function createIsolatedBrowserHost({
       try {
         const allCookies = typeof openRecord.ses?.cookies?.get === 'function' ? await openRecord.ses.cookies.get({}) : [];
         const currentUrl = typeof openRecord.main.webContents.getURL === 'function' ? openRecord.main.webContents.getURL() : '';
+        const liveProbeTimeoutMs = rawApp === 'metamuse' ? 4500 : 2200;
         const profile = await Promise.race([
           openRecord.main.webContents.executeJavaScript(buildWebSessionProfileScript(rawApp), true),
-          new Promise(r => setTimeout(() => r(null), 2200)),
+          new Promise(r => setTimeout(() => r(null), liveProbeTimeoutMs)),
         ]);
+        const safeProfile = profile && typeof profile === 'object' ? profile : null;
         const detected = detectAuthorizedWebSession({
           appId: rawApp,
           cookies: allCookies,
           currentUrl,
-          pageEmail: profile?.email || null,
+          pageEmail: safeProfile?.email || null,
+          observedBearerToken: openRecord.observedBearerToken || null,
+          pageAuth: safeProfile,
         });
-        if (profile?.email || profile?.usageData || profile?.sessionVerified || detected) {
+        const resolvedViewerId = normalizeMetaMuseViewerId(safeProfile?.viewerId || detected?.viewerId || null);
+        if (safeProfile?.email || resolvedViewerId || safeProfile?.usageData || safeProfile?.sessionVerified || detected) {
           return {
-            email: profile?.email || detected?.email || null,
-            plan: profile?.plan || null,
-            usageData: profile?.usageData || null,
-            sessionVerified: Boolean(profile?.sessionVerified || profile?.email || profile?.usageData),
-            usageStatus: Number(profile?.usageStatus) || 0,
+            email: safeProfile?.email || detected?.email || null,
+            viewerId: resolvedViewerId,
+            plan: safeProfile?.plan || null,
+            usageData: safeProfile?.usageData || null,
+            sessionVerified: Boolean(safeProfile?.sessionVerified || safeProfile?.email || resolvedViewerId || safeProfile?.usageData),
+            usageStatus: Number(safeProfile?.usageStatus) || 0,
+            accessToken: safeProfile?.accessToken || detected?.accessToken || null,
             cookieName: detected?.cookieName || null,
             cookieValue: detected?.cookieValue || null,
             cookieHeader: detected?.cookieHeader || null,
+            capturedCookies: Array.isArray(detected?.capturedCookies) ? detected.capturedCookies : [],
           };
         }
       } catch {}
@@ -826,9 +842,13 @@ export function createIsolatedBrowserHost({
 
     const allCookies = await ses.cookies.get({}).catch(() => []);
     const detected = detectAuthorizedWebSession({ appId: rawApp, cookies: allCookies });
-    if (!detected) return null;
+    const hasMetaMuseCookies = rawApp === 'metamuse'
+      && allCookies.some(c => c && c.name && c.value && cookieMatchesOrigins(c.domain, WEB_LOGIN_TARGETS.metamuse.origins));
+    if (!detected && !hasMetaMuseCookies) return null;
 
-    let email = detected.email || null;
+    let email = detected?.email || null;
+    let viewerId = detected?.viewerId || null;
+    let accessToken = detected?.accessToken || null;
     let plan = null;
     let usageData = null;
     let sessionVerified = false;
@@ -901,10 +921,26 @@ export function createIsolatedBrowserHost({
           usageData = whamRes.data;
           if (typeof whamRes.data.plan_type === 'string' && whamRes.data.plan_type.trim()) plan = whamRes.data.plan_type.trim().toUpperCase().slice(0, 32);
         }
+      } else if (rawApp === 'metamuse') {
+        const museRes = await probeMetaMuseWithFetch({
+          fetchFn: (url, opts) => ses.fetch(url, opts),
+          cleanUa,
+        });
+        if (museRes.sessionVerified) sessionVerified = true;
+        if (museRes.viewerId) viewerId = museRes.viewerId;
+        if (museRes.accessToken) accessToken = museRes.accessToken;
+        if (museRes.plan) plan = museRes.plan;
+        if (museRes.usageData) usageData = museRes.usageData;
+        if (museRes.usageStatus) usageStatus = museRes.usageStatus;
       }
     }
 
-    if ((rawApp === 'claude' || rawApp === 'chatgpt') && (!email || (!usageData && usageStatus !== 200))) {
+    // 3. Hidden offscreen BrowserWindow fallback on the same persistent partition if Cloudflare challenged direct ses.fetch
+    const needsHiddenFallback = (
+      ((rawApp === 'claude' || rawApp === 'chatgpt') && (!email || (!usageData && usageStatus !== 200)))
+      || (rawApp === 'metamuse' && (!viewerId || !usageData))
+    );
+    if (needsHiddenFallback) {
       let bgWin = null;
       try {
         bgWin = new BrowserWindow({
@@ -914,7 +950,11 @@ export function createIsolatedBrowserHost({
           webPreferences: webPreferences(ses),
         });
         bgWin.webContents.setUserAgent?.(cleanUa);
-        const targetProbeUrl = rawApp === 'claude' ? 'https://claude.ai/chats' : 'https://chatgpt.com/';
+        const targetProbeUrl = rawApp === 'claude'
+          ? 'https://claude.ai/chats'
+          : rawApp === 'chatgpt'
+            ? 'https://chatgpt.com/'
+            : 'https://muse.ai/';
         await Promise.race([
           bgWin.loadURL(targetProbeUrl),
           new Promise(r => setTimeout(r, 6000)),
@@ -923,9 +963,11 @@ export function createIsolatedBrowserHost({
         if (typeof bgWin.webContents?.executeJavaScript === 'function') {
           const profile = await Promise.race([
             bgWin.webContents.executeJavaScript(buildWebSessionProfileScript(rawApp), true),
-            new Promise(r => setTimeout(() => r(null), 3000)),
+            new Promise(r => setTimeout(() => r(null), rawApp === 'metamuse' ? 4500 : 3000)),
           ]);
           if (profile?.email) email = profile.email;
+          if (profile?.viewerId) viewerId = normalizeMetaMuseViewerId(profile.viewerId) || viewerId;
+          if (profile?.accessToken) accessToken = profile.accessToken;
           if (profile?.plan) plan = profile.plan;
           if (profile?.usageData) usageData = profile.usageData;
           if (profile?.sessionVerified) sessionVerified = true;
@@ -936,15 +978,25 @@ export function createIsolatedBrowserHost({
       }
     }
 
+    if (!detected && !sessionVerified && !viewerId && !usageData) return null;
+
+    const museCookieHeader = detected?.cookieHeader || (
+      hasMetaMuseCookies
+        ? allCookies.filter(c => c && c.name && c.value && cookieMatchesOrigins(c.domain, WEB_LOGIN_TARGETS.metamuse.origins)).map(c => `${c.name}=${c.value}`).join('; ')
+        : null
+    );
     return {
       email,
+      viewerId,
       plan,
       usageData,
-      sessionVerified: Boolean(sessionVerified || email || usageData),
+      sessionVerified: Boolean(sessionVerified || email || viewerId || usageData),
       usageStatus,
-      cookieName: detected.cookieName,
-      cookieValue: detected.cookieValue,
-      cookieHeader: detected.cookieHeader,
+      accessToken,
+      cookieName: detected?.cookieName || null,
+      cookieValue: detected?.cookieValue || null,
+      cookieHeader: museCookieHeader || null,
+      capturedCookies: Array.isArray(detected?.capturedCookies) ? detected.capturedCookies : [],
     };
   }
 

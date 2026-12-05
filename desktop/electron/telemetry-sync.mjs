@@ -226,7 +226,7 @@ export function measureProxyHttpLatency({
       tlsSocket = tls.connect({ socket, servername: targetHost, rejectUnauthorized: true }, () => {
         if (settled) return;
         tlsSocket.write(
-          `GET ${targetPath} HTTP/1.1\r\nHost: ${targetHost}\r\nUser-Agent: DingtuDesktop/0.2.3\r\nConnection: close\r\n\r\n`,
+          `GET ${targetPath} HTTP/1.1\r\nHost: ${targetHost}\r\nUser-Agent: DingtuDesktop/0.2.4\r\nConnection: close\r\n\r\n`,
         );
       });
       let ttfbMs = null;
@@ -279,7 +279,7 @@ export function createTelemetrySyncer({
   proxy,
   accounts,
   platform = ({ win32: 'windows', darwin: 'macos', linux: 'linux' }[process.platform] || 'windows'),
-  appVersion = '0.2.3',
+  appVersion = '0.2.4',
   now = Date.now,
   fastFlushDebounceMs = FAST_FLUSH_DEBOUNCE_MS,
   dataPlaneDedupWindowMs = DATA_PLANE_DEDUP_WINDOW_MS,
@@ -301,7 +301,7 @@ export function createTelemetrySyncer({
   const safePlatform = PLATFORM_SET.has(platform) ? platform : 'windows';
   const safeVersion = typeof appVersion === 'string' && appVersion.trim()
     ? appVersion.trim().slice(0, 32)
-    : '0.2.3';
+    : '0.2.4';
   const boundedDedupWindowMs = Number.isFinite(dataPlaneDedupWindowMs) && dataPlaneDedupWindowMs >= 0
     ? Math.min(300_000, Math.round(dataPlaneDedupWindowMs))
     : DATA_PLANE_DEDUP_WINDOW_MS;

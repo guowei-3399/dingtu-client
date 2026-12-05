@@ -804,3 +804,240 @@ test('getSlotCookieSeed returns capturedCookies + localStorageSeed while project
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('Meta Muse upgrades legacy #xxxxxx label to Meta Muse · ID <viewerId>, deduplicates by viewerId, syncs dual quotas via prober & direct HTTP, and degrades gracefully', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-accts-muse-'));
+  try {
+    const sampleSub = {
+      success: true,
+      subscription: {
+        subscriptionType: 'FREE',
+        tier: { tierId: 'hatch_free', name: 'Muse Free', tierCode: 'HATCH_FREE', isPaid: false, rank: 0 },
+        usage: { state: 'METERED', percentUsed: 20, resetsAt: 1796311279, quotaStatus: 'SUFFICIENT' },
+        statusSubtitle: 'Weekly limit resets on Dec 3',
+        usageRowLabel: 'Free plan',
+        usageRowValueLabel: '20% used',
+        topupBalance: 30000000,
+        topupTotal: 40000000,
+        topupRowLabel: 'Additional tokens',
+        topupRowValueLabel: '25% used (750M tokens left)',
+      },
+    };
+    const rscBody = `0:{"a":1}\n1:${JSON.stringify(sampleSub)}\n`;
+    let proberMode = 'full';
+    const mgr = createWorkbenchAccountManager({
+      platform: 'windows',
+      homeDir: tmp,
+      appDataDir: tmp,
+      filePath: path.join(tmp, 'vault.bin'),
+      safeStorage: fakeSafeStorage(),
+      environmentModeProvider: () => 'own_network',
+      launcher: { inspect: async () => ({ status: 'container', path: null }) },
+      webSessionProber: async ({ appId }) => {
+        if (appId !== 'metamuse') return null;
+        if (proberMode === 'full') {
+          return {
+            viewerId: '9988776655',
+            plan: 'FREE',
+            usageData: sampleSub,
+            sessionVerified: true,
+            accessToken: 'muse_secret_tok_9988776655',
+            cookieHeader: 'muse_session=secret_muse_cookie_123456',
+          };
+        }
+        if (proberMode === 'verified_no_quota') {
+          return {
+            viewerId: '9988776655',
+            sessionVerified: true,
+            usageData: null,
+          };
+        }
+        return null;
+      },
+      fetchImpl: async (url, init = {}) => {
+        if (url === 'https://muse.ai/api/auth/check') {
+          return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, viewer_id: '4455667788', access_token: 'muse_http_tok_1234567890', outcome: 'validated' }) };
+        }
+        if (url === 'https://muse.ai/' && init.method === 'POST') {
+          return { ok: true, status: 200, text: async () => rscBody };
+        }
+        return { ok: false, status: 404, text: async () => '' };
+      },
+    });
+
+    // 1. Seed a legacy '#315abc' Meta Muse slot without viewerId or quotas
+    mgr.upsertAuthorizedAccount({
+      appId: 'metamuse',
+      alias: 'main',
+      label: 'Meta Muse 已授权会话 #315abc',
+      email: null,
+      source: 'isolated-container',
+      quotaState: 'container_ready',
+      extraMeta: { cookieHeader: 'muse_session=secret_muse_cookie_123456' },
+    });
+
+    // Refresh via webSessionProber upgrades label -> 'Meta Muse · ID 9988776655' & hydrates both quota buckets
+    const ref1 = await mgr.refreshQuota({ appId: 'metamuse', accountId: 'main' });
+    assert.equal(ref1.refreshedCount, 1);
+    const muse1 = ref1.accounts.find(a => a.appId === 'metamuse' && a.id === 'main');
+    assert.equal(muse1.label, 'Meta Muse · ID 9988776655');
+    assert.equal(muse1.plan, 'FREE');
+    assert.equal(muse1.quotaState, 'synced');
+    assert.equal(muse1.quotas.length, 2);
+    assert.equal(muse1.quotas[0].id, 'weekly_plan');
+    assert.equal(muse1.quotas[0].label, 'Free plan');
+    assert.equal(muse1.quotas[0].remainingPct, 80);
+    assert.equal(muse1.quotas[0].statusHint, 'Weekly limit resets on Dec 3');
+    assert.equal(muse1.quotas[1].id, 'additional_tokens');
+    assert.equal(muse1.quotas[1].remainingPct, 75);
+    assert.equal(muse1.quotas[1].statusHint, '永不过期');
+    assert.equal(JSON.stringify(muse1).includes('muse_secret_tok_9988776655'), false);
+
+    // 2. Deduplication by viewerId: upserting same viewerId under a different alias merges into 'main'
+    mgr.upsertAuthorizedAccount({
+      appId: 'metamuse',
+      alias: 'muse-dup',
+      label: 'Meta Muse 已授权会话 #abcdef',
+      source: 'oauth',
+      extraMeta: { viewerId: '9988776655' },
+    });
+    const afterDedup = mgr.list('metamuse').accounts;
+    assert.equal(afterDedup.length, 1);
+    assert.equal(afterDedup[0].id, 'main');
+    assert.equal(afterDedup[0].label, 'Meta Muse · ID 9988776655');
+
+    // 3. Temporary quota outage preserves existing synced quotas & valid credentials (graceful degradation)
+    proberMode = 'verified_no_quota';
+    const refDegraded = await mgr.refreshQuota({ appId: 'metamuse', accountId: 'main' });
+    const museDegraded = refDegraded.accounts.find(a => a.id === 'main');
+    assert.equal(museDegraded.quotaState, 'synced');
+    assert.equal(museDegraded.quotas.length, 2);
+
+    // 4. Direct HTTP fallback when webSessionProber returns null refreshes second Meta Muse slot via stored cookies
+    proberMode = 'null';
+    mgr.upsertAuthorizedAccount({
+      appId: 'metamuse',
+      alias: 'muse-http',
+      label: 'Meta Muse 已授权会话 #999111',
+      source: 'oauth',
+      quotaState: 'container_ready',
+      extraMeta: { cookieHeader: 'muse_session=http_cookie_999111' },
+    });
+    const refHttp = await mgr.refreshQuota({ appId: 'metamuse', accountId: 'muse-http' });
+    const museHttp = refHttp.accounts.find(a => a.id === 'muse-http');
+    assert.equal(museHttp.label, 'Meta Muse · ID 4455667788');
+    assert.equal(museHttp.quotaState, 'synced');
+    assert.equal(museHttp.quotas.length, 2);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Antigravity refreshQuota skips token refresh on network failures, still refreshes on 401, and projects both legacy & structured switchHistory entries', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-accts-ag-net-'));
+  try {
+    const ss = fakeSafeStorage();
+    const vaultPath = path.join(tmp, 'vault.bin');
+    let mode = 'network_fail';
+    let tokenRefreshCalls = 0;
+    let cloudCodeCalls = 0;
+
+    // Seed encrypted vault containing legacy string-array switchHistory to verify backward compatibility
+    const legacyVault = {
+      version: 1,
+      activeByApp: { antigravity: 'ag-net' },
+      accounts: [{
+        id: 'ag-net',
+        appId: 'antigravity',
+        label: 'ag-net@dingtu.test',
+        email: 'ag-net@dingtu.test',
+        plan: 'PRO',
+        source: 'oauth',
+        status: 'ready',
+        quotaState: 'synced',
+        oauthToken: 'ag-access-initial',
+        refreshToken: '1//0g-refresh-token-valid',
+        tokenExpiry: new Date(Date.now() + 3600_000).toISOString(),
+        switchHistory: ['2026-11-27T13:47:00.000Z', '2026-11-26T09:15:00.000Z'],
+        quotas: [{ id: 'gemini-5h', label: 'Gemini · 5h', remainingPct: 90, usedText: '90%', tone: 'high' }],
+      }],
+      groups: [],
+      settings: {},
+    };
+    writeFileSync(vaultPath, ss.encryptString(JSON.stringify(legacyVault)));
+
+    let storedAgCred = null;
+    const mockWinCred = async req => {
+      if (req.operation === 'write') {
+        storedAgCred = Buffer.from(req.valueB64, 'base64').toString('utf8');
+        return { ok: true };
+      }
+      if (!storedAgCred) return { ok: true, found: false, valueB64: null };
+      return { ok: true, found: true, valueB64: Buffer.from(storedAgCred, 'utf8').toString('base64') };
+    };
+
+    const mgr = createWorkbenchAccountManager({
+      platform: 'windows',
+      homeDir: tmp,
+      appDataDir: tmp,
+      filePath: vaultPath,
+      safeStorage: ss,
+      environmentModeProvider: () => 'own_network',
+      execWindowsCred: mockWinCred,
+      launcher: { inspect: async () => ({ status: 'installed', path: 'C:\\Antigravity.exe' }) },
+      fetchImpl: async url => {
+        if (url.includes('oauth2.googleapis.com/token')) {
+          tokenRefreshCalls += 1;
+          return { ok: true, status: 200, text: async () => JSON.stringify({ access_token: 'ag-access-refreshed', expires_in: 3600 }) };
+        }
+        if (url.includes('cloudcode-pa.googleapis.com')) {
+          cloudCodeCalls += 1;
+          if (mode === 'network_fail') {
+            throw Object.assign(new Error('network timeout'), { code: 'ETIMEDOUT' });
+          }
+          if (mode === 'auth_401_then_ok') {
+            if (tokenRefreshCalls === 0) {
+              return { ok: false, status: 401, text: async () => JSON.stringify({ error: { message: 'UNAUTHENTICATED' } }) };
+            }
+            if (url.includes('v1internal:loadCodeAssist')) {
+              return { ok: true, status: 200, text: async () => JSON.stringify({ paidTier: { id: 'pro' } }) };
+            }
+            if (url.includes('v1internal:fetchAvailableModels')) {
+              return { ok: true, status: 200, text: async () => JSON.stringify({ models: { 'gemini-pro': { displayName: 'Gemini Pro', quotaInfo: { remainingFraction: 0.85 } } } }) };
+            }
+          }
+        }
+        return { ok: false, status: 404, text: async () => '{}' };
+      },
+    });
+
+    // 1. Legacy string-array switchHistory is normalized to { at, action: 'switch' } objects on list()
+    const initialList = mgr.list('antigravity').accounts;
+    assert.deepEqual(initialList[0].switchHistory, [
+      { at: '2026-11-27T13:47:00.000Z', action: 'switch' },
+      { at: '2026-11-26T09:15:00.000Z', action: 'switch' },
+    ]);
+
+    // 2. Network error during Antigravity refreshQuota MUST NOT invoke OAuth token refresh or a second full endpoint scan
+    const netRes = await mgr.refreshQuota({ appId: 'antigravity', accountId: 'ag-net' });
+    assert.equal(tokenRefreshCalls, 0, 'Network timeout must NEVER trigger doRefresh()');
+    assert.equal(cloudCodeCalls > 0 && cloudCodeCalls <= 4, true, `Expected bounded single-pass endpoint attempts, saw ${cloudCodeCalls}`);
+    assert.match(netRes.accounts[0].lastError || '', /\(network\)/);
+
+    // 3. Explicit 401 DOES trigger doRefresh() and recovers cleanly on retry
+    mode = 'auth_401_then_ok';
+    const authRes = await mgr.refreshQuota({ appId: 'antigravity', accountId: 'ag-net' });
+    assert.equal(tokenRefreshCalls, 1, '401 must trigger exactly one OAuth token refresh');
+    assert.equal(authRes.accounts[0].quotaState, 'synced');
+    assert.equal(authRes.accounts[0].lastError, null);
+
+    // 4. Switching account appends structured { at, action: 'switch' } while preserving normalized legacy entries
+    const switched = await mgr.switchAccount({ appId: 'antigravity', accountId: 'ag-net' });
+    assert.equal(switched.account.switchHistory.length, 3);
+    assert.equal(switched.account.switchHistory[0].action, 'switch');
+    assert.ok(Date.parse(switched.account.switchHistory[0].at) > 0);
+    assert.deepEqual(switched.account.switchHistory[1], { at: '2026-11-27T13:47:00.000Z', action: 'switch' });
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

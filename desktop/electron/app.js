@@ -16,7 +16,7 @@ const catalogState={phase:data.mainSite?'idle':'preview',data:null,error:''};
 
 const DEFAULT_PINNED_APPS=['codex','claude-code','claude-desktop','antigravity','grok','metamuse','cursor','copilot'];
 const DROPPED_APP_IDS=new Set(['trae','traework','trae-cn','traework-cn','codebuddy','codebuddy-cn','qoder','zed','zcode']);
-const PURE_WEB_CONTAINER_APPS=new Set(['gemini-web','grok','metamuse','manus']);
+const PURE_WEB_CONTAINER_APPS=new Set(['gemini-web','grok','manus']);
 const FIVE_HOUR_WINDOW_APPS=new Set(['antigravity','gemini-cli','codex','codex-desktop','codex-cli','chatgpt','claude-code','claude','claude-desktop']);
 const PINNED_STORAGE_KEY='dingtu-workbench-pinned-v2';
 let localStorageHandle;
@@ -143,7 +143,7 @@ async function copyDiagnostic(){const generation=authGeneration;const json=diagn
 function downloadDiagnostic(){const blob=new Blob([diagnosticJSON()],{type:'application/json;charset=utf-8'});const url=URL.createObjectURL(blob);const anchor=document.createElement('a');anchor.href=url;anchor.download='dingtu-assistant-diagnostic.json';document.body.append(anchor);anchor.click();anchor.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);notify('已生成本地诊断文件，未上传数据。')}
 
 const interactions=globalThis.DingtuInteractions||{};
-const DESKTOP_CLIENT_VERSION='0.2.3';
+const DESKTOP_CLIENT_VERSION='0.2.4';
 const DISMISSED_ANN_KEY='dingtu-dismissed-announcement-v1';
 const DISMISSED_UPD_KEY='dingtu-dismissed-update-v1';
 let desktopAuthBusy=false;
@@ -791,6 +791,18 @@ function formatShortTime(iso){
   const pad=n=>String(n).padStart(2,'0');
   return `${d.getFullYear()}/${pad(d.getMonth()+1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
+function renderSwitchHistoryPopoverHtml(switchHistory){
+  const raw=Array.isArray(switchHistory)?switchHistory.slice(0,5):[];
+  const rows=raw.map(item=>{
+    const at=typeof item==='string'?item:(item&&typeof item==='object'?item.at:'');
+    const act=typeof item==='string'?'switch':(item&&typeof item==='object'?item.action:'');
+    const formatted=formatShortTime(at);
+    if(!formatted)return '';
+    const label=act==='switch'?'切换激活':(act==='import'?'导入记录':(act==='refresh'?'额度刷新':(act||'切换激活')));
+    return `<div>${escapeHTML(formatted)} · ${escapeHTML(label)}</div>`;
+  }).filter(Boolean);
+  return `<div class="account-history-popover">${rows.length?rows.join(''):'<div>暂无历史切换记录</div>'}</div>`;
+}
 function allManagedAccounts(){
   return globalThis.NoyaDesktop||isMainSite?workbench.accounts:samplePreviewAccounts();
 }
@@ -1115,9 +1127,8 @@ function cockpitOverviewPage(){
     const timeLabel=acct.lastSwitchedAt?'切换时间':'刷新时间';
     const timeValue=formatShortTime(acct.lastSwitchedAt||acct.lastCheckedAt||acct.updatedAt);
     const histOpen=Boolean(state.expandedSwitchHistory?.[histKey]);
-    const histItems=Array.isArray(acct.switchHistory)?acct.switchHistory.slice(0,5):[];
     if(!timeValue)return '';
-    return `<button type="button" class="account-time-pill" data-action="toggle-switch-history" data-account-key="${escapeHTML(histKey)}" aria-expanded="${histOpen}">${svg('clock')}<span>${timeLabel}: ${escapeHTML(timeValue)}</span>${svg('chevron')}</button>${histOpen?`<div class="account-history-popover">${histItems.length?histItems.map(h=>`<div>${escapeHTML(formatShortTime(h.at))} · ${escapeHTML(h.action==='switch'?'切换激活':h.action||'操作')}</div>`).join(''):'<div>暂无历史切换记录</div>'}</div>`:''}`;
+    return `<button type="button" class="account-time-pill" data-action="toggle-switch-history" data-account-key="${escapeHTML(histKey)}" aria-expanded="${histOpen}">${svg('clock')}<span>${timeLabel}: ${escapeHTML(timeValue)}</span>${svg('chevron')}</button>${histOpen?renderSwitchHistoryPopoverHtml(acct.switchHistory):''}`;
   };
 
   const activeRefreshKey=`${selectedCommon.id}:${selActive?.id||''}`;
@@ -1579,7 +1590,6 @@ function appWorkspacePage(app){
           const groupPillsHtml=(acct.groups||acct.groupIds||[]).map(gid=>groupMap.get(gid)).filter(Boolean).map(g=>`<span class="account-tag-pill" style="border-color:${escapeHTML(g.color||'#3b82f6')};color:${escapeHTML(g.color||'#2563eb')};">${escapeHTML(g.name)}</span>`).join('');
           const tagsHtml=(acct.tags||[]).map(t=>`<span class="account-tag-pill">${escapeHTML(t)}</span>`).join('');
           const histOpen=Boolean(state.expandedSwitchHistory?.[acctKey]);
-          const histItems=Array.isArray(acct.switchHistory)?acct.switchHistory.slice(0,5):[];
           const isCardRefreshing=workbench.refreshingAccountKey===acctKey||workbench.refreshingAccountKey===app.id||workbench.refreshingAccountKey==='all';
           return `<article class="account-card ${acct.isActive?'active-account':''}" data-account-card="${escapeHTML(acct.id)}">
             <div class="account-card-title-row">
@@ -1594,7 +1604,7 @@ function appWorkspacePage(app){
             <div class="account-quota-panel">
               ${renderQuotaMiniGrid(acct,app.id)}
               ${timeValue?`<button type="button" class="account-time-pill" data-action="toggle-switch-history" data-account-key="${escapeHTML(acctKey)}" aria-expanded="${histOpen}">${svg('clock')}<span>${timeLabel}: ${escapeHTML(timeValue)}</span>${svg('chevron')}</button>`:''}
-              ${histOpen?`<div class="account-history-popover">${histItems.length?histItems.map(h=>`<div>${escapeHTML(formatShortTime(h.at))} · ${escapeHTML(h.action==='switch'?'切换激活':h.action||'操作')}</div>`).join(''):'<div>暂无历史切换记录</div>'}</div>`:''}
+              ${histOpen?renderSwitchHistoryPopoverHtml(acct.switchHistory):''}
             </div>
             <div class="account-card-divider"></div>
             <div class="card-icon-dock">
@@ -1669,7 +1679,7 @@ function appWorkspacePage(app){
       </div>
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
         ${quietChannelStatusPill()}
-        <span class="cockpit-version-pill">桌面版 v0.2.3</span>
+        <span class="cockpit-version-pill">桌面版 v0.2.4</span>
         <button type="button" class="plaza-pin-btn ${isPinned?'pinned':''}" data-toggle-pin="${escapeHTML(app.id)}">${isPinned?'✓ 已在常用':'+ 加入常用'}</button>
       </div>
     </div>
@@ -1891,7 +1901,7 @@ async function loadOverview(){
   }
   render();
 }
-function settingsInventory(){const row=(title,copy,value)=>'<div class="setting-row"><div><strong>'+title+'</strong><p>'+copy+'</p></div><span class="setting-value">'+value+'</span></div>';const summary=accountOverview.data;const ent=accountOverview.entitlement?.entitlement;const tv=resolveTrafficView(ent,summary);const traffic=tv.remaining!==null?`剩余 ${tv.primary}`:(tv.limit!==null?tv.primary:'未开通');const quota=summary?`${traffic} · ${summary.subscription.primaryIpQuota??'未提供'} 主出口 · ${summary.subscription.standbyIpQuota??'未提供'} 备用`:'点击上方刷新';const devices=escapeHTML(formatDevicesSummary(summary));const egress=summary?.egress?.binding==='server'?'服务端管理':'待接入';return '<section class="settings-section">'+groupHeading('套餐与设备','user','blue')+row('流量与到期','额度摘要、周期用量、重置日期与套餐到期时间',quota)+row('设备与客户端','已授权设备、在线客户端、套餐上限与撤销授权',devices)+'</section><section class="settings-section">'+groupHeading('网络与保护','shield','purple')+row('入口与重连','自动优选入口；网络恢复后重连，保持已绑定出口','已内置')+'<div class="setting-row"><div><strong>出口与备用策略</strong><p>独立 IP、备用池、故障切换与粘性由服务端统一控制</p></div><span class="setting-value">'+egress+'</span></div></section><section class="settings-section">'+groupHeading('应用与维护','grid','green')+row('应用接入','常用应用工作台与独立配置目录','连接页管理')+row('客户端版本','离线便携版本 · MIT 开源许可','v0.2.3')+row('日志与隐私','当前可导出本机脱敏诊断；不会上传账号凭据','本机诊断可用')+'</section>'}
+function settingsInventory(){const row=(title,copy,value)=>'<div class="setting-row"><div><strong>'+title+'</strong><p>'+copy+'</p></div><span class="setting-value">'+value+'</span></div>';const summary=accountOverview.data;const ent=accountOverview.entitlement?.entitlement;const tv=resolveTrafficView(ent,summary);const traffic=tv.remaining!==null?`剩余 ${tv.primary}`:(tv.limit!==null?tv.primary:'未开通');const quota=summary?`${traffic} · ${summary.subscription.primaryIpQuota??'未提供'} 主出口 · ${summary.subscription.standbyIpQuota??'未提供'} 备用`:'点击上方刷新';const devices=escapeHTML(formatDevicesSummary(summary));const egress=summary?.egress?.binding==='server'?'服务端管理':'待接入';return '<section class="settings-section">'+groupHeading('套餐与设备','user','blue')+row('流量与到期','额度摘要、周期用量、重置日期与套餐到期时间',quota)+row('设备与客户端','已授权设备、在线客户端、套餐上限与撤销授权',devices)+'</section><section class="settings-section">'+groupHeading('网络与保护','shield','purple')+row('入口与重连','自动优选入口；网络恢复后重连，保持已绑定出口','已内置')+'<div class="setting-row"><div><strong>出口与备用策略</strong><p>独立 IP、备用池、故障切换与粘性由服务端统一控制</p></div><span class="setting-value">'+egress+'</span></div></section><section class="settings-section">'+groupHeading('应用与维护','grid','green')+row('应用接入','常用应用工作台与独立配置目录','连接页管理')+row('客户端版本','离线便携版本 · MIT 开源许可','v0.2.4')+row('日志与隐私','当前可导出本机脱敏诊断；不会上传账号凭据','本机诊断可用')+'</section>'}
 function settingsPage(){
   if(!authState.user)return heading('我的','账号与设备设置。')+accountPanel();
   const isDesktop=Boolean(globalThis.NoyaDesktop);
@@ -1907,7 +1917,7 @@ function settingsPage(){
   const startupCopy=isDesktop?'偏好将保存在本机配置中（开机自启将在后续版本开放）。':'偏好可保存，原生客户端接入前不执行开机启动。';
   const autoConnectCopy=platform().mobile?'偏好可保存；原生权限与后台能力待接入。':(isDesktop?'偏好将保存在本机配置中（自动连接将在后续版本开放）。':'偏好可保存；当前不会自动建立真实连接。');
   const saveNoteCopy=storageAvailable?(isDesktop?'本机偏好已保存至客户端本地配置。':'偏好保存在此浏览器，刷新后保留。不会执行系统开机启动或自动连接。'):(isDesktop?'本地存储不可用，偏好仅临时生效。':'浏览器存储不可用，偏好仅临时生效。');
-  return heading('我的','定途账号、网络接入方式与本机偏好设置。')+accountPanel()+renderTelemetrySyncBar()+`<section class="settings-section" aria-label="连接与通道">${groupHeading('通道与出口','shield','purple')}${envRowHtml}${webEngineRowHtml}<div class="setting-row"><div><strong>优先使用后台托管加速通道</strong><p>启用后，启动支持的 AI 工具时自动选择更稳定的连接路径，无需手动配置。</p></div><button class="switch" role="switch" aria-checked="${accelChecked}" aria-label="优先使用后台托管加速通道" data-toggle-acceleration></button></div><button class="setting-help-row" data-page="egress"><span><strong>出口与备用节点详情</strong><small>查看当前分配的专属出口、身份绑定与备用池状态</small></span>${svg('arrow')}</button></section>`+overviewSection()+credentialPoolSection()+settingsInventory()+renderNotificationPreferencesSection()+`<section class="settings-section">${groupHeading('连接偏好','network','blue')}${platform().mobile?'':switchRow('startup','登录系统后启动',startupCopy)}${switchRow('autoConnect',platform().mobile?'打开助手后自动连接':'启动后自动连接',autoConnectCopy)}${switchRow('notify','连接异常时通知','暂停时仍记本机事件，但不新增未读提醒。')}</section><section class="settings-section">${groupHeading('外观','sun','purple')}<div class="setting-row"><div><strong>界面主题</strong><p>手机默认深色，Windows / Mac 默认浅色。</p></div><div class="theme-options" aria-label="界面主题"><button class="theme-option ${state.theme==='light'?'selected':''}" data-theme-choice="light" aria-pressed="${state.theme==='light'}">${svg('sun')}浅色</button><button class="theme-option ${state.theme==='dark'?'selected':''}" data-theme-choice="dark" aria-pressed="${state.theme==='dark'}">${svg('moon')}深色</button></div></div></section><section class="settings-section">${groupHeading('帮助与说明','help','green')}<button class="setting-help-row" data-page="tickets"><span><strong>工单支持</strong><small>提交故障工单（附带本机脱敏诊断）与查看运营回复</small></span>${svg('arrow')}</button><button class="setting-help-row" data-page="notifications"><span><strong>本机通知</strong><small>${localEvents.unreadCount()} 条未读，仅本页面的本地事件</small></span>${svg('arrow')}</button><button class="setting-help-row" data-page="help"><span><strong>帮助与故障排查</strong><small>开始使用、官方入口与常见问题</small></span>${svg('arrow')}</button><button class="setting-help-row" data-page="diagnostics"><span><strong>本机诊断</strong><small>脱敏 JSON 下载与复制，不上传</small></span>${svg('arrow')}</button><button class="setting-help-row" data-action="permission-help"><span><strong>系统网络权限</strong><small>${platform().label} 授权流程说明</small></span>${svg('arrow')}</button><button class="setting-help-row" data-action="replay-launch"><span><strong>重播开屏</strong><small>查看品牌字稿与开屏动画</small></span>${svg('arrow')}</button><div class="setting-row"><div><strong>关于定途客户端</strong><p>${isDesktop?'定途 AI 应用工作台 · MIT 开源底座（本机入口 127.0.0.1:17899）':'UI 交互原型，无真实网络客户端功能。'}</p></div><span class="setting-value">${isDesktop?'v0.2.3':'UI 原型'}</span></div></section><button class="text-button restore-preferences" data-action="reset-preferences">恢复本助手默认偏好</button><p class="settings-save-note" role="status">${saveNoteCopy}</p>`;
+  return heading('我的','定途账号、网络接入方式与本机偏好设置。')+accountPanel()+renderTelemetrySyncBar()+`<section class="settings-section" aria-label="连接与通道">${groupHeading('通道与出口','shield','purple')}${envRowHtml}${webEngineRowHtml}<div class="setting-row"><div><strong>优先使用后台托管加速通道</strong><p>启用后，启动支持的 AI 工具时自动选择更稳定的连接路径，无需手动配置。</p></div><button class="switch" role="switch" aria-checked="${accelChecked}" aria-label="优先使用后台托管加速通道" data-toggle-acceleration></button></div><button class="setting-help-row" data-page="egress"><span><strong>出口与备用节点详情</strong><small>查看当前分配的专属出口、身份绑定与备用池状态</small></span>${svg('arrow')}</button></section>`+overviewSection()+credentialPoolSection()+settingsInventory()+renderNotificationPreferencesSection()+`<section class="settings-section">${groupHeading('连接偏好','network','blue')}${platform().mobile?'':switchRow('startup','登录系统后启动',startupCopy)}${switchRow('autoConnect',platform().mobile?'打开助手后自动连接':'启动后自动连接',autoConnectCopy)}${switchRow('notify','连接异常时通知','暂停时仍记本机事件，但不新增未读提醒。')}</section><section class="settings-section">${groupHeading('外观','sun','purple')}<div class="setting-row"><div><strong>界面主题</strong><p>手机默认深色，Windows / Mac 默认浅色。</p></div><div class="theme-options" aria-label="界面主题"><button class="theme-option ${state.theme==='light'?'selected':''}" data-theme-choice="light" aria-pressed="${state.theme==='light'}">${svg('sun')}浅色</button><button class="theme-option ${state.theme==='dark'?'selected':''}" data-theme-choice="dark" aria-pressed="${state.theme==='dark'}">${svg('moon')}深色</button></div></div></section><section class="settings-section">${groupHeading('帮助与说明','help','green')}<button class="setting-help-row" data-page="tickets"><span><strong>工单支持</strong><small>提交故障工单（附带本机脱敏诊断）与查看运营回复</small></span>${svg('arrow')}</button><button class="setting-help-row" data-page="notifications"><span><strong>本机通知</strong><small>${localEvents.unreadCount()} 条未读，仅本页面的本地事件</small></span>${svg('arrow')}</button><button class="setting-help-row" data-page="help"><span><strong>帮助与故障排查</strong><small>开始使用、官方入口与常见问题</small></span>${svg('arrow')}</button><button class="setting-help-row" data-page="diagnostics"><span><strong>本机诊断</strong><small>脱敏 JSON 下载与复制，不上传</small></span>${svg('arrow')}</button><button class="setting-help-row" data-action="permission-help"><span><strong>系统网络权限</strong><small>${platform().label} 授权流程说明</small></span>${svg('arrow')}</button><button class="setting-help-row" data-action="replay-launch"><span><strong>重播开屏</strong><small>查看品牌字稿与开屏动画</small></span>${svg('arrow')}</button><div class="setting-row"><div><strong>关于定途客户端</strong><p>${isDesktop?'定途 AI 应用工作台 · MIT 开源底座（本机入口 127.0.0.1:17899）':'UI 交互原型，无真实网络客户端功能。'}</p></div><span class="setting-value">${isDesktop?'v0.2.4':'UI 原型'}</span></div></section><button class="text-button restore-preferences" data-action="reset-preferences">恢复本助手默认偏好</button><p class="settings-save-note" role="status">${saveNoteCopy}</p>`;
 }
 
 const TICKET_STATUS_META={
@@ -2361,7 +2371,7 @@ async function syncDesktopWorkbench(){
           const nowTs=Date.now();
           const needsQuota=workbench.accounts.some(a=>{
             if(!a.appId||PURE_WEB_CONTAINER_APPS.has(a.appId)||a.status==='banned'||a.status==='invalid')return false;
-            if((a.appId==='claude'||a.appId==='chatgpt')&&(!a.email||/已授权会话/.test(a.label||'')))return true;
+            if((a.appId==='claude'||a.appId==='chatgpt'||a.appId==='metamuse')&&((a.appId!=='metamuse'&&!a.email)||/已授权会话/.test(a.label||'')))return true;
             if(a.quotaState==='container_ready')return false;
             if(!Array.isArray(a.quotas)||!a.quotas.length)return true;
             if(a.quotas.some(q=>q?.resetAt&&Date.parse(q.resetAt)<=nowTs))return true;
@@ -2524,8 +2534,8 @@ async function quickLaunchApp(appId,overrideAlias=null,options={}){
     const createPayload={alias:instanceAlias,appId:adapterId,credentialSlotIds:[]};
     const silentRelay=silentMatchingRelayId(app.id);
     if(silentRelay)createPayload.relayId=silentRelay;
-    const created=await bridge.invoke('agent.create',createPayload);
-    if(!created?.ok&&created?.error?.code!=='PROFILE_ALIAS_CONFLICT')throw new Error(created?.error?.message||'实例配置创建失败。');
+    const ensured=await bridge.invoke('agent.ensure',createPayload);
+    if(!ensured?.ok)throw new Error(ensured?.error?.message||'实例配置准备失败。');
     let started=await bridge.invoke('agent.start',{instanceId:instanceAlias});
     if(!started?.ok&&started?.error?.code==='AGENT_ALREADY_RUNNING'){
       if(options?.restartIfRunning){
@@ -2598,7 +2608,7 @@ async function refreshQuotas(appId=null,accountId=null,{silent=false}={}){
     if(appId&&accountId){
       const target=accountsForApp(appId).find(a=>a.id===accountId);
       if(target?.quotaState==='synced')notify(`已更新 ${accountDisplayName(target)} 实时额度。`);
-      else if(target?.quotaState==='container_ready')notify('已核验独立容器会话状态（该应用暂无公开线上配额接口）。');
+      else if(target?.quotaState==='container_ready')notify(PURE_WEB_CONTAINER_APPS.has(appId)?'已核验独立容器会话状态（该应用暂无公开线上配额接口）。':'已核验独立容器会话状态（暂未获取到配额明细，可稍后重试刷新）。');
       else if(target?.lastError)notify(target.lastError);
       else notify('已核对账号凭据状态。');
     }else{
@@ -3270,11 +3280,21 @@ async function submitWorkbenchInstance(event){
     if(!inspection?.ok)throw new Error(inspection?.error?.message||'应用环境检测未完成。');
     if(inspection.value.status==='not-installed')throw new Error('本机尚未检测到该客户端安装，请先安装官方客户端或使用安全容器。');
     if(inspection.value.status==='unknown')throw new Error('暂时无法确认客户端可执行路径。');
+    const listed=await bridge.invoke('agent.list').catch(()=>null);
+    const existingProfile=Array.isArray(listed?.value?.profiles)
+      ? listed.value.profiles.find(p=>(p.profileId||p.id)===safeAlias)
+      : null;
+    if(existingProfile){
+      const sameApp=existingProfile.appId===adapterId;
+      throw new Error(sameApp
+        ? `实例名称「${safeAlias}」已存在，请更换其他名称或直接从下方实例列表启动。`
+        : `实例名称「${safeAlias}」已被其他应用（${existingProfile.appName||existingProfile.appId}）占用，请更换其他名称。`);
+    }
     const createPayload={alias:safeAlias,appId:adapterId,credentialSlotIds:[]};
     const silentRelay=silentMatchingRelayId(rawAppId);
     if(silentRelay)createPayload.relayId=silentRelay;
     const created=await bridge.invoke('agent.create',createPayload);
-    if(!created?.ok&&created?.error?.code!=='PROFILE_ALIAS_CONFLICT')throw new Error(created?.error?.message||'实例创建未完成。');
+    if(!created?.ok)throw new Error(created?.error?.message||'实例创建未完成。');
     const started=await bridge.invoke('agent.start',{instanceId:safeAlias});
     if(!started?.ok)throw new Error(started?.error?.message||'实例启动失败。');
     recordLocalEvent('agent_instance_started',{appId:rawAppId,simulated:false});

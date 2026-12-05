@@ -67,12 +67,20 @@ export function createAgentInstanceHost({
     }));
   }
 
-  function create(input = {}) {
+  function buildProfileFromInput(input = {}) {
     if (!input || typeof input !== 'object' || Object.keys(input).some(key => !allowedCreateKeys.has(key))) throw fail('PROFILE_INPUT_NOT_ALLOWED');
     const adapter = getBuiltInAgentAdapter(input.appId, platform);
     const args = { alias: input.alias, app: adapter, credentialSlotIds: input.credentialSlotIds, now };
     if (input.relayId !== undefined) args.relayId = input.relayId;
-    return profiles.create(buildAgentProfile(args));
+    return buildAgentProfile(args);
+  }
+
+  function create(input = {}) {
+    return profiles.create(buildProfileFromInput(input));
+  }
+
+  function ensure(input = {}) {
+    return profiles.ensure(buildProfileFromInput(input));
   }
 
   function list() {
@@ -218,5 +226,5 @@ export function createAgentInstanceHost({
     return profiles.remove(id);
   }
 
-  return Object.freeze({ adapters, create, list, status, inspect, start, stop, stopAllForApp, forceClearApp, remove });
+  return Object.freeze({ adapters, create, ensure, list, status, inspect, start, stop, stopAllForApp, forceClearApp, remove });
 }

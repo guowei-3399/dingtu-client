@@ -316,6 +316,7 @@ async function createWindow() {
           extraMeta: {
             cookieName: payload.cookieName || null,
             sessionCookie: payload.cookieValue || null,
+            ...(payload.viewerId ? { viewerId: payload.viewerId } : {}),
             ...(payload.cookieHeader ? { cookieHeader: payload.cookieHeader } : {}),
             ...(Array.isArray(payload.capturedCookies) && payload.capturedCookies.length ? { capturedCookies: payload.capturedCookies } : {}),
             ...(payload.localStorageSeed && typeof payload.localStorageSeed === 'object' ? { localStorageSeed: payload.localStorageSeed } : {}),

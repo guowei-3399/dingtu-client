@@ -11,10 +11,13 @@ import {
 } from './antigravity-credential-helper.mjs';
 import { discoverLocalAccounts } from './local-account-importers.mjs';
 import {
+  extractMetaMuseQuotas,
   fetchAntigravityQuota,
   fetchCopilotQuota,
   fetchGoogleUserInfo,
   httpRequestWithProxy,
+  normalizeMetaMuseViewerId,
+  probeMetaMuseWithFetch,
   refreshAntigravityToken,
   refreshClaudeCodeToken,
   refreshCodexToken,
@@ -48,7 +51,7 @@ export const SUPPORTED_WORKBENCH_APPS = Object.freeze([
 
 const supportedAppSet = new Set(SUPPORTED_WORKBENCH_APPS);
 const webContainerApps = new Set(['metamuse', 'manus', 'chatgpt', 'claude', 'gemini-web', 'grok']);
-const pureWebContainerApps = new Set(['metamuse', 'manus', 'gemini-web']);
+const pureWebContainerApps = new Set(['manus', 'gemini-web']);
 const aliasPattern = /^[a-z][a-z0-9_-]{0,31}$/;
 const MAX_ACCOUNTS_PER_APP = 64;
 const MAX_TOTP_ENTRIES = 100;
@@ -591,11 +594,34 @@ function projectAccount(record, activeId, groups = []) {
     tags: Array.isArray(record.tags) ? [...record.tags] : [],
     groups: matchedGroups,
     note: typeof record.note === 'string' ? record.note : '',
-    switchHistory: Array.isArray(record.switchHistory) ? [...record.switchHistory] : [],
+    switchHistory: Array.isArray(record.switchHistory)
+      ? record.switchHistory.map(normalizeSwitchHistoryEntry).filter(Boolean).slice(0, MAX_SWITCH_HISTORY)
+      : [],
     lastCheckedAt: record.lastCheckedAt || null,
     lastSwitchedAt: record.lastSwitchedAt || null,
     updatedAt: record.updatedAt || null,
   });
+}
+
+function normalizeSwitchHistoryEntry(entry) {
+  if (typeof entry === 'string') {
+    const at = entry.trim();
+    return at ? { at, action: 'switch' } : null;
+  }
+  if (entry && typeof entry === 'object') {
+    const at = typeof entry.at === 'string' ? entry.at.trim() : '';
+    if (!at) return null;
+    const action = typeof entry.action === 'string' && entry.action.trim() ? entry.action.trim().slice(0, 32) : 'switch';
+    return { at, action };
+  }
+  return null;
+}
+
+function isAntigravityAuthError(err) {
+  const status = Number(err?.status) || 0;
+  if (status === 401) return true;
+  if (err?.code === 'TOKEN_INVALID' || err?.code === 'AUTH_REQUIRED') return true;
+  return false;
 }
 
 function isTokenExpiringSoon(expiryIso, nowMs) {
@@ -844,20 +870,43 @@ export function createWorkbenchAccountManager({
 
   function upsertRecord(record) {
     ensureLoaded();
-    const idx = state.accounts.findIndex(item => item.appId === record.appId && item.id === record.id);
+    let idx = state.accounts.findIndex(item => item.appId === record.appId && item.id === record.id);
+    const incomingViewerId = record.appId === 'metamuse'
+      ? normalizeMetaMuseViewerId(record.extraMeta?.viewerId ?? record.extraMeta?.viewer_id)
+      : null;
+    if (idx < 0 && incomingViewerId) {
+      idx = state.accounts.findIndex(item => (
+        item.appId === 'metamuse'
+        && normalizeMetaMuseViewerId(item.extraMeta?.viewerId ?? item.extraMeta?.viewer_id) === incomingViewerId
+      ));
+    }
+    let resolvedId = record.id;
     if (idx >= 0) {
       const existing = state.accounts[idx];
+      resolvedId = existing.id;
       const nextEmail = record.email || existing.email || null;
-      const incomingLabel = record.label || existing.label;
-      const shouldPromoteEmailToLabel = Boolean(
-        nextEmail
-        && (!incomingLabel || /已授权会话|默认安全容器|^Claude(?:\s+Web)?\s*\(|^ChatGPT\s*\(/i.test(incomingLabel)),
-      );
+      const nextViewerId = incomingViewerId
+        || (record.appId === 'metamuse' ? normalizeMetaMuseViewerId(existing.extraMeta?.viewerId ?? existing.extraMeta?.viewer_id) : null);
+      const rawIncomingLabel = record.label || existing.label;
+      const isPlaceholderLabel = lbl => !lbl || /已授权会话|默认安全容器|^Claude(?:\s+Web)?\s*\(|^ChatGPT\s*\(|^Meta\s*Muse\s*\(/i.test(lbl);
+      const shouldPromoteEmailToLabel = Boolean(nextEmail && isPlaceholderLabel(rawIncomingLabel));
+      const shouldPromoteViewerLabel = Boolean(!nextEmail && record.appId === 'metamuse' && nextViewerId && isPlaceholderLabel(rawIncomingLabel));
+      const finalLabel = shouldPromoteEmailToLabel
+        ? nextEmail
+        : shouldPromoteViewerLabel
+          ? `Meta Muse · ID ${nextViewerId}`
+          : (isPlaceholderLabel(record.label) && !isPlaceholderLabel(existing.label) ? existing.label : rawIncomingLabel);
+      const mergedExtraMeta = {
+        ...(existing.extraMeta || {}),
+        ...(record.extraMeta || {}),
+        ...(nextViewerId ? { viewerId: nextViewerId } : {}),
+      };
       state.accounts[idx] = {
         ...existing,
         ...record,
+        id: resolvedId,
         email: nextEmail,
-        label: shouldPromoteEmailToLabel ? nextEmail : incomingLabel,
+        label: finalLabel,
         plan: record.plan || existing.plan || null,
         quotas: Array.isArray(record.quotas) && record.quotas.length
           ? record.quotas
@@ -865,14 +914,14 @@ export function createWorkbenchAccountManager({
         credits: record.credits !== undefined ? record.credits : existing.credits,
         quotaState: (Array.isArray(record.quotas) && record.quotas.length)
           ? 'synced'
-          : (existing.quotaState === 'synced' && Array.isArray(existing.quotas) && existing.quotas.length && record.quotaState === 'container_ready'
+          : (existing.quotaState === 'synced' && Array.isArray(existing.quotas) && existing.quotas.length && (record.quotaState === 'container_ready' || record.quotaState === 'local_detected')
             ? 'synced'
             : (record.quotaState || existing.quotaState)),
         tags: record.tags !== undefined ? record.tags : (existing.tags || []),
         note: record.note !== undefined ? record.note : (existing.note || ''),
         switchHistory: record.switchHistory !== undefined ? record.switchHistory : (existing.switchHistory || []),
         lastError: record.lastError !== undefined ? record.lastError : existing.lastError ?? null,
-        extraMeta: { ...(existing.extraMeta || {}), ...(record.extraMeta || {}) },
+        extraMeta: mergedExtraMeta,
         lastCheckedAt: record.lastCheckedAt || existing.lastCheckedAt,
         lastSwitchedAt: record.lastSwitchedAt || existing.lastSwitchedAt,
       };
@@ -881,22 +930,31 @@ export function createWorkbenchAccountManager({
       if (countForApp >= MAX_ACCOUNTS_PER_APP) {
         throw fail('ACCOUNT_LIMIT_REACHED', `单个应用最多托管 ${MAX_ACCOUNTS_PER_APP} 个账号。`);
       }
+      const nextExtraMeta = {
+        ...(record.extraMeta || {}),
+        ...(incomingViewerId ? { viewerId: incomingViewerId } : {}),
+      };
+      const isPlaceholderLabel = lbl => !lbl || /已授权会话|默认安全容器|^Meta\s*Muse\s*\(/i.test(lbl);
+      const finalLabel = (!record.email && record.appId === 'metamuse' && incomingViewerId && isPlaceholderLabel(record.label))
+        ? `Meta Muse · ID ${incomingViewerId}`
+        : record.label;
       state.accounts.push({
         tags: [],
         note: '',
         credits: [],
         switchHistory: [],
         lastError: null,
-        extraMeta: {},
         ...record,
+        label: finalLabel,
+        extraMeta: nextExtraMeta,
       });
     }
     if (!state.activeByApp[record.appId]) {
-      state.activeByApp[record.appId] = record.id;
+      state.activeByApp[record.appId] = resolvedId;
     }
     saveVault();
     return projectAccount(
-      state.accounts.find(item => item.appId === record.appId && item.id === record.id),
+      state.accounts.find(item => item.appId === record.appId && item.id === resolvedId),
       state.activeByApp[record.appId],
       state.groups,
     );
@@ -988,25 +1046,39 @@ export function createWorkbenchAccountManager({
     const id = assertAlias(alias);
     const ts = currentIso();
     const cleanEmail = email ? cleanText(email, 160) : null;
+    const cleanViewerId = normalizedApp === 'metamuse'
+      ? normalizeMetaMuseViewerId(extraMeta?.viewerId ?? extraMeta?.viewer_id)
+      : null;
     const rawLabel = cleanText(label, 80);
     const cleanLabel = (cleanEmail && (!rawLabel || /已授权会话|默认安全容器/i.test(rawLabel)))
       ? cleanEmail
-      : (rawLabel || cleanEmail || id);
+      : (!cleanEmail && cleanViewerId && (!rawLabel || /已授权会话|默认安全容器|^Meta\s*Muse\s*\(/i.test(rawLabel)))
+        ? `Meta Muse · ID ${cleanViewerId}`
+        : (rawLabel || cleanEmail || id);
     let resolvedQuotas = Array.isArray(quotas) ? quotas : [];
+    let resolvedPlan = plan ? cleanText(plan, 48) : null;
     if (!resolvedQuotas.length && usageData && typeof usageData === 'object') {
       if (normalizedApp === 'claude' || normalizedApp === 'claude-desktop' || normalizedApp === 'claude-code') {
         resolvedQuotas = extractAnthropicWindowQuotas(usageData, { includeModels: true });
       } else if (normalizedApp === 'chatgpt' || normalizedApp === 'codex' || normalizedApp === 'codex-desktop') {
         resolvedQuotas = extractWhamWindowQuotas(usageData, currentMs());
+      } else if (normalizedApp === 'metamuse') {
+        const parsedMuse = extractMetaMuseQuotas(usageData);
+        resolvedQuotas = parsedMuse.quotas;
+        if (!resolvedPlan && parsedMuse.plan) resolvedPlan = cleanText(parsedMuse.plan, 48);
       }
     }
-    const resolvedQuotaState = resolvedQuotas.length ? 'synced' : quotaState;
+    const resolvedQuotaState = resolvedQuotas.length
+      ? 'synced'
+      : (normalizedApp === 'metamuse' && quotaState === 'synced' ? 'container_ready' : quotaState);
+    const mergedExtra = extraMeta && typeof extraMeta === 'object' ? { ...extraMeta } : {};
+    if (cleanViewerId) mergedExtra.viewerId = cleanViewerId;
     return upsertRecord({
       id,
       appId: normalizedApp,
       label: cleanLabel,
       email: cleanEmail,
-      plan: plan ? cleanText(plan, 48) : null,
+      plan: resolvedPlan,
       source,
       status: 'ready',
       quotaState: resolvedQuotaState,
@@ -1020,7 +1092,7 @@ export function createWorkbenchAccountManager({
       tokenExpiry: tokenExpiry || null,
       projectId: projectId || null,
       snapshot: null,
-      extraMeta: extraMeta && typeof extraMeta === 'object' ? extraMeta : {},
+      extraMeta: mergedExtra,
       lastError: null,
       lastCheckedAt: resolvedQuotas.length ? ts : null,
       createdAt: ts,
@@ -2339,7 +2411,7 @@ export function createWorkbenchAccountManager({
     state.activeByApp.antigravity = target.id;
     target.lastSwitchedAt = ts;
     target.updatedAt = ts;
-    target.switchHistory = [ts, ...(Array.isArray(target.switchHistory) ? target.switchHistory : [])].slice(0, MAX_SWITCH_HISTORY);
+    target.switchHistory = [{ at: ts, action: 'switch' }, ...(Array.isArray(target.switchHistory) ? target.switchHistory : [])].slice(0, MAX_SWITCH_HISTORY);
     try {
       saveVault();
     } catch (err) {
@@ -3044,7 +3116,7 @@ export function createWorkbenchAccountManager({
     state.activeByApp[normalizedApp] = id;
     target.lastSwitchedAt = ts;
     target.updatedAt = ts;
-    target.switchHistory = [ts, ...(Array.isArray(target.switchHistory) ? target.switchHistory : [])].slice(0, MAX_SWITCH_HISTORY);
+    target.switchHistory = [{ at: ts, action: 'switch' }, ...(Array.isArray(target.switchHistory) ? target.switchHistory : [])].slice(0, MAX_SWITCH_HISTORY);
     try {
       saveVault();
     } catch (err) {
@@ -3113,29 +3185,49 @@ export function createWorkbenchAccountManager({
     const mode = environmentModeProvider() === 'own_network' ? 'own_network' : 'safe_tunnel';
     const proxyUrl = mode === 'safe_tunnel' ? proxyUrlProvider() : null;
 
-    // 2b. For Claude Web / ChatGPT Web isolated containers, probe persistent Chromium partition first (bypasses Cloudflare JA3 blocks and hydrates real email).
-    if ((record.appId === 'claude' || record.appId === 'chatgpt') && typeof webSessionProber === 'function' && (mode === 'own_network' || proxyUrl)) {
+    // 2b. For Claude Web / ChatGPT Web / Meta Muse isolated containers, probe persistent Chromium partition first (bypasses Cloudflare JA3 blocks and hydrates real identity + quotas).
+    if ((record.appId === 'claude' || record.appId === 'chatgpt' || record.appId === 'metamuse') && typeof webSessionProber === 'function' && (mode === 'own_network' || proxyUrl)) {
       const probed = await webSessionProber({ appId: record.appId, instanceId: record.id }).catch(() => null);
       if (probed) {
         if (probed.email) {
           record.email = cleanText(probed.email, 160);
-          if (!record.label || /已授权会话|默认安全容器|^Claude(?:\s+Web)?\s*\(|^ChatGPT\s*\(/i.test(record.label)) {
+          if (!record.label || /已授权会话|默认安全容器|^Claude(?:\s+Web)?\s*\(|^ChatGPT\s*\(|^Meta\s*Muse\s*\(/i.test(record.label)) {
             record.label = record.email;
           }
         }
+        const probedViewerId = record.appId === 'metamuse'
+          ? normalizeMetaMuseViewerId(probed.viewerId ?? probed.viewer_id)
+          : null;
+        if (probedViewerId) {
+          record.extraMeta = { ...(record.extraMeta || {}), viewerId: probedViewerId };
+          if (!record.email && (!record.label || /已授权会话|默认安全容器|^Meta\s*Muse\s*\(/i.test(record.label))) {
+            record.label = `Meta Muse · ID ${probedViewerId}`;
+          }
+        }
+        if (typeof probed.accessToken === 'string' && probed.accessToken.trim()) {
+          record.oauthToken = probed.accessToken.trim();
+        }
         if (probed.plan) record.plan = cleanText(probed.plan, 48);
-        if (probed.cookieValue) {
+        if (probed.cookieValue || probed.cookieHeader) {
           record.extraMeta = {
             ...(record.extraMeta || {}),
-            sessionCookie: probed.cookieValue,
+            ...(probed.cookieValue ? { sessionCookie: probed.cookieValue } : {}),
             ...(probed.cookieName ? { cookieName: probed.cookieName } : {}),
             ...(probed.cookieHeader ? { cookieHeader: probed.cookieHeader } : {}),
+            ...(Array.isArray(probed.capturedCookies) && probed.capturedCookies.length ? { capturedCookies: probed.capturedCookies } : {}),
           };
         }
         if (probed.usageData && typeof probed.usageData === 'object') {
-          const quotas = record.appId === 'claude'
-            ? extractAnthropicWindowQuotas(probed.usageData, { includeModels: true })
-            : extractWhamWindowQuotas(probed.usageData, currentMs());
+          let quotas = [];
+          if (record.appId === 'claude') {
+            quotas = extractAnthropicWindowQuotas(probed.usageData, { includeModels: true });
+          } else if (record.appId === 'chatgpt') {
+            quotas = extractWhamWindowQuotas(probed.usageData, currentMs());
+          } else if (record.appId === 'metamuse') {
+            const parsedMuse = extractMetaMuseQuotas(probed.usageData);
+            if (parsedMuse.plan) record.plan = cleanText(parsedMuse.plan, 48);
+            quotas = parsedMuse.quotas;
+          }
           if (quotas.length) {
             record.lastCheckedAt = ts;
             record.status = 'ready';
@@ -3145,7 +3237,7 @@ export function createWorkbenchAccountManager({
             return true;
           }
         }
-        if (probed.sessionVerified || probed.email) {
+        if (probed.sessionVerified || probed.email || probedViewerId) {
           record.lastCheckedAt = ts;
           record.status = 'ready';
           record.lastError = null;
@@ -3163,10 +3255,21 @@ export function createWorkbenchAccountManager({
       }
     }
 
-    const hasCredential = Boolean(record.oauthToken || record.refreshToken || record.extraMeta?.sessionCookie);
+    const hasCredential = Boolean(
+      record.oauthToken
+      || record.refreshToken
+      || record.extraMeta?.sessionCookie
+      || record.extraMeta?.cookieHeader
+      || (Array.isArray(record.extraMeta?.capturedCookies) && record.extraMeta.capturedCookies.length),
+    );
 
     if (!hasCredential) {
       record.lastCheckedAt = ts;
+      if (record.appId === 'metamuse') {
+        record.quotaState = 'container_ready';
+        record.lastError = null;
+        return false;
+      }
       record.quotaState = 'session_only';
       record.lastError = '本机暂未检测到有效登录凭据，请先添加账号或重新导入本机凭据';
       return false;
@@ -3179,6 +3282,64 @@ export function createWorkbenchAccountManager({
     }
 
     try {
+      if (record.appId === 'metamuse') {
+        const storedCookieHeader = record.extraMeta?.cookieHeader
+          || (Array.isArray(record.extraMeta?.capturedCookies) && record.extraMeta.capturedCookies.length
+            ? record.extraMeta.capturedCookies.filter(c => c?.name && c?.value).map(c => `${c.name}=${c.value}`).join('; ')
+            : (record.extraMeta?.sessionCookie
+              ? `${record.extraMeta?.cookieName || 'session'}=${record.extraMeta.sessionCookie}`
+              : null));
+        const museRes = await probeMetaMuseWithFetch({
+          fetchFn: async (url, init = {}) => httpRequestWithProxy({
+            url,
+            method: init.method || 'GET',
+            headers: init.headers || {},
+            ...(init.body !== undefined ? { body: init.body } : {}),
+            proxyUrl,
+            fetchImpl,
+          }),
+          cookieHeader: storedCookieHeader,
+          accessToken: record.oauthToken || null,
+        });
+        record.lastCheckedAt = ts;
+        if (museRes.unauthenticated) {
+          return applyQuotaFailureToRecord(record, {
+            appLabel: 'Meta Muse',
+            status: museRes.status || 401,
+            data: null,
+            defaultMessage: 'Meta Muse 会话已过期，请重新打开内置容器登录',
+          });
+        }
+        if (museRes.viewerId) {
+          record.extraMeta = { ...(record.extraMeta || {}), viewerId: museRes.viewerId };
+          if (!record.email && (!record.label || /已授权会话|默认安全容器|^Meta\s*Muse\s*\(/i.test(record.label))) {
+            record.label = `Meta Muse · ID ${museRes.viewerId}`;
+          }
+        }
+        if (museRes.accessToken) record.oauthToken = museRes.accessToken;
+        if (museRes.plan) record.plan = cleanText(museRes.plan, 48);
+        if (museRes.quotas.length) {
+          record.status = 'ready';
+          record.quotas = museRes.quotas;
+          record.quotaState = 'synced';
+          record.lastError = null;
+          return true;
+        }
+        if (museRes.sessionVerified) {
+          record.status = 'ready';
+          record.lastError = null;
+          if (!Array.isArray(record.quotas) || !record.quotas.length) {
+            record.quotaState = 'container_ready';
+          }
+          return true;
+        }
+        if (!Array.isArray(record.quotas) || !record.quotas.length) {
+          record.quotaState = 'container_ready';
+        }
+        record.lastError = null;
+        return false;
+      }
+
       if (record.appId === 'antigravity' || record.appId === 'gemini-cli') {
         const isGeminiCli = record.appId === 'gemini-cli';
         const doRefresh = () => isGeminiCli
@@ -3204,7 +3365,9 @@ export function createWorkbenchAccountManager({
         try {
           qRes = await fetchAntigravityQuota({ accessToken, proxyUrl, fetchImpl, nowMs: currentMs() });
         } catch (err) {
-          if (record.refreshToken) {
+          // Only refresh OAuth token and retry on explicit 401 / auth failures; never trigger a second
+          // full endpoint scan on network timeouts, 403 forbidden, 429 rate-limit, or 5xx errors.
+          if (record.refreshToken && isAntigravityAuthError(err)) {
             const refreshed = await doRefresh();
             accessToken = refreshed.accessToken;
             record.oauthToken = refreshed.accessToken;

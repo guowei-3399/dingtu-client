@@ -429,9 +429,10 @@ export function createInAppAuthBrowser({
         let profile = null;
         if (onTargetHost && typeof win.webContents?.executeJavaScript === 'function') {
           try {
+            const probeTimeoutMs = appId === 'metamuse' ? 4500 : 1800;
             profile = await Promise.race([
               win.webContents.executeJavaScript(buildWebSessionProfileScript(appId), true),
-              new Promise(r => setTimeout(() => r(null), 1800)),
+              new Promise(r => setTimeout(() => r(null), probeTimeoutMs)),
             ]);
           } catch {}
         }
@@ -467,13 +468,15 @@ export function createInAppAuthBrowser({
           : null;
         const capturedCookies = Array.isArray(detected.capturedCookies) ? detected.capturedCookies : [];
         const resolvedAccessToken = detected.accessToken || safeProfile?.accessToken || null;
+        const resolvedViewerId = detected.viewerId || safeProfile?.viewerId || null;
         await onCaptured?.({
           cookieName: detected.cookieName,
           cookieValue: detected.cookieValue,
           accessToken: resolvedAccessToken,
           refreshToken: safeProfile?.refreshToken || null,
           email: detected.email || safeProfile?.email || null,
-          label: detected.email || safeProfile?.email || (safeProfile?.name ? `${appId} · ${safeProfile.name}` : detected.label),
+          viewerId: resolvedViewerId,
+          label: detected.email || safeProfile?.email || detected.label,
           plan: safeProfile?.plan || null,
           usageData: safeProfile?.usageData || null,
           capturedCookies,
@@ -481,6 +484,7 @@ export function createInAppAuthBrowser({
           authSource: detected.authSource || 'cookie',
           extraMeta: {
             cookieHeader: detected.cookieHeader,
+            ...(resolvedViewerId ? { viewerId: resolvedViewerId } : {}),
             ...(capturedCookies.length ? { capturedCookies } : {}),
             ...(localStorageSeed ? { localStorageSeed } : {}),
             authSource: detected.authSource || 'cookie',

@@ -19,7 +19,7 @@ const operations = new Set([
   'auth.status', 'auth.login', 'auth.cancel', 'auth.logout',
   'read',
   'proxy.status', 'proxy.start', 'proxy.stop', 'proxy.environment', 'proxy.mode.set',
-  'agent.adapters', 'agent.list', 'agent.inspect', 'agent.create', 'agent.start', 'agent.stop', 'agent.remove', 'agent.closeApp', 'agent.isRunning',
+  'agent.adapters', 'agent.list', 'agent.inspect', 'agent.create', 'agent.ensure', 'agent.start', 'agent.stop', 'agent.remove', 'agent.closeApp', 'agent.isRunning',
   'accounts.list', 'accounts.importLocal', 'accounts.add', 'accounts.switch', 'accounts.refreshQuota', 'accounts.remove', 'accounts.detectAll',
   'accounts.oauthStart', 'accounts.oauthStatus', 'accounts.oauthCopyUrl', 'accounts.oauthCaptureNow', 'accounts.oauthFocusWindow', 'accounts.oauthSubmitCallback', 'accounts.oauthCancel',
   'accounts.importToken', 'accounts.importJson', 'accounts.exportJson',
@@ -82,7 +82,7 @@ function validRequest(value) {
     : value.operation === 'proxy.mode.set' ? ['operation', 'mode']
     : value.operation === 'agent.inspect' || value.operation === 'agent.closeApp' || value.operation === 'agent.isRunning' ? ['operation', 'appId']
     : value.operation === 'agent.start' || value.operation === 'agent.stop' || value.operation === 'agent.remove' ? ['operation', 'instanceId']
-    : value.operation === 'agent.create' ? ['operation', 'alias', 'appId', 'credentialSlotIds', 'relayId']
+    : value.operation === 'agent.create' || value.operation === 'agent.ensure' ? ['operation', 'alias', 'appId', 'credentialSlotIds', 'relayId']
     : value.operation === 'accounts.list' ? ['operation', 'appId']
     : value.operation === 'accounts.importLocal' ? ['operation', 'appId', 'alias', 'all', 'silent']
     : value.operation === 'accounts.add' ? ['operation', 'appId', 'alias', 'label', 'email', 'plan', 'source']
@@ -163,7 +163,7 @@ function validRequest(value) {
     if (typeof value.instanceId !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(value.instanceId)) throw fail('IPC_MESSAGE_INVALID', '应用实例名称无效。');
     return { operation: value.operation, instanceId: value.instanceId };
   }
-  if (value.operation === 'agent.create') {
+  if (value.operation === 'agent.create' || value.operation === 'agent.ensure') {
     if (typeof value.alias !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(value.alias) || typeof value.appId !== 'string' || !/^[a-z0-9-]{1,64}$/.test(value.appId)
       || (value.credentialSlotIds !== undefined && (!Array.isArray(value.credentialSlotIds) || value.credentialSlotIds.length > 32 || !value.credentialSlotIds.every(item => typeof item === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(item))))
       || (value.relayId !== undefined && value.relayId !== null && (typeof value.relayId !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(value.relayId)))) throw fail('IPC_MESSAGE_INVALID', '应用实例参数无效。');
@@ -1021,6 +1021,37 @@ export function registerDesktopIpc({ ipcMain, getWindow, portalUrl, portalBaseUr
         const createInput = { alias: request.alias, appId: request.appId, credentialSlotIds: request.credentialSlotIds };
         if (request.relayId !== undefined) createInput.relayId = request.relayId;
         value = projectAgentRecord(await agent.create(createInput));
+      } else if (request.operation === 'agent.ensure') {
+        const agent = agents || host.agent;
+        if (!agent || (typeof agent.ensure !== 'function' && typeof agent.create !== 'function')) {
+          return safeError('AGENT_CONTROL_UNAVAILABLE', '应用实例控制暂不可用。');
+        }
+        const existingProfiles = typeof agent.list === 'function' ? await agent.list() : [];
+        const existing = Array.isArray(existingProfiles)
+          ? existingProfiles.find(item => (item.id || item.profileId) === request.alias)
+          : null;
+        if (existing && existing.appId && existing.appId !== request.appId) {
+          throw fail('PROFILE_ALIAS_CONFLICT', '应用实例名称已被其他应用占用。');
+        }
+        if (!existing && concurrency) {
+          const tier = await concurrency.resolveTier();
+          concurrency.assertAgentCreateAllowed({
+            tier,
+            existingProfiles: Array.isArray(existingProfiles) ? existingProfiles : [],
+            appId: request.appId,
+            alias: request.alias,
+          });
+        }
+        await ensureAccountScopeHydrated();
+        const createInput = { alias: request.alias, appId: request.appId, credentialSlotIds: request.credentialSlotIds };
+        if (request.relayId !== undefined) createInput.relayId = request.relayId;
+        if (typeof agent.ensure === 'function') {
+          value = projectAgentRecord(await agent.ensure(createInput));
+        } else if (existing) {
+          value = projectAgentRecord(existing);
+        } else {
+          value = projectAgentRecord(await agent.create(createInput));
+        }
       } else if (request.operation === 'agent.start') {
         const agent = agents || host.agent;
         if (!agent || typeof agent.start !== 'function') return safeError('AGENT_CONTROL_UNAVAILABLE', '应用实例控制暂不可用。');
@@ -1304,7 +1335,7 @@ export function registerDesktopIpc({ ipcMain, getWindow, portalUrl, portalBaseUr
         else if (op === 'auth.logout') mapped = { category: 'auth', stage: 'logout' };
         else if (op === 'proxy.mode.set') mapped = { category: 'tunnel', stage: 'core_start' };
         else if (op === 'proxy.start') mapped = { category: 'tunnel', stage: 'core_start' };
-        else if (op === 'browser.open' || op === 'agent.create' || op === 'agent.start' || op === 'agent.stop' || op === 'agent.closeApp') {
+        else if (op === 'browser.open' || op === 'agent.create' || op === 'agent.ensure' || op === 'agent.start' || op === 'agent.stop' || op === 'agent.closeApp') {
           mapped = { category: 'workbench', stage: 'workbench_launch' };
         } else if (op === 'accounts.switch' || op === 'accounts.oauthStart' || op === 'accounts.oauthSubmitCallback' || op === 'accounts.importToken' || op === 'accounts.refreshQuota') {
           mapped = { category: 'account_switch', stage: 'account_switch' };
@@ -1314,7 +1345,8 @@ export function registerDesktopIpc({ ipcMain, getWindow, portalUrl, portalBaseUr
           mapped = { category: 'diagnostic', stage: null };
         }
         if (mapped) {
-          const isWarn = ['AUTHORIZATION_CANCELLED', 'PROXY_START_CANCELLED', 'PERSONAL_SINGLE_OPEN_LIMIT', 'LOCAL_INSTANCE_LIMIT_REACHED', 'PERSONAL_MULTI_LOGIN_FORBIDDEN'].includes(code);
+          const isWarn = ['AUTHORIZATION_CANCELLED', 'PROXY_START_CANCELLED', 'PERSONAL_SINGLE_OPEN_LIMIT', 'LOCAL_INSTANCE_LIMIT_REACHED', 'PERSONAL_MULTI_LOGIN_FORBIDDEN'].includes(code)
+            || (op === 'agent.create' && code === 'PROFILE_ALIAS_CONFLICT');
           try {
             telemetry.recordEvent({
               category: mapped.category,
@@ -1331,7 +1363,7 @@ export function registerDesktopIpc({ ipcMain, getWindow, portalUrl, portalBaseUr
           } catch {}
         }
       }
-      const messages = { PORTAL_OPEN_FAILED:'无法在系统浏览器中打开官网页面，请检查默认浏览器设置。', DEVICE_REVOKED:'当前设备授权已被撤销，请重新登录。', DEVICE_MISMATCH:'设备身份校验失败，请重新登录。', TRAFFIC_QUOTA_EXHAUSTED:'当前周期流量额度已耗尽，请充值或购买加量包后重试。', NOT_FOUND:'目标资源不存在或无权访问。', LAUNCH_FAILED:'应用进程未能启动，请确认客户端已正确安装。', AGENT_START_FAILED:'应用实例未能启动，请检查客户端安装状态后重试。', AGENT_STOP_FAILED:'应用旧进程停止未完成，请稍后重试。', AGENT_STOP_UNAVAILABLE:'应用旧进程句柄已失效，请稍后重试。', EPERM:'系统权限阻止了直接启动该应用（如商店版受保护目录），请重新检测后通过受控方式启动。', EACCES:'当前权限不足，无法访问目标应用可执行文件。', ENOENT:'未在本机找到目标应用可执行文件，请检查安装路径。', TEMPLATE_INVALID:'应用启动模板无效，请刷新应用目录后重试。', PROXY_DNS_ERROR:'sing-box DNS 初始化失败，请检查网络设置后重试。', PROXY_ACCESS_DENIED:'本地代理启动权限不足，请检查系统权限后重试。', PROXY_ROUTE_ERROR:'本地代理路由初始化失败，请检查本机网络后重试。', PROXY_SPAWN_ERROR:'无法拉起内置 sing-box 内核进程，请检查安全软件拦截或重新下载安装。', PROXY_LISTEN_TIMEOUT:'sing-box 启动超时，未能监听 127.0.0.1:17899，请重试。', PROXY_FRONTEND_EXITED:'本机代理内核意外退出，请重新连接或查看连接诊断。', PROXY_START_PENDING:'本机代理正在初始化，请稍候。', INTERNAL_ERROR:'运营端服务暂遇内部错误，请稍后重试。', VALIDATION_ERROR:'请求参数不符合服务契约，请刷新后重试。', AUTH_UNAVAILABLE:'主站认证服务暂时不可用，请稍后重试。', TELEMETRY_PRIVACY_VIOLATION:'遥测上报包含敏感字段，已被拒绝。', TICKET_NOT_FOUND:'工单不存在或无权查看。', TICKET_STATE_CONFLICT:'当前工单状态不允许执行该操作。', CONFIG_AUTHORIZATION_INVALID:'本次连接授权已失效，请重新连接。', SUBSCRIPTION_DISABLED:'当前权益暂不可用，请联系运营。', PRODUCTION_LEASE_UNAVAILABLE:'生产连接暂未就绪，请稍后重试。', PROXY_START_CANCELLED:'已取消本地连接。', REQUEST_FAILED:'主站暂时无法完成请求，请检查运营端接口和 request_id。', FORBIDDEN:'当前设备没有执行此操作的权限。', INSUFFICIENT_SCOPE:'当前设备授权范围不足，请重新授权。', RATE_LIMITED:'请求过于频繁，请稍后重试。', UPSTREAM_UNAVAILABLE:'生产端服务暂时不可用，请稍后重试。', CONTRACT_MISMATCH:'生产端返回格式与契约不一致。', PRODUCTION_MAPPING_NOT_READY:'生产绑定尚未准备完成，请联系运营确认。', BRIDGE_UNAVAILABLE:'生产端连接桥暂时不可用，请稍后重试。', ACCOUNT_DISABLED:'账号尚未开通、已到期或已停用，请联系运营确认权益。', DEVICE_LIMIT_REACHED:'已达到套餐设备上限，请先管理已有设备。', DEVICE_LIMIT_NOT_CONFIGURED:'账号设备额度尚未配置，请联系运营确认。', IDENTITY_UNAVAILABLE:'当前没有可用连接身份，请联系运营确认。', SESSION_INVALID:'设备会话已失效，请重新授权。', REFRESH_REPLAY:'设备会话已撤销，请重新授权。', AUTHORIZATION_CODE_INVALID:'授权码无效或已过期，请重新发起授权。', AUTHORIZATION_TIMEOUT:'等待浏览器授权超时，请重新发起。', AUTHORIZATION_DENIED:'已取消浏览器授权。', BROWSER_UNAVAILABLE:'隔离浏览器暂不可用。', BROWSER_OPEN_FAILED:'隔离浏览器打开失败，请检查连接。', BROWSER_LOAD_FAILED:'容器加载失败，请检查网络环境或目标站点。', BROWSER_PROXY_FAILED:'容器代理准备失败，请先重新连接定途。', RELAY_NOT_AVAILABLE:'所选定途自有中转站暂不可用，请先同步运营端中转站目录。', PERSONAL_MULTI_LOGIN_FORBIDDEN:'个人版限制为单终端唯一连接，本机已开放多账号分区。', PERSONAL_SINGLE_OPEN_LIMIT:'个人版限制为单终端唯一连接，本机已开放多应用并行。', LOCAL_INSTANCE_LIMIT_REACHED:'本机同时运行的应用与容器已达上限（16 个），请先关闭部分实例后重试。', AGENT_ACTIVE:'应用实例仍在运行，请先停止后再移除。', ACCOUNT_NOT_FOUND:'目标应用账号不存在。', LOCAL_ACCOUNT_NOT_FOUND:'未在本机检测到该应用的已登录配置，可先打开应用登录或添加账号槽位。', ACCOUNT_LIMIT_REACHED:'单个应用最多支持 64 个托管账号。', ACCOUNT_SWITCH_FAILED:'切换本机应用凭据失败，请确认目标应用已关闭且该账号凭据与目标邮箱一致（如异常请重新导入或重新授权）。', ACCOUNT_APP_UNSUPPORTED:'暂不支持该应用标识。', ACCOUNT_ALIAS_INVALID:'账号标识只能使用小写字母、数字、下划线或短横线。', OAUTH_FLOW_UNSUPPORTED:'该应用暂不支持网页 OAuth，请使用 Token 或本机导入。', OAUTH_FLOW_NOT_FOUND:'授权会话不存在或已结束。', OAUTH_TOKEN_EXCHANGE_FAILED:'OAuth 授权兑换或 Refresh Token 刷新失败，请检查网络与令牌有效性。', TOKEN_INVALID:'请输入有效的账号 Token 或 Refresh Token。', JSON_IMPORT_INVALID:'JSON 导入数据无效或格式不受支持。', CREDENTIAL_WRITE_FAILED:'写入系统凭据管理器失败，请确认权限后重试。', ANTIGRAVITY_CREDENTIAL_TOO_LARGE:'Antigravity 凭据体积超出 Windows 凭据管理器上限（2560 字节）。', TOTP_SECRET_INVALID:'2FA 秘钥无效，请输入 Base32 秘钥或 otpauth:// 链接。', PROXY_CONNECT_FAILED:'安全通道上游握手未完成，请确认连接已开启。', QUOTA_FETCH_FAILED:'上游配额查询未成功，请稍后刷新重试。', AUTH_FAILED:'桌面登录未完成，请重新点击浏览器登录。', CALLBACK_LISTEN_FAILED:'本机授权接收器无法启动，请关闭重复运行的定途后重试。', BROWSER_URL_NOT_ALLOWED:'该浏览器地址不被允许。', AUTH_REQUIRED: '请先完成桌面登录。', AUTH_IN_PROGRESS: '登录已经在进行中。', AUTH_BROWSER_OPEN_FAILED: '无法打开内置授权浏览器。', AUTHORIZATION_CANCELLED: '已取消登录。', SECURE_STORE_UNAVAILABLE: '本机安全存储不可用。', SECURE_STORE_OPERATION_FAILED: '本机安全存储读写失败，请检查系统密钥库状态后重试。', READ_NOT_ALLOWED: '读取类型不在允许范围内。', INVALID_RESPONSE: '服务返回的数据格式无效。', REQUEST_TIMEOUT: '服务响应超时。', NETWORK_ERROR: '暂时无法连接主站。', PROXY_CONTROL_UNAVAILABLE: '本地代理控制暂不可用。', PROXY_CONTROL_FAILED: '本地代理状态无效。', PROXY_CONFIG_UNAVAILABLE: '服务端隧道配置暂不可用。', PROXY_CONFIG_INVALID: '服务端隧道配置无效。', PROXY_CONFIG_WRITE_FAILED: '本地隧道配置无法安全写入。', PROXY_BINARY_UNAVAILABLE: '缺少定途内置的 sing-box 内核，请重新检查运行环境。', PROXY_PORT_IN_USE: '本机 17899 端口已被占用，请关闭占用端口的应用后重试。', PROXY_START_FAILED: '本机代理启动失败。', PROXY_ALREADY_RUNNING: '本机代理已经在运行。', AGENT_CONTROL_FAILED: '应用实例状态无效。', AGENT_ALREADY_RUNNING: '应用实例已经在运行。', AGENT_INSTANCE_NOT_FOUND: '应用实例不存在。', LOCAL_PROXY_NOT_READY: '本机 17899 代理尚未就绪。', PROFILE_ALIAS_CONFLICT: '应用实例名称已经存在。', PROFILE_INPUT_NOT_ALLOWED: '应用实例参数无效。', DESKTOP_OPERATION_FAILED: '桌面操作未完成。' };
+      const messages = { PORTAL_OPEN_FAILED:'无法在系统浏览器中打开官网页面，请检查默认浏览器设置。', DEVICE_REVOKED:'当前设备授权已被撤销，请重新登录。', DEVICE_MISMATCH:'设备身份校验失败，请重新登录。', TRAFFIC_QUOTA_EXHAUSTED:'当前周期流量额度已耗尽，请充值或购买加量包后重试。', NOT_FOUND:'目标资源不存在或无权访问。', LAUNCH_FAILED:'应用进程未能启动，请确认客户端已正确安装。', AGENT_START_FAILED:'应用实例未能启动，请检查客户端安装状态后重试。', AGENT_STOP_FAILED:'应用旧进程停止未完成，请稍后重试。', AGENT_STOP_UNAVAILABLE:'应用旧进程句柄已失效，请稍后重试。', EPERM:'系统权限阻止了直接启动该应用（如商店版受保护目录），请重新检测后通过受控方式启动。', EACCES:'当前权限不足，无法访问目标应用可执行文件。', ENOENT:'未在本机找到目标应用可执行文件，请检查安装路径。', TEMPLATE_INVALID:'应用启动模板无效，请刷新应用目录后重试。', PROXY_DNS_ERROR:'sing-box DNS 初始化失败，请检查网络设置后重试。', PROXY_ACCESS_DENIED:'本地代理启动权限不足，请检查系统权限后重试。', PROXY_ROUTE_ERROR:'本地代理路由初始化失败，请检查本机网络后重试。', PROXY_SPAWN_ERROR:'无法拉起内置 sing-box 内核进程，请检查安全软件拦截或重新下载安装。', PROXY_LISTEN_TIMEOUT:'sing-box 启动超时，未能监听 127.0.0.1:17899，请重试。', PROXY_FRONTEND_EXITED:'本机代理内核意外退出，请重新连接或查看连接诊断。', PROXY_START_PENDING:'本机代理正在初始化，请稍候。', INTERNAL_ERROR:'运营端服务暂遇内部错误，请稍后重试。', VALIDATION_ERROR:'请求参数不符合服务契约，请刷新后重试。', AUTH_UNAVAILABLE:'主站认证服务暂时不可用，请稍后重试。', TELEMETRY_PRIVACY_VIOLATION:'遥测上报包含敏感字段，已被拒绝。', TICKET_NOT_FOUND:'工单不存在或无权查看。', TICKET_STATE_CONFLICT:'当前工单状态不允许执行该操作。', CONFIG_AUTHORIZATION_INVALID:'本次连接授权已失效，请重新连接。', SUBSCRIPTION_DISABLED:'当前权益暂不可用，请联系运营。', PRODUCTION_LEASE_UNAVAILABLE:'生产连接暂未就绪，请稍后重试。', PROXY_START_CANCELLED:'已取消本地连接。', REQUEST_FAILED:'主站暂时无法完成请求，请检查运营端接口和 request_id。', FORBIDDEN:'当前设备没有执行此操作的权限。', INSUFFICIENT_SCOPE:'当前设备授权范围不足，请重新授权。', RATE_LIMITED:'请求过于频繁，请稍后重试。', UPSTREAM_UNAVAILABLE:'生产端服务暂时不可用，请稍后重试。', CONTRACT_MISMATCH:'生产端返回格式与契约不一致。', PRODUCTION_MAPPING_NOT_READY:'生产绑定尚未准备完成，请联系运营确认。', BRIDGE_UNAVAILABLE:'生产端连接桥暂时不可用，请稍后重试。', ACCOUNT_DISABLED:'账号尚未开通、已到期或已停用，请联系运营确认权益。', DEVICE_LIMIT_REACHED:'已达到套餐设备上限，请先管理已有设备。', DEVICE_LIMIT_NOT_CONFIGURED:'账号设备额度尚未配置，请联系运营确认。', IDENTITY_UNAVAILABLE:'当前没有可用连接身份，请联系运营确认。', SESSION_INVALID:'设备会话已失效，请重新授权。', REFRESH_REPLAY:'设备会话已撤销，请重新授权。', AUTHORIZATION_CODE_INVALID:'授权码无效或已过期，请重新发起授权。', AUTHORIZATION_TIMEOUT:'等待浏览器授权超时，请重新发起。', AUTHORIZATION_DENIED:'已取消浏览器授权。', BROWSER_UNAVAILABLE:'隔离浏览器暂不可用。', BROWSER_OPEN_FAILED:'隔离浏览器打开失败，请检查连接。', BROWSER_LOAD_FAILED:'容器加载失败，请检查网络环境或目标站点。', BROWSER_PROXY_FAILED:'容器代理准备失败，请先重新连接定途。', RELAY_NOT_AVAILABLE:'所选定途自有中转站暂不可用，请先同步运营端中转站目录。', PERSONAL_MULTI_LOGIN_FORBIDDEN:'个人版限制为单终端唯一连接，本机已开放多账号分区。', PERSONAL_SINGLE_OPEN_LIMIT:'个人版限制为单终端唯一连接，本机已开放多应用并行。', LOCAL_INSTANCE_LIMIT_REACHED:'本机同时运行的应用与容器已达上限（16 个），请先关闭部分实例后重试。', AGENT_ACTIVE:'应用实例仍在运行，请先停止后再移除。', ACCOUNT_NOT_FOUND:'目标应用账号不存在。', LOCAL_ACCOUNT_NOT_FOUND:'未在本机检测到该应用的已登录配置，可先打开应用登录或添加账号槽位。', ACCOUNT_LIMIT_REACHED:'单个应用最多支持 64 个托管账号。', ACCOUNT_SWITCH_FAILED:'切换本机应用凭据失败，请确认目标应用已关闭且该账号凭据与目标邮箱一致（如异常请重新导入或重新授权）。', ACCOUNT_APP_UNSUPPORTED:'暂不支持该应用标识。', ACCOUNT_ALIAS_INVALID:'账号标识只能使用小写字母、数字、下划线或短横线。', OAUTH_FLOW_UNSUPPORTED:'该应用暂不支持网页 OAuth，请使用 Token 或本机导入。', OAUTH_FLOW_NOT_FOUND:'授权会话不存在或已结束。', OAUTH_TOKEN_EXCHANGE_FAILED:'OAuth 授权兑换或 Refresh Token 刷新失败，请检查网络与令牌有效性。', TOKEN_INVALID:'请输入有效的账号 Token 或 Refresh Token。', JSON_IMPORT_INVALID:'JSON 导入数据无效或格式不受支持。', CREDENTIAL_WRITE_FAILED:'写入系统凭据管理器失败，请确认权限后重试。', ANTIGRAVITY_CREDENTIAL_TOO_LARGE:'Antigravity 凭据体积超出 Windows 凭据管理器上限（2560 字节）。', TOTP_SECRET_INVALID:'2FA 秘钥无效，请输入 Base32 秘钥或 otpauth:// 链接。', PROXY_CONNECT_FAILED:'安全通道上游握手未完成，请确认连接已开启。', QUOTA_FETCH_FAILED:'上游配额查询未成功，请稍后刷新重试。', AUTH_FAILED:'桌面登录未完成，请重新点击浏览器登录。', CALLBACK_LISTEN_FAILED:'本机授权接收器无法启动，请关闭重复运行的定途后重试。', BROWSER_URL_NOT_ALLOWED:'该浏览器地址不被允许。', AUTH_REQUIRED: '请先完成桌面登录。', AUTH_IN_PROGRESS: '登录已经在进行中。', AUTH_BROWSER_OPEN_FAILED: '无法打开内置授权浏览器。', AUTHORIZATION_CANCELLED: '已取消登录。', SECURE_STORE_UNAVAILABLE: '本机安全存储不可用。', SECURE_STORE_OPERATION_FAILED: '本机安全存储读写失败，请检查系统密钥库状态后重试。', READ_NOT_ALLOWED: '读取类型不在允许范围内。', INVALID_RESPONSE: '服务返回的数据格式无效。', REQUEST_TIMEOUT: '服务响应超时。', NETWORK_ERROR: '暂时无法连接主站。', PROXY_CONTROL_UNAVAILABLE: '本地代理控制暂不可用。', PROXY_CONTROL_FAILED: '本地代理状态无效。', PROXY_CONFIG_UNAVAILABLE: '服务端隧道配置暂不可用。', PROXY_CONFIG_INVALID: '服务端隧道配置无效。', PROXY_CONFIG_WRITE_FAILED: '本地隧道配置无法安全写入。', PROXY_BINARY_UNAVAILABLE: '缺少定途内置的 sing-box 内核，请重新检查运行环境。', PROXY_PORT_IN_USE: '本机 17899 端口已被占用，请关闭占用端口的应用后重试。', PROXY_START_FAILED: '本机代理启动失败。', PROXY_ALREADY_RUNNING: '本机代理已经在运行。', AGENT_CONTROL_FAILED: '应用实例状态无效。', AGENT_ALREADY_RUNNING: '应用实例已经在运行。', AGENT_INSTANCE_NOT_FOUND: '应用实例不存在。', LOCAL_PROXY_NOT_READY: '本机 17899 代理尚未就绪。', PROFILE_ALIAS_CONFLICT: '应用实例名称已经存在，请更换其他名称或直接启动已有实例。', PROFILE_INPUT_NOT_ALLOWED: '应用实例参数无效。', DESKTOP_OPERATION_FAILED: '桌面操作未完成。' };
       return safeError(code, messages[code], status, error?.requestId, error?.details);
     }
   };

@@ -1141,3 +1141,103 @@ test('desktop-ipc validates and dispatches accounts.oauthCaptureNow and accounts
     assert.equal(res.error.code, 'IPC_MESSAGE_INVALID');
   }
 });
+
+test('desktop-ipc agent.ensure reuses same-app profile with zero error telemetry while blocking cross-app collisions and strict duplicate agent.create', async () => {
+  const h = harness();
+  const telemetryEvents = [];
+  const agents = createAgentInstanceHost({
+    platform: 'windows',
+    isAuthenticated: () => true,
+    isProxyReady: () => true,
+    launcher: {
+      plan: app => ({ appId: app.id, adapter: app.template.adapter, activation: 'restart-required', command: app.template.launch.argv[0] }),
+      launch: () => ({ pid: 88, kill: () => true, once() {} }),
+    },
+  });
+  registerDesktopIpc({
+    ...h,
+    portalUrl: 'https://noyapi.cn/assistant/',
+    agents,
+    telemetry: {
+      recordEvent: evt => telemetryEvents.push(evt),
+    },
+  });
+  const invoke = h.handlers.get(DESKTOP_CHANNEL);
+
+  // First & repeated normal launches via agent.ensure on antigravity-main & codex-desktop-main succeed with ZERO error telemetry
+  const e1 = await invoke(h.event(), { operation: 'agent.ensure', alias: 'antigravity-main', appId: 'antigravity', credentialSlotIds: [], relayId: 'relay-1' });
+  assert.equal(e1.ok, true);
+  assert.equal(e1.value.profileId, 'antigravity-main');
+  assert.equal(e1.value.relayId, 'relay-1');
+
+  const e2 = await invoke(h.event(), { operation: 'agent.ensure', alias: 'antigravity-main', appId: 'antigravity', credentialSlotIds: [], relayId: 'relay-2' });
+  assert.equal(e2.ok, true);
+  assert.equal(e2.value.profileId, 'antigravity-main');
+  assert.equal(e2.value.relayId, 'relay-2');
+
+  const c1 = await invoke(h.event(), { operation: 'agent.ensure', alias: 'codex-desktop-main', appId: 'codex-desktop', credentialSlotIds: [] });
+  assert.equal(c1.ok, true);
+  const c2 = await invoke(h.event(), { operation: 'agent.ensure', alias: 'codex-desktop-main', appId: 'codex-desktop', credentialSlotIds: [] });
+  assert.equal(c2.ok, true);
+  assert.deepEqual(telemetryEvents, [], 'Normal idempotent agent.ensure reuse must emit zero failure telemetry');
+
+  // Strict explicit duplicate agent.create MUST reject with PROFILE_ALIAS_CONFLICT and emit structured warn (NOT error)
+  const dupCreate = await invoke(h.event(), { operation: 'agent.create', alias: 'antigravity-main', appId: 'antigravity', credentialSlotIds: [] });
+  assert.equal(dupCreate.ok, false);
+  assert.equal(dupCreate.error.code, 'PROFILE_ALIAS_CONFLICT');
+  assert.equal(telemetryEvents.length, 1);
+  assert.equal(telemetryEvents[0].action, 'agent_create_failed');
+  assert.equal(telemetryEvents[0].status, 'warn');
+  assert.equal(telemetryEvents[0].errorCode, 'PROFILE_ALIAS_CONFLICT');
+
+  // Cross-app agent.ensure collision MUST reject with PROFILE_ALIAS_CONFLICT, leave original intact, and emit structured error
+  const crossEnsure = await invoke(h.event(), { operation: 'agent.ensure', alias: 'antigravity-main', appId: 'cursor', credentialSlotIds: [] });
+  assert.equal(crossEnsure.ok, false);
+  assert.equal(crossEnsure.error.code, 'PROFILE_ALIAS_CONFLICT');
+  assert.equal(telemetryEvents.length, 2);
+  assert.equal(telemetryEvents[1].action, 'agent_ensure_failed');
+  assert.equal(telemetryEvents[1].status, 'error');
+  assert.equal(telemetryEvents[1].errorCode, 'PROFILE_ALIAS_CONFLICT');
+  assert.equal(agents.list().find(p => p.id === 'antigravity-main').appId, 'antigravity');
+
+  // Unexpected fields rejected
+  const badEnsure = await invoke(h.event(), { operation: 'agent.ensure', alias: 'antigravity-main', appId: 'antigravity', command: 'evil' });
+  assert.equal(badEnsure.ok, false);
+  assert.equal(badEnsure.error.code, 'IPC_MESSAGE_INVALID');
+});
+
+test('desktop-ipc agent.ensure fallback works when injected agent stub only exposes list and create', async () => {
+  const h = harness();
+  const createdCalls = [];
+  const stored = [{ id: 'ag-main', appId: 'antigravity', appName: 'Antigravity', status: 'ready', pid: null, activation: 'restart-required' }];
+  registerDesktopIpc({
+    ...h,
+    portalUrl: 'https://noyapi.cn/assistant/',
+    agents: {
+      list: async () => [...stored],
+      create: async input => {
+        createdCalls.push(input);
+        const rec = { id: input.alias, appId: input.appId, appName: input.appId, status: 'ready', pid: null, activation: 'immediate' };
+        stored.push(rec);
+        return rec;
+      },
+    },
+  });
+  const invoke = h.handlers.get(DESKTOP_CHANNEL);
+
+  // Same-app reuse must NOT invoke create
+  const rSame = await invoke(h.event(), { operation: 'agent.ensure', alias: 'ag-main', appId: 'antigravity', credentialSlotIds: [] });
+  assert.equal(rSame.ok, true);
+  assert.equal(createdCalls.length, 0);
+
+  // Cross-app reuse MUST fail with PROFILE_ALIAS_CONFLICT
+  const rCross = await invoke(h.event(), { operation: 'agent.ensure', alias: 'ag-main', appId: 'cursor', credentialSlotIds: [] });
+  assert.equal(rCross.ok, false);
+  assert.equal(rCross.error.code, 'PROFILE_ALIAS_CONFLICT');
+  assert.equal(createdCalls.length, 0);
+
+  // Missing alias delegates cleanly to create
+  const rNew = await invoke(h.event(), { operation: 'agent.ensure', alias: 'cursor-main', appId: 'cursor', credentialSlotIds: [] });
+  assert.equal(rNew.ok, true);
+  assert.equal(createdCalls.length, 1);
+});

@@ -43,3 +43,30 @@ test('profile store marks an instance for update when the operator template revi
   assert.deepEqual(current, [{ id: 'cc1', status: 'template-update-required', templateRevision: 3, availableTemplateRevision: 4 }]);
   assert.equal(store.get('cc1').status, 'template-update-required');
 });
+
+test('profile store ensure idempotently reuses same-app aliases while blocking cross-app alias collisions', () => {
+  const store = createAgentProfileStore();
+  const first = store.ensure(buildAgentProfile({ alias: 'ag-main', app: app({ appId: 'antigravity', name: 'Antigravity' }), credentialSlotIds: ['slot-1'], relayId: 'relay-a', now: () => 1730000000000 }));
+  assert.equal(first.id, 'ag-main');
+  assert.equal(first.relayId, 'relay-a');
+
+  // Re-ensuring with the same appId reuses the profile, preserves createdAt, and safely syncs relayId/credentialSlotIds
+  const reused = store.ensure(buildAgentProfile({ alias: 'ag-main', app: app({ appId: 'antigravity', name: 'Antigravity' }), credentialSlotIds: ['slot-2'], relayId: 'relay-b', now: () => 1730000060000 }));
+  assert.equal(reused.createdAt, first.createdAt);
+  assert.equal(reused.updatedAt, '2024-10-27T03:34:20.000Z');
+  assert.equal(reused.relayId, 'relay-b');
+  assert.deepEqual(reused.credentialSlotIds, ['slot-2']);
+  assert.equal(store.list().length, 1);
+
+  // Clearing relayId when omitted removes stale relay binding cleanly
+  const clearedRelay = store.ensure(buildAgentProfile({ alias: 'ag-main', app: app({ appId: 'antigravity', name: 'Antigravity' }), credentialSlotIds: ['slot-2'], now: () => 1730000120000 }));
+  assert.equal('relayId' in clearedRelay, false);
+
+  // Cross-app ensure with the same alias MUST strictly reject with PROFILE_ALIAS_CONFLICT without mutating existing profile
+  assert.throws(
+    () => store.ensure(buildAgentProfile({ alias: 'ag-main', app: app({ appId: 'claude-code', name: 'Claude Code' }), credentialSlotIds: ['slot-9'] })),
+    { code: 'PROFILE_ALIAS_CONFLICT' },
+  );
+  assert.equal(store.get('ag-main').appId, 'antigravity');
+  assert.deepEqual(store.get('ag-main').credentialSlotIds, ['slot-2']);
+});

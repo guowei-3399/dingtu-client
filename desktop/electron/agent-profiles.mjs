@@ -87,6 +87,31 @@ export function createAgentProfileStore() {
     profiles.set(profile.id, clone(profile));
     return clone(profile);
   }
+  function ensure(profile) {
+    if (!profile || !aliasPattern.test(profile.id)) throw fail('PROFILE_INVALID');
+    const existing = profiles.get(profile.id);
+    if (!existing) {
+      profiles.set(profile.id, clone(profile));
+      return clone(profile);
+    }
+    if (existing.appId !== profile.appId) {
+      throw fail('PROFILE_ALIAS_CONFLICT', '应用实例名称已被其他应用占用。');
+    }
+    const updated = {
+      ...clone(existing),
+      appName: profile.appName,
+      platform: profile.platform,
+      templateRevision: profile.templateRevision,
+      adapter: profile.adapter,
+      account: profile.account ? clone(profile.account) : null,
+      credentialSlotIds: [...profile.credentialSlotIds],
+      updatedAt: profile.updatedAt,
+    };
+    if (profile.relayId !== undefined) updated.relayId = profile.relayId;
+    else delete updated.relayId;
+    profiles.set(profile.id, updated);
+    return clone(updated);
+  }
   function get(id) { return profiles.has(id) ? clone(profiles.get(id)) : null; }
   function list() { return [...profiles.values()].map(clone); }
   function remove(id) { return profiles.delete(id); }
@@ -99,5 +124,5 @@ export function createAgentProfileStore() {
     }
     return changed;
   }
-  return Object.freeze({ create, get, list, remove, reconcile });
+  return Object.freeze({ create, ensure, get, list, remove, reconcile });
 }

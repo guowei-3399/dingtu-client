@@ -597,3 +597,152 @@ test('isolated-browser re-seeds capturedCookies + localStorageSeed and captures 
 
   await host.closeAll();
 });
+
+test('probeAccountSession supports metamuse across live window, ses.fetch (with dynamic Next-Action recovery), and hidden BrowserWindow fallback', async () => {
+  const sampleSub = {
+    success: true,
+    subscription: {
+      subscriptionType: 'FREE',
+      tier: { name: 'Muse Free', tierCode: 'HATCH_FREE' },
+      usage: { percentUsed: 15, resetsAt: 1796311279 },
+      statusSubtitle: 'Weekly limit resets on Dec 3',
+      usageRowLabel: 'Free plan',
+      usageRowValueLabel: '15% used',
+      topupBalance: 20000000,
+      topupTotal: 40000000,
+      topupRowLabel: 'Additional tokens',
+      topupRowValueLabel: '50% used',
+    },
+  };
+  const rscText = `0:["ok"]\n1:${JSON.stringify(sampleSub)}\n`;
+  const windows = [];
+  const sessions = new Map();
+  let bgWinUsage = null;
+  let sesFetchMode = 'dynamic';
+
+  class Contents extends EventEmitter {
+    constructor() {
+      super();
+      this.currentUrl = 'about:blank';
+      this.debugger = {
+        attached: false,
+        isAttached: () => this.debugger.attached,
+        attach: () => { this.debugger.attached = true; },
+        sendCommand: async () => ({}),
+      };
+    }
+    getURL() { return this.currentUrl; }
+    setUserAgent() {}
+    setWindowOpenHandler() {}
+    setWebRTCIPHandlingPolicy() {}
+    async executeJavaScript() {
+      return bgWinUsage;
+    }
+    stop() {}
+  }
+
+  class Window extends EventEmitter {
+    constructor(options) {
+      super();
+      this.options = options;
+      this.webContents = new Contents();
+      this.destroyed = false;
+      windows.push(this);
+    }
+    show() {}
+    focus() {}
+    async loadURL(url) { this.webContents.currentUrl = url; }
+    isDestroyed() { return this.destroyed; }
+    destroy() { this.destroyed = true; this.emit('closed'); }
+  }
+
+  const freshActionId = '11223344556677889900aabbccddeeff11223344';
+  const session = {
+    fromPartition(partition) {
+      if (!sessions.has(partition)) {
+        const ses = new EventEmitter();
+        ses.partition = partition;
+        ses.getUserAgent = () => 'Mozilla/5.0 Chrome/137.0.0.0 Safari/537.36';
+        ses.setUserAgent = () => {};
+        ses.cookies = {
+          // Even an opaque non-allowlisted .muse.ai cookie lets /api/auth/check run authoritatively
+          get: async () => [{ domain: '.muse.ai', name: 'muse_opaque_sid', value: 'opaque_val_1234567890' }],
+          set: async () => {},
+        };
+        ses.fetch = async (url, init = {}) => {
+          if (sesFetchMode === 'fail') return { ok: false, status: 403, text: async () => '' };
+          if (url === 'https://muse.ai/api/auth/check') {
+            return {
+              ok: true,
+              status: 200,
+              text: async () => JSON.stringify({ ok: true, viewer_id: '3322110099', access_token: 'muse_ses_tok_1234567890', outcome: 'validated' }),
+            };
+          }
+          if (url === 'https://muse.ai/' && init.method === 'POST') {
+            if (init.headers?.['Next-Action'] === freshActionId) {
+              return { ok: true, status: 200, text: async () => rscText };
+            }
+            return { ok: false, status: 404, text: async () => '' };
+          }
+          if (url === 'https://muse.ai/' && init.method === 'GET') {
+            return { ok: true, status: 200, text: async () => '<script src="/_next/static/chunks/sub.js"></script>' };
+          }
+          if (url.includes('sub.js')) {
+            return { ok: true, status: 200, text: async () => `createServerReference("${freshActionId}",a,b,c,"fetchSubscriptionAction")` };
+          }
+          return { ok: false, status: 404, text: async () => '' };
+        };
+        ses.webRequest = { onBeforeRequest() {}, onBeforeSendHeaders() {} };
+        ses.setProxy = async () => {};
+        ses.closeAllConnections = async () => {};
+        ses.setPermissionRequestHandler = () => {};
+        ses.setPermissionCheckHandler = () => {};
+        sessions.set(partition, ses);
+      }
+      return sessions.get(partition);
+    },
+  };
+
+  const host = createIsolatedBrowserHost({
+    BrowserWindow: Window,
+    session,
+    isAuthenticated: () => true,
+    isProxyReady: () => true,
+    scopeProvider: () => 'cust-muse-probe:u1',
+    exitGeoProvider: () => ({ countryCode: 'US', timezone: 'America/Los_Angeles', locale: 'en-US' }),
+  });
+
+  // 1. ses.fetch path recovers via dynamic chunk actionId and returns viewerId + plan + usageData
+  const resSes = await host.probeAccountSession({ appId: 'metamuse', instanceId: 'main' });
+  assert.equal(resSes?.sessionVerified, true);
+  assert.equal(resSes?.viewerId, '3322110099');
+  assert.equal(resSes?.plan, 'FREE');
+  assert.equal(resSes?.usageData?.subscription?.usage?.percentUsed, 15);
+  assert.equal(resSes?.accessToken, 'muse_ses_tok_1234567890');
+
+  // 2. Hidden BrowserWindow fallback when ses.fetch fails
+  sesFetchMode = 'fail';
+  bgWinUsage = {
+    viewerId: '6677889900',
+    plan: 'FREE',
+    usageData: sampleSub,
+    sessionVerified: true,
+    usageStatus: 200,
+    accessToken: 'muse_bg_tok_1234567890',
+  };
+  const resBg = await host.probeAccountSession({ appId: 'metamuse', instanceId: 'slot-bg' });
+  assert.equal(resBg?.sessionVerified, true);
+  assert.equal(resBg?.viewerId, '6677889900');
+  assert.equal(resBg?.usageData?.subscription?.subscriptionType, 'FREE');
+  assert.equal(windows.some(w => w.webContents.currentUrl === 'https://muse.ai/' && w.destroyed), true);
+
+  // 3. Live open container window executes in-page probe and passes pageAuth through detectAuthorizedWebSession
+  await host.open({ appId: 'metamuse', instanceId: 'live-slot', appShell: true });
+  const resLive = await host.probeAccountSession({ appId: 'metamuse', instanceId: 'live-slot' });
+  assert.equal(resLive?.sessionVerified, true);
+  assert.equal(resLive?.viewerId, '6677889900');
+  assert.equal(resLive?.plan, 'FREE');
+  assert.equal(resLive?.usageData?.subscription?.topupTotal, 40000000);
+
+  await host.closeAll();
+});

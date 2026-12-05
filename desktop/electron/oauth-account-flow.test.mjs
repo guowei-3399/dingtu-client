@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import {
   CLOUD_CODE_USER_AGENT,
+  META_MUSE_FALLBACK_SUBSCRIPTION_ACTION_ID,
   WEB_LOGIN_TARGETS,
   buildCloudCodeUserAgent,
   buildWebSessionProfileScript,
@@ -11,12 +12,18 @@ import {
   detectAuthorizedWebSession,
   exchangeAntigravityCode,
   extractAuthTokenFromRequestHeaders,
+  extractMetaMuseActionIdFromChunk,
+  extractMetaMuseChunkUrlsFromHtml,
+  extractMetaMuseDeploymentIdFromHtml,
+  extractMetaMuseQuotas,
   fetchAntigravityQuota,
   httpRequestWithProxy,
   isTransientNetworkError,
   isUnauthenticatedLoginUrl,
   normalizeCloudCodeQuotas,
+  parseNextActionRscPayload,
   parseQuotaSummaryResponse,
+  probeMetaMuseWithFetch,
   refreshAntigravityToken,
   refreshClaudeCodeToken,
   refreshCodexToken,
@@ -888,7 +895,8 @@ test('metamuse & manus web_window session detection supports expanded origins/co
     manualConfirm: false,
   }), null);
   assert.match(buildWebSessionProfileScript('manus'), /\/api\/v1\/user\/me/);
-  assert.match(buildWebSessionProfileScript('metamuse'), /\/api\/auth\/session/);
+  assert.match(buildWebSessionProfileScript('metamuse'), /\/api\/auth\/check/);
+  assert.match(buildWebSessionProfileScript('metamuse'), /fetchSubscriptionAction/);
 
   // 9. createOAuthAccountFlowManager supports focusWindow & captureNow and saves Bearer + storageSeed + capturedCookies
   const savedAccounts = [];
@@ -935,4 +943,218 @@ test('metamuse & manus web_window session detection supports expanded origins/co
   assert.deepEqual(savedAccounts[0].extraMeta.localStorageSeed, { manus_token: manusJwt });
   assert.equal(savedAccounts[0].extraMeta.capturedCookies.length, 1);
   flowMgr.dispose();
+});
+
+test('Meta Muse RSC parsing, dual quota extraction, viewerId identity, dynamic Next-Action recovery, and graceful degradation', async () => {
+  const sampleSub = {
+    success: true,
+    subscription: {
+      subscriptionType: 'FREE',
+      tier: { tierId: 'hatch_free', name: 'Muse Free', tierCode: 'HATCH_FREE', isPaid: false, rank: 0 },
+      usage: { state: 'METERED', percentUsed: 0, resetsAt: 1796311279, quotaStatus: 'SUFFICIENT' },
+      statusSubtitle: 'Weekly limit resets on Dec 3',
+      usageRowLabel: 'Free plan',
+      usageRowValueLabel: '0% used',
+      topupBalance: 40000000,
+      topupTotal: 40000000,
+      topupRowLabel: 'Additional tokens',
+      topupRowValueLabel: '0% used (1B tokens left)',
+    },
+  };
+  const rscBody = `0:{"a":"$@1","f":"","b":"build123"}\n1:${JSON.stringify(sampleSub)}\n`;
+
+  // 1. RSC Flight parser & dual-bucket quota extractor
+  const parsed = parseNextActionRscPayload(rscBody);
+  assert.equal(parsed?.success, true);
+  assert.equal(parsed?.subscription?.subscriptionType, 'FREE');
+  assert.equal(parseNextActionRscPayload('0:["not","a","sub"]\n'), null);
+
+  const extracted = extractMetaMuseQuotas(rscBody);
+  assert.equal(extracted.plan, 'FREE');
+  assert.equal(extracted.quotas.length, 2);
+  assert.deepEqual(extracted.quotas[0], {
+    id: 'weekly_plan',
+    label: 'Free plan',
+    remainingPct: 100,
+    usedText: '0% used',
+    resetAt: new Date(1796311279 * 1000).toISOString(),
+    statusHint: 'Weekly limit resets on Dec 3',
+    tone: 'high',
+  });
+  assert.deepEqual(extracted.quotas[1], {
+    id: 'additional_tokens',
+    label: 'Additional tokens',
+    remainingPct: 100,
+    usedText: '0% used (1B tokens left)',
+    resetAt: null,
+    statusHint: '永不过期',
+    tone: 'high',
+  });
+
+  // Partial usage + paid tier + omitting topup bucket when topupTotal=0 and no topupRowValueLabel
+  const partial = extractMetaMuseQuotas({
+    success: true,
+    subscription: {
+      tier: { name: 'Muse Pro' },
+      usage: { percentUsed: 75, resetsAt: 1796400000 },
+      statusSubtitle: 'Resets soon',
+      topupBalance: 0,
+      topupTotal: 0,
+    },
+  });
+  assert.equal(partial.plan, 'PRO');
+  assert.equal(partial.quotas.length, 1);
+  assert.equal(partial.quotas[0].label, '周限额');
+  assert.equal(partial.quotas[0].remainingPct, 25);
+  assert.equal(partial.quotas[0].usedText, '75% used');
+  assert.equal(partial.quotas[0].tone, 'mid');
+
+  // 2. Chunk action ID & HTML deployment ID extractors
+  const newActionId = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
+  const mockChunk = `const x=(0,t.createServerReference)("${newActionId}",t.callServer,void 0,t.findSourceMapURL,"fetchSubscriptionAction");`;
+  assert.equal(extractMetaMuseActionIdFromChunk(mockChunk), newActionId);
+  const mockHtml = `<html><head><script src="/_next/static/chunks/app-layout.js?dpl=dpl_TestDeploy999"></script></head></html>`;
+  assert.equal(extractMetaMuseDeploymentIdFromHtml(mockHtml), 'dpl_TestDeploy999');
+  assert.deepEqual(extractMetaMuseChunkUrlsFromHtml(mockHtml), ['https://muse.ai/_next/static/chunks/app-layout.js?dpl=dpl_TestDeploy999']);
+
+  // 3. detectAuthorizedWebSession uses viewer_id as stable label when email is absent
+  const museDetected = detectAuthorizedWebSession({
+    appId: 'metamuse',
+    cookies: [],
+    currentUrl: 'https://muse.ai/',
+    pageAuth: { viewerId: '8844221100', sessionVerified: true, accessToken: 'muse_access_token_test_1234567890' },
+  });
+  assert.ok(museDetected);
+  assert.equal(museDetected.viewerId, '8844221100');
+  assert.equal(museDetected.label, 'Meta Muse · ID 8844221100');
+  assert.equal(museDetected.authSource, 'page_storage');
+
+  // 4. probeMetaMuseWithFetch: fallback actionId fails (Vercel redeploy) -> dynamic HTML/chunk discovery recovers!
+  const seenActions = [];
+  let sawDeployHeader = null;
+  const recoveredRes = await probeMetaMuseWithFetch({
+    fallbackActionId: META_MUSE_FALLBACK_SUBSCRIPTION_ACTION_ID,
+    fetchFn: async (url, init = {}) => {
+      if (url === 'https://muse.ai/api/auth/check') {
+        assert.equal(init.method, 'POST');
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            ok: true,
+            access_token: 'muse_tok_validated_1234567890',
+            session_binding_id: 'bind_test_1',
+            viewer_id: '7766554433',
+            outcome: 'validated',
+          }),
+        };
+      }
+      if (url === 'https://muse.ai/' && init.method === 'POST') {
+        const aid = init.headers?.['Next-Action'];
+        seenActions.push(aid);
+        if (aid === META_MUSE_FALLBACK_SUBSCRIPTION_ACTION_ID) {
+          return { ok: false, status: 404, text: async () => 'Action not found' };
+        }
+        sawDeployHeader = init.headers?.['x-deployment-id'] || null;
+        return { ok: true, status: 200, text: async () => rscBody };
+      }
+      if (url === 'https://muse.ai/' && init.method === 'GET') {
+        return { ok: true, status: 200, text: async () => mockHtml };
+      }
+      if (url.includes('app-layout.js')) {
+        return { ok: true, status: 200, text: async () => mockChunk };
+      }
+      return { ok: false, status: 404, text: async () => '' };
+    },
+  });
+  assert.equal(recoveredRes.ok, true);
+  assert.equal(recoveredRes.sessionVerified, true);
+  assert.equal(recoveredRes.viewerId, '7766554433');
+  assert.equal(recoveredRes.accessToken, 'muse_tok_validated_1234567890');
+  assert.equal(recoveredRes.plan, 'FREE');
+  assert.equal(recoveredRes.quotas.length, 2);
+  assert.deepEqual(seenActions, [META_MUSE_FALLBACK_SUBSCRIPTION_ACTION_ID, newActionId]);
+  assert.equal(sawDeployHeader, 'dpl_TestDeploy999');
+
+  // 5. Graceful degradation when subscription action & chunk discovery both fail
+  const degradedRes = await probeMetaMuseWithFetch({
+    fallbackActionId: META_MUSE_FALLBACK_SUBSCRIPTION_ACTION_ID,
+    fetchFn: async (url, init = {}) => {
+      if (url === 'https://muse.ai/api/auth/check') {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, viewer_id: '5544332211', outcome: 'validated' }) };
+      }
+      if (init.method === 'POST') return { ok: false, status: 500, text: async () => '' };
+      return { ok: false, status: 503, text: async () => '' };
+    },
+  });
+  assert.equal(degradedRes.ok, true);
+  assert.equal(degradedRes.sessionVerified, true);
+  assert.equal(degradedRes.viewerId, '5544332211');
+  assert.deepEqual(degradedRes.quotas, []);
+
+  // 6. Unauthenticated check response
+  const unauthRes = await probeMetaMuseWithFetch({
+    fetchFn: async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ ok: false, outcome: 'unauthenticated' }) }),
+  });
+  assert.equal(unauthRes.ok, false);
+  assert.equal(unauthRes.unauthenticated, true);
+});
+
+test('fetchAntigravityQuota skips dead endpoint on loadCodeAssist network failure, respects totalTimeoutMs, and stops fast on 401', async () => {
+  // 1. When loadCodeAssist fails with a network error on primary endpoint, must NOT call fetchAvailableModels on that same dead host and falls back cleanly to secondary
+  const seen1 = [];
+  const resFallback = await fetchAntigravityQuota({
+    accessToken: 'tok-net-fallback',
+    retryDelaysMs: [],
+    requestTimeoutMs: 500,
+    totalTimeoutMs: 2_000,
+    fetchImpl: async url => {
+      seen1.push(url);
+      if (url.startsWith('https://daily-cloudcode-pa.googleapis.com')) {
+        throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+      }
+      if (url.includes('v1internal:loadCodeAssist')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ paidTier: { id: 'pro' } }) };
+      }
+      if (url.includes('v1internal:fetchAvailableModels')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ models: { 'gemini-pro': { displayName: 'Gemini Pro', quotaInfo: { remainingFraction: 0.9 } } } }) };
+      }
+      return { ok: false, status: 404, text: async () => '{}' };
+    },
+  });
+  assert.equal(resFallback.plan, 'PRO');
+  assert.equal(seen1.filter(u => u.includes('daily-cloudcode-pa') && u.includes('fetchAvailableModels')).length, 0, 'Must skip fetchAvailableModels when loadCodeAssist fails on network');
+  assert.ok(seen1.some(u => u.startsWith('https://cloudcode-pa.googleapis.com') && u.includes('fetchAvailableModels')));
+
+  // 2. When all endpoints fail on network, fails with status=0 and isNetworkError=true within bounded calls
+  const seen2 = [];
+  await assert.rejects(
+    fetchAntigravityQuota({
+      accessToken: 'tok-net-fail',
+      retryDelaysMs: [],
+      requestTimeoutMs: 300,
+      totalTimeoutMs: 1_500,
+      fetchImpl: async url => {
+        seen2.push(url);
+        throw Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' });
+      },
+    }),
+    err => err.code === 'QUOTA_FETCH_FAILED' && err.status === 0 && err.isNetworkError === true && /\(network\)/.test(err.message),
+  );
+  assert.equal(seen2.length, 2, 'Each dead endpoint must only try loadCodeAssist once when retryDelaysMs is empty');
+
+  // 3. When primary returns 401, stops immediately without scanning fallback endpoint
+  const seen3 = [];
+  await assert.rejects(
+    fetchAntigravityQuota({
+      accessToken: 'tok-expired',
+      retryDelaysMs: [],
+      fetchImpl: async url => {
+        seen3.push(url);
+        return { ok: false, status: 401, text: async () => JSON.stringify({ error: { message: 'UNAUTHENTICATED' } }) };
+      },
+    }),
+    err => err.code === 'QUOTA_FETCH_FAILED' && err.status === 401 && err.isNetworkError === false,
+  );
+  assert.equal(seen3.length, 1, '401 on loadCodeAssist must fail fast without probing fetchAvailableModels or fallback endpoints');
 });

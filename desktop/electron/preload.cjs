@@ -102,7 +102,7 @@ contextBridge.exposeInMainWorld('NoyaDesktop', Object.freeze({
     };
   } }),
   agent: Object.freeze({ invoke(operation, args = {}) {
-    if (typeof operation !== 'string' || !/^agent\.(?:adapters|list|inspect|create|start|stop|remove|closeApp|isRunning)$/.test(operation)
+    if (typeof operation !== 'string' || !/^agent\.(?:adapters|list|inspect|create|ensure|start|stop|remove|closeApp|isRunning)$/.test(operation)
       || !args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Invalid Noya desktop agent operation');
     // Keep the operation selected by the trusted bridge. Renderer data may only
     // fill the allow-listed fields validated again in the main process.

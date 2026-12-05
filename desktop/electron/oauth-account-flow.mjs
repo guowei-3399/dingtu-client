@@ -227,6 +227,350 @@ export function extractAuthTokenFromRequestHeaders(requestHeaders) {
   return null;
 }
 
+export const META_MUSE_FALLBACK_SUBSCRIPTION_ACTION_ID = '406cd44441421b58cea8309747129141947de9f499';
+export const META_MUSE_ROUTER_STATE_TREE = '%5B%22%22%2C%7B%22children%22%3A%5B%22(authenticated)%22%2C%7B%22children%22%3A%5B%22(shell)%22%2C%7B%22children%22%3A%5B%5B%22path%22%2C%22%22%2C%22oc%22%2Cnull%5D%2C%7B%22children%22%3A%5B%22__PAGE__%22%2C%7B%7D%2Cnull%2Cnull%2C0%5D%7D%2Cnull%2Cnull%2C0%5D%7D%2Cnull%2Cnull%2C0%5D%7D%2Cnull%2Cnull%2C0%5D%7D%2Cnull%2Cnull%2C16%5D';
+
+let cachedMetaMuseActionId = META_MUSE_FALLBACK_SUBSCRIPTION_ACTION_ID;
+
+export function normalizeMetaMuseViewerId(raw) {
+  if (raw == null) return null;
+  const s = String(raw).trim();
+  if (!s || s.length < 3 || s.length > 64) return null;
+  if (/^(?:0+|null|undefined|none|anonymous|guest|false|true)$/i.test(s)) return null;
+  return /^[A-Za-z0-9._-]+$/.test(s) ? s : null;
+}
+
+export function extractMetaMuseActionIdFromChunk(jsText) {
+  if (typeof jsText !== 'string' || !jsText) return null;
+  const primary = /createServerReference\s*\(\s*["']([0-9a-f]{40})["'][^)]{0,260}["']fetchSubscriptionAction["']/i.exec(jsText);
+  if (primary?.[1]) return primary[1].toLowerCase();
+  const secondary = /["']([0-9a-f]{40})["'][^;\n]{0,180}["']fetchSubscriptionAction["']/i.exec(jsText);
+  if (secondary?.[1]) return secondary[1].toLowerCase();
+  return null;
+}
+
+export function extractMetaMuseDeploymentIdFromHtml(htmlText) {
+  if (typeof htmlText !== 'string' || !htmlText) return null;
+  const fromQuery = /[?&]dpl=(dpl_[A-Za-z0-9_-]{6,64})/.exec(htmlText);
+  if (fromQuery?.[1]) return fromQuery[1];
+  const fromJson = /"deploymentId"\s*:\s*"(dpl_[A-Za-z0-9_-]{6,64})"/.exec(htmlText);
+  if (fromJson?.[1]) return fromJson[1];
+  return null;
+}
+
+export function extractMetaMuseChunkUrlsFromHtml(htmlText, baseUrl = 'https://muse.ai') {
+  if (typeof htmlText !== 'string' || !htmlText) return [];
+  const seen = new Set();
+  const out = [];
+  const re = /(?:src|href)=["']([^"']*\/_next\/static\/[^"']+\.js(?:\?[^"']*)?)["']|["'](\/_next\/static\/[^"']+\.js(?:\?[^"']*)?)["']/gi;
+  let m;
+  while ((m = re.exec(htmlText)) !== null) {
+    const raw = m[1] || m[2];
+    if (!raw) continue;
+    try {
+      const resolved = new URL(raw, baseUrl).toString();
+      if (!resolved.startsWith('https://')) continue;
+      if (seen.has(resolved)) continue;
+      seen.add(resolved);
+      out.push(resolved);
+      if (out.length >= 24) break;
+    } catch {}
+  }
+  return out;
+}
+
+export function parseNextActionRscPayload(rawText) {
+  if (typeof rawText !== 'string' || !rawText.trim()) return null;
+  const trimmed = rawText.trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object' && parsed.subscription && typeof parsed.subscription === 'object') {
+        return parsed;
+      }
+    } catch {}
+  }
+  const lines = trimmed.split(/\r?\n/);
+  for (const line of lines) {
+    const m = /^[0-9a-f]+:(.*)$/i.exec(line.trim());
+    if (!m) continue;
+    const body = m[1].trim();
+    if (!body.startsWith('{')) continue;
+    try {
+      const parsed = JSON.parse(body);
+      if (parsed && typeof parsed === 'object' && parsed.subscription && typeof parsed.subscription === 'object') {
+        return parsed;
+      }
+    } catch {}
+  }
+  return null;
+}
+
+export function normalizeMetaMusePlan(rawPayload) {
+  const sub = rawPayload && typeof rawPayload === 'object'
+    ? (rawPayload.subscription && typeof rawPayload.subscription === 'object' ? rawPayload.subscription : rawPayload)
+    : null;
+  if (!sub || typeof sub !== 'object') return null;
+  const candidates = [sub.subscriptionType, sub.tier?.name, sub.tier?.tierCode];
+  for (const cand of candidates) {
+    if (typeof cand !== 'string' || !cand.trim()) continue;
+    const raw = cand.trim();
+    const upper = raw.toUpperCase();
+    if (/^(?:FREE|MUSE[\s_-]*FREE|HATCH[\s_-]*FREE)$/.test(upper) || /\bFREE\b/.test(upper)) return 'FREE';
+    if (/\bENTERPRISE\b/.test(upper)) return 'ENTERPRISE';
+    if (/\bULTRA\b/.test(upper)) return 'ULTRA';
+    if (/\bMAX\b/.test(upper)) return 'MAX';
+    if (/\bTEAM\b/.test(upper)) return 'TEAM';
+    if (/\bPLUS\b/.test(upper)) return 'PLUS';
+    if (/\bPRO\b/.test(upper)) return 'PRO';
+    return upper.slice(0, 32);
+  }
+  return null;
+}
+
+export function extractMetaMuseQuotas(rawPayload) {
+  const parsed = typeof rawPayload === 'string'
+    ? parseNextActionRscPayload(rawPayload)
+    : (rawPayload && typeof rawPayload === 'object' ? rawPayload : null);
+  const sub = parsed?.subscription && typeof parsed.subscription === 'object'
+    ? parsed.subscription
+    : (parsed && (parsed.usage || parsed.topupTotal !== undefined || parsed.subscriptionType || parsed.tier) ? parsed : null);
+  if (!sub) return { plan: null, quotas: [] };
+
+  const plan = normalizeMetaMusePlan(sub);
+  const quotas = [];
+
+  const usage = sub.usage && typeof sub.usage === 'object' ? sub.usage : null;
+  const pctUsedNum = usage && usage.percentUsed != null ? Number(usage.percentUsed) : NaN;
+  const hasWeeklyLabel = typeof sub.usageRowLabel === 'string' && sub.usageRowLabel.trim().length > 0;
+  const hasWeeklyVal = typeof sub.usageRowValueLabel === 'string' && sub.usageRowValueLabel.trim().length > 0;
+  if (Number.isFinite(pctUsedNum) || hasWeeklyLabel || hasWeeklyVal) {
+    const remainingPct = Number.isFinite(pctUsedNum) ? clampPct(100 - pctUsedNum) : null;
+    const rawReset = usage && usage.resetsAt != null ? Number(usage.resetsAt) : NaN;
+    let resetAt = null;
+    if (Number.isFinite(rawReset) && rawReset > 0) {
+      const resetMs = rawReset > 1e12 ? rawReset : rawReset * 1000;
+      const d = new Date(resetMs);
+      if (!Number.isNaN(d.getTime())) resetAt = d.toISOString();
+    } else if (typeof usage?.resetsAt === 'string' && usage.resetsAt.trim()) {
+      const d = new Date(usage.resetsAt.trim());
+      if (!Number.isNaN(d.getTime())) resetAt = d.toISOString();
+    }
+    const label = hasWeeklyLabel ? sub.usageRowLabel.trim().slice(0, 48) : '周限额';
+    const usedText = hasWeeklyVal
+      ? sub.usageRowValueLabel.trim().slice(0, 64)
+      : (Number.isFinite(pctUsedNum) ? `${Math.round(pctUsedNum)}% used` : null);
+    const statusHint = typeof sub.statusSubtitle === 'string' && sub.statusSubtitle.trim()
+      ? sub.statusSubtitle.trim().slice(0, 80)
+      : null;
+    quotas.push({
+      id: 'weekly_plan',
+      label,
+      remainingPct,
+      usedText,
+      resetAt,
+      statusHint,
+      tone: toneForPct(remainingPct),
+    });
+  }
+
+  const topupTotal = sub.topupTotal != null ? Number(sub.topupTotal) : NaN;
+  const topupBalance = sub.topupBalance != null ? Number(sub.topupBalance) : NaN;
+  const hasTopupValueLabel = typeof sub.topupRowValueLabel === 'string' && sub.topupRowValueLabel.trim().length > 0;
+  if ((Number.isFinite(topupTotal) && topupTotal > 0) || hasTopupValueLabel) {
+    const remainingPct = Number.isFinite(topupTotal) && topupTotal > 0 && Number.isFinite(topupBalance)
+      ? clampPct(Math.round((topupBalance / topupTotal) * 100))
+      : null;
+    const label = typeof sub.topupRowLabel === 'string' && sub.topupRowLabel.trim()
+      ? sub.topupRowLabel.trim().slice(0, 48)
+      : 'Additional tokens';
+    const usedText = hasTopupValueLabel ? sub.topupRowValueLabel.trim().slice(0, 80) : null;
+    quotas.push({
+      id: 'additional_tokens',
+      label,
+      remainingPct,
+      usedText,
+      resetAt: null,
+      statusHint: '永不过期',
+      tone: toneForPct(remainingPct),
+    });
+  }
+
+  return { plan, quotas };
+}
+
+export async function probeMetaMuseWithFetch({
+  fetchFn,
+  cookieHeader = null,
+  accessToken = null,
+  cleanUa = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36',
+  fallbackActionId = null,
+  timeoutMs = 5000,
+} = {}) {
+  if (typeof fetchFn !== 'function') {
+    return { ok: false, sessionVerified: false, unauthenticated: false, status: 0, viewerId: null, accessToken: null, plan: null, usageData: null, quotas: [], usageStatus: 0 };
+  }
+  const baseHeaders = {
+    'User-Agent': cleanUa,
+    Origin: 'https://muse.ai',
+    Referer: 'https://muse.ai/',
+    ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+  };
+  const callText = async (url, { method = 'GET', headers = {}, body = undefined } = {}) => {
+    try {
+      const ctl = new AbortController();
+      const t = setTimeout(() => ctl.abort(), timeoutMs);
+      const res = await fetchFn(url, {
+        method,
+        credentials: 'include',
+        headers: { ...baseHeaders, ...headers },
+        ...(body !== undefined ? { body } : {}),
+        signal: ctl.signal,
+      });
+      clearTimeout(t);
+      const text = typeof res?.text === 'function'
+        ? await res.text().catch(() => '')
+        : (typeof res?.text === 'string'
+          ? res.text
+          : (typeof res?.rawText === 'string'
+            ? res.rawText
+            : (res?.data && typeof res.data === 'object' ? JSON.stringify(res.data) : '')));
+      let json = null;
+      if (res?.data && typeof res.data === 'object') {
+        json = res.data;
+      } else if (text) {
+        try { json = JSON.parse(text); } catch {}
+      }
+      return { ok: Boolean(res?.ok), status: Number(res?.status) || 0, text, json };
+    } catch {
+      return { ok: false, status: 0, text: '', json: null };
+    }
+  };
+
+  // 1. Authoritative session check: POST https://muse.ai/api/auth/check
+  const checkRes = await callText('https://muse.ai/api/auth/check', {
+    method: 'POST',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+      ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+    },
+    body: '{}',
+  });
+
+  if (checkRes.status === 401 || checkRes.status === 403 || (checkRes.ok && checkRes.json && checkRes.json.ok === false)) {
+    return {
+      ok: false,
+      sessionVerified: false,
+      unauthenticated: true,
+      status: checkRes.status || 401,
+      viewerId: null,
+      accessToken: null,
+      plan: null,
+      usageData: null,
+      quotas: [],
+      usageStatus: 0,
+    };
+  }
+
+  const viewerId = checkRes.ok && checkRes.json?.ok === true
+    ? normalizeMetaMuseViewerId(checkRes.json.viewer_id)
+    : null;
+  const resolvedAccessToken = normalizeAuthTokenCandidate(checkRes.json?.access_token)
+    || normalizeAuthTokenCandidate(accessToken)
+    || null;
+  const sessionVerified = Boolean(checkRes.ok && checkRes.json?.ok === true && viewerId);
+  if (!sessionVerified) {
+    return {
+      ok: false,
+      sessionVerified: false,
+      unauthenticated: false,
+      status: checkRes.status,
+      viewerId: null,
+      accessToken: resolvedAccessToken,
+      plan: null,
+      usageData: null,
+      quotas: [],
+      usageStatus: 0,
+    };
+  }
+
+  // 2. Next.js Server Action: fetchSubscriptionAction (cached/fallback first, dynamic HTML+chunk recovery on failure)
+  const callSubscriptionAction = async (actionId, deploymentId = null) => {
+    const r = await callText('https://muse.ai/', {
+      method: 'POST',
+      headers: {
+        Accept: 'text/x-component',
+        'Content-Type': 'text/plain;charset=UTF-8',
+        'Next-Action': actionId,
+        'Next-Router-State-Tree': META_MUSE_ROUTER_STATE_TREE,
+        ...(deploymentId ? { 'x-deployment-id': deploymentId } : {}),
+      },
+      body: '[{"includeAgreement":true}]',
+    });
+    const parsed = r.ok ? parseNextActionRscPayload(r.text) : null;
+    return { status: r.status, parsed };
+  };
+
+  const initialActionId = (typeof fallbackActionId === 'string' && /^[0-9a-f]{40}$/i.test(fallbackActionId))
+    ? fallbackActionId.toLowerCase()
+    : cachedMetaMuseActionId;
+
+  let subAttempt = await callSubscriptionAction(initialActionId, null);
+  let usedActionId = initialActionId;
+
+  if (!subAttempt.parsed) {
+    // Dynamically discover latest fetchSubscriptionAction ID from https://muse.ai/ HTML & /_next/static/ JS chunks
+    const htmlRes = await callText('https://muse.ai/', {
+      method: 'GET',
+      headers: { Accept: 'text/html,application/xhtml+xml' },
+    });
+    if (htmlRes.ok && htmlRes.text) {
+      const deploymentId = extractMetaMuseDeploymentIdFromHtml(htmlRes.text);
+      const chunkUrls = extractMetaMuseChunkUrlsFromHtml(htmlRes.text, 'https://muse.ai');
+      let discoveredId = null;
+      for (let i = 0; i < Math.min(chunkUrls.length, 16) && !discoveredId; i += 4) {
+        const batch = chunkUrls.slice(i, i + 4);
+        const results = await Promise.all(batch.map(u => callText(u, { method: 'GET', headers: { Accept: 'application/javascript,*/*' } })));
+        for (const chunkRes of results) {
+          if (!chunkRes.ok || !chunkRes.text) continue;
+          const found = extractMetaMuseActionIdFromChunk(chunkRes.text);
+          if (found) {
+            discoveredId = found;
+            break;
+          }
+        }
+      }
+      if (discoveredId && (discoveredId !== initialActionId || deploymentId)) {
+        const retry = await callSubscriptionAction(discoveredId, deploymentId);
+        if (retry.parsed) {
+          subAttempt = retry;
+          usedActionId = discoveredId;
+          if (!fallbackActionId) cachedMetaMuseActionId = discoveredId;
+        }
+      } else if (!discoveredId && deploymentId) {
+        const retry = await callSubscriptionAction(initialActionId, deploymentId);
+        if (retry.parsed) subAttempt = retry;
+      }
+    }
+  }
+
+  const extracted = subAttempt.parsed ? extractMetaMuseQuotas(subAttempt.parsed) : { plan: null, quotas: [] };
+  return {
+    ok: true,
+    sessionVerified: true,
+    unauthenticated: false,
+    status: checkRes.status || 200,
+    viewerId,
+    accessToken: resolvedAccessToken,
+    plan: extracted.plan,
+    usageData: subAttempt.parsed,
+    quotas: extracted.quotas,
+    usageStatus: subAttempt.status,
+    actionIdUsed: usedActionId,
+  };
+}
+
 function sanitizeStorageSeedObject(seed) {
   if (!seed || typeof seed !== 'object' || Array.isArray(seed)) return null;
   const out = {};
@@ -257,6 +601,7 @@ export function buildWebSessionProfileScript(appId = '') {
     const out = {
       email: null,
       name: null,
+      viewerId: null,
       plan: null,
       usageData: null,
       sessionVerified: false,
@@ -454,12 +799,145 @@ export function buildWebSessionProfileScript(appId = '') {
           }
         }
       } else if (appId === 'metamuse' && (host.endsWith('muse.ai') || host.endsWith('meta.ai') || host.endsWith('meta.com'))) {
-        const probes = ['/api/user', '/api/me', '/api/auth/session', '/api/account', '/api/v1/user'];
-        for (const p of probes) {
-          const r = await jsonGetWithStatus(p, out.accessToken || out.sessionToken || null);
-          if (r.ok && r.data && absorbUserObject(r.data)) {
-            out.sessionVerified = true;
-            break;
+        const fallbackActionId = ${JSON.stringify(META_MUSE_FALLBACK_SUBSCRIPTION_ACTION_ID)};
+        const routerStateTree = ${JSON.stringify(META_MUSE_ROUTER_STATE_TREE)};
+        const parseRsc = rawText => {
+          if (typeof rawText !== 'string' || !rawText.trim()) return null;
+          const trimmed = rawText.trim();
+          if (trimmed.startsWith('{')) {
+            try {
+              const p = JSON.parse(trimmed);
+              if (p && typeof p === 'object' && p.subscription && typeof p.subscription === 'object') return p;
+            } catch {}
+          }
+          for (const line of trimmed.split(/\\r?\\n/)) {
+            const m = /^[0-9a-f]+:(.*)$/i.exec(line.trim());
+            if (!m) continue;
+            const body = m[1].trim();
+            if (!body.startsWith('{')) continue;
+            try {
+              const p = JSON.parse(body);
+              if (p && typeof p === 'object' && p.subscription && typeof p.subscription === 'object') return p;
+            } catch {}
+          }
+          return null;
+        };
+        const normMusePlan = sub => {
+          const cands = [sub?.subscriptionType, sub?.tier?.name, sub?.tier?.tierCode];
+          for (const c of cands) {
+            if (typeof c !== 'string' || !c.trim()) continue;
+            const u = c.trim().toUpperCase();
+            if (/\\bFREE\\b/.test(u) || /^HATCH[_-]?FREE$/.test(u)) return 'FREE';
+            if (/\\bENTERPRISE\\b/.test(u)) return 'ENTERPRISE';
+            if (/\\bULTRA\\b/.test(u)) return 'ULTRA';
+            if (/\\bMAX\\b/.test(u)) return 'MAX';
+            if (/\\bTEAM\\b/.test(u)) return 'TEAM';
+            if (/\\bPLUS\\b/.test(u)) return 'PLUS';
+            if (/\\bPRO\\b/.test(u)) return 'PRO';
+            return u.slice(0, 32);
+          }
+          return null;
+        };
+        try {
+          const ctl = new AbortController();
+          const t = setTimeout(() => ctl.abort(), 2200);
+          const chkRes = await fetch('/api/auth/check', {
+            method: 'POST',
+            credentials: 'include',
+            headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+            body: '{}',
+            signal: ctl.signal,
+          });
+          clearTimeout(t);
+          if (chkRes.ok) {
+            const chk = await chkRes.json().catch(() => null);
+            if (chk && chk.ok === true && chk.viewer_id != null && String(chk.viewer_id).trim()) {
+              out.viewerId = String(chk.viewer_id).trim().slice(0, 64);
+              out.sessionVerified = true;
+              const tok = cleanTok(chk.access_token);
+              if (tok) { out.accessToken = tok; absorbJwt(tok); }
+            }
+          }
+        } catch {}
+        if (out.sessionVerified && host.endsWith('muse.ai')) {
+          let actionId = null;
+          let deploymentId = null;
+          try {
+            const seen = new Set();
+            const chunkUrls = [];
+            const addUrl = raw => {
+              if (typeof raw !== 'string' || !raw.includes('/_next/static/') || !/\\.js(?:\\?|$)/i.test(raw)) return;
+              try {
+                const u = new URL(raw, location.origin);
+                if (u.origin !== location.origin) return;
+                if (!deploymentId) {
+                  const d = u.searchParams.get('dpl');
+                  if (d && /^dpl_[A-Za-z0-9_-]{6,64}$/.test(d)) deploymentId = d;
+                }
+                const s = u.toString();
+                if (!seen.has(s) && chunkUrls.length < 24) { seen.add(s); chunkUrls.push(s); }
+              } catch {}
+            };
+            for (const s of document.querySelectorAll('script[src*="/_next/static/"]')) addUrl(s.getAttribute('src') || s.src);
+            if (typeof performance?.getEntriesByType === 'function') {
+              for (const ent of performance.getEntriesByType('resource')) addUrl(ent?.name);
+            }
+            const deadline = Date.now() + 1200;
+            for (let i = 0; i < chunkUrls.length && !actionId && Date.now() < deadline; i += 4) {
+              const batch = chunkUrls.slice(i, i + 4);
+              const texts = await Promise.all(batch.map(async u => {
+                try {
+                  const c = new AbortController();
+                  const tm = setTimeout(() => c.abort(), 500);
+                  const r = await fetch(u, { credentials: 'same-origin', cache: 'force-cache', signal: c.signal });
+                  clearTimeout(tm);
+                  return r.ok ? await r.text() : '';
+                } catch { return ''; }
+              }));
+              for (const txt of texts) {
+                if (!txt || !txt.includes('fetchSubscriptionAction')) continue;
+                const m = /createServerReference\\s*\\(\\s*["']([0-9a-f]{40})["'][^)]{0,260}["']fetchSubscriptionAction["']/i.exec(txt)
+                  || /["']([0-9a-f]{40})["'][^;\\n]{0,180}["']fetchSubscriptionAction["']/i.exec(txt);
+                if (m?.[1]) { actionId = m[1].toLowerCase(); break; }
+              }
+            }
+          } catch {}
+          const callAction = async aid => {
+            try {
+              const ctl = new AbortController();
+              const t = setTimeout(() => ctl.abort(), 2200);
+              const headers = {
+                Accept: 'text/x-component',
+                'Content-Type': 'text/plain;charset=UTF-8',
+                'Next-Action': aid,
+                'Next-Router-State-Tree': routerStateTree,
+              };
+              if (deploymentId) headers['x-deployment-id'] = deploymentId;
+              const r = await fetch('/', {
+                method: 'POST',
+                credentials: 'include',
+                headers,
+                body: '[{"includeAgreement":true}]',
+                signal: ctl.signal,
+              });
+              clearTimeout(t);
+              out.usageStatus = r.status;
+              if (!r.ok) return null;
+              const txt = await r.text().catch(() => '');
+              return parseRsc(txt);
+            } catch {
+              return null;
+            }
+          };
+          const primaryId = actionId || fallbackActionId;
+          let parsedSub = await callAction(primaryId);
+          if (!parsedSub && primaryId !== fallbackActionId) {
+            parsedSub = await callAction(fallbackActionId);
+          }
+          if (parsedSub?.subscription) {
+            out.usageData = parsedSub;
+            const p = normMusePlan(parsedSub.subscription);
+            if (p) out.plan = p;
           }
         }
       }
@@ -558,7 +1036,10 @@ export function detectAuthorizedWebSession({
   const pageStorageToken = normalizeAuthTokenCandidate(safePageAuth?.accessToken)
     || normalizeAuthTokenCandidate(safePageAuth?.sessionToken);
   const pageStorageSeed = sanitizeStorageSeedObject(safePageAuth?.storageSeed);
-  const pageVerified = safePageAuth?.sessionVerified === true;
+  const extractedViewerId = normalizeMetaMuseViewerId(
+    safePageAuth?.viewerId ?? safePageAuth?.viewer_id ?? safePageAuth?.accountId ?? safePageAuth?.account_id,
+  );
+  const pageVerified = safePageAuth?.sessionVerified === true || Boolean(extractedViewerId);
 
   // Source 2: Observed network Authorization: Bearer / x-auth-token on target origin
   if (!authSource && !unauthLoginPage && currentUrlMatchesOrigin && cleanBearer) {
@@ -582,7 +1063,7 @@ export function detectAuthorizedWebSession({
     if (manualCookie) {
       hit = manualCookie;
       authSource = 'manual_confirm';
-    } else if (pageStorageSeed || manualEmail) {
+    } else if (pageStorageSeed || manualEmail || extractedViewerId) {
       authSource = 'manual_confirm';
     }
   }
@@ -623,11 +1104,13 @@ export function detectAuthorizedWebSession({
 
   const digestSeed = hit
     ? `${normalizedApp}:${hit.name}:${hit.value}`
-    : resolvedAccessToken
-      ? `${normalizedApp}:token:${resolvedAccessToken}`
-      : pageStorageSeed
-        ? `${normalizedApp}:storage:${JSON.stringify(pageStorageSeed)}`
-        : `${normalizedApp}:session:${extractedEmail || extractedName || currentUrl}`;
+    : extractedViewerId
+      ? `${normalizedApp}:viewer:${extractedViewerId}`
+      : resolvedAccessToken
+        ? `${normalizedApp}:token:${resolvedAccessToken}`
+        : pageStorageSeed
+          ? `${normalizedApp}:storage:${JSON.stringify(pageStorageSeed)}`
+          : `${normalizedApp}:session:${extractedEmail || extractedName || currentUrl}`;
   const digest = crypto.createHash('sha256').update(digestSeed).digest('hex');
   const cookieHeader = domainMatched.map(c => `${c.name}=${c.value}`).join('; ');
   const capturedCookies = domainMatched.map(c => ({
@@ -641,6 +1124,11 @@ export function detectAuthorizedWebSession({
     ...(Number.isFinite(c.expirationDate) ? { expirationDate: c.expirationDate } : {}),
   }));
 
+  const resolvedLabel = extractedEmail
+    || (extractedName ? `${labelPrefix} · ${extractedName}` : null)
+    || (extractedViewerId ? `${labelPrefix} · ID ${extractedViewerId}` : null)
+    || `${labelPrefix} 已授权会话 #${digest.slice(0, 6)}`;
+
   return {
     appId: normalizedApp,
     cookieName: hit ? hit.name : null,
@@ -651,7 +1139,8 @@ export function detectAuthorizedWebSession({
     accessToken: resolvedAccessToken,
     authSource,
     email: extractedEmail,
-    label: extractedEmail || (extractedName ? `${labelPrefix} · ${extractedName}` : `${labelPrefix} 已授权会话 #${digest.slice(0, 6)}`),
+    viewerId: extractedViewerId,
+    label: resolvedLabel,
     digest,
   };
 }
@@ -1503,8 +1992,22 @@ export async function fetchAntigravityQuota({
   fetchImpl = globalThis.fetch,
   nowMs = Date.now(),
   endpoints = CLOUD_CODE_ENDPOINTS,
+  requestTimeoutMs = 5_000,
+  retryDelaysMs = [250],
+  totalTimeoutMs = 14_000,
 }) {
   if (!accessToken) throw fail('TOKEN_INVALID', '缺少 Antigravity Access Token。');
+
+  const startedAt = Date.now();
+  const clampedReqTimeout = Math.max(200, Number(requestTimeoutMs) || 5_000);
+  const clampedTotalTimeout = Math.max(clampedReqTimeout, Number(totalTimeoutMs) || 14_000);
+  const effectiveRetryDelays = Array.isArray(retryDelaysMs) ? retryDelaysMs.slice(0, 1) : [];
+  const remainingBudgetMs = () => Math.max(0, clampedTotalTimeout - (Date.now() - startedAt));
+  const nextTimeoutMs = () => {
+    const left = remainingBudgetMs();
+    if (left < 200) return 0;
+    return Math.min(clampedReqTimeout, left);
+  };
 
   // Query primary daily-cloudcode-pa first (matching jlcodes99/cockpit-tools):
   // loadCodeAssist -> fetchAvailableModels + retrieveUserQuotaSummary (real 5h & Weekly buckets).
@@ -1513,6 +2016,11 @@ export async function fetchAntigravityQuota({
     let epProjectId = null;
     let epTier = null;
     let epCredits = [];
+
+    const loadTimeout = nextTimeoutMs();
+    if (!loadTimeout) {
+      throw Object.assign(new Error('Antigravity 配额查询超时 (network)。'), { code: 'REQUEST_TIMEOUT', status: 0, isNetworkError: true });
+    }
     const loadRes = await httpRequestWithProxy({
       url: `${base}/v1internal:loadCodeAssist`,
       method: 'POST',
@@ -1530,8 +2038,14 @@ export async function fetchAntigravityQuota({
         },
       },
       proxyUrl,
+      timeoutMs: loadTimeout,
+      retryDelaysMs: effectiveRetryDelays,
       fetchImpl,
-    }).catch(() => null);
+    });
+
+    if (loadRes?.status === 401) {
+      return { epIdx, epProjectId, epTier, epCredits, loadRes, modelsRes: loadRes, modelsDenied: null, summaryRes: null };
+    }
 
     if (loadRes?.ok && loadRes.data) {
       const proj = loadRes.data.cloudaicompanionProject;
@@ -1553,12 +2067,18 @@ export async function fetchAntigravityQuota({
       'User-Agent': CLOUD_CODE_USER_AGENT,
     };
 
+    const modelsTimeout = nextTimeoutMs();
+    if (!modelsTimeout) {
+      throw Object.assign(new Error('Antigravity 配额查询超时 (network)。'), { code: 'REQUEST_TIMEOUT', status: 0, isNetworkError: true });
+    }
     const modelsRes = await httpRequestWithProxy({
       url: `${base}/v1internal:fetchAvailableModels`,
       method: 'POST',
       headers: cloudCodeHeaders,
       body,
       proxyUrl,
+      timeoutMs: modelsTimeout,
+      retryDelaysMs: effectiveRetryDelays,
       fetchImpl,
     });
 
@@ -1566,13 +2086,16 @@ export async function fetchAntigravityQuota({
     const shouldQuerySummary = Boolean(modelsRes?.ok) || (modelsRes?.status === 403 && !modelsDenied?.explicit);
 
     let summaryRes = null;
-    if (shouldQuerySummary) {
+    const summaryTimeout = shouldQuerySummary ? nextTimeoutMs() : 0;
+    if (shouldQuerySummary && summaryTimeout) {
       summaryRes = await httpRequestWithProxy({
         url: `${base}/v1internal:retrieveUserQuotaSummary`,
         method: 'POST',
         headers: cloudCodeHeaders,
         body,
         proxyUrl,
+        timeoutMs: summaryTimeout,
+        retryDelaysMs: [],
         fetchImpl,
       }).catch(() => null);
     }
@@ -1590,6 +2113,7 @@ export async function fetchAntigravityQuota({
   let firstErrorRes = null;
 
   for (let idx = 0; idx < endpoints.length; idx += 1) {
+    if (idx > 0 && remainingBudgetMs() < 400) break;
     const base = endpoints[idx];
     let res;
     try {
@@ -1601,6 +2125,11 @@ export async function fetchAntigravityQuota({
     if (!projectId && res.epProjectId) projectId = res.epProjectId;
     if (res.epTier && (tier === 'FREE' || idx === 0)) tier = res.epTier;
     if (!credits.length && res.epCredits.length) credits = res.epCredits;
+
+    if (res.modelsRes?.status === 401 || res.loadRes?.status === 401) {
+      firstErrorRes = res.modelsRes?.status === 401 ? res.modelsRes : res.loadRes;
+      break;
+    }
 
     const summaryParsed = res.summaryRes?.ok
       ? parseQuotaSummaryResponse(res.summaryRes.data)
@@ -1655,6 +2184,7 @@ export async function fetchAntigravityQuota({
       firstErrorRes,
     );
     err.isForbidden = isForbidden;
+    err.isNetworkError = !err.status;
     if (summaryError?.reason) err.reason = summaryError.reason;
     throw err;
   }
@@ -2371,6 +2901,7 @@ export function createOAuthAccountFlowManager({
             try {
               const cookieValue = captured?.cookieValue || '';
               const email = captured?.email || null;
+              const viewerId = normalizeMetaMuseViewerId(captured?.viewerId ?? captured?.extraMeta?.viewerId ?? null);
               const capturedCookies = Array.isArray(captured?.capturedCookies)
                 ? captured.capturedCookies
                 : (Array.isArray(captured?.extraMeta?.capturedCookies) ? captured.extraMeta.capturedCookies : null);
@@ -2380,23 +2911,29 @@ export function createOAuthAccountFlowManager({
               const authSource = typeof captured?.authSource === 'string' && captured.authSource.trim()
                 ? captured.authSource.trim()
                 : (typeof captured?.extraMeta?.authSource === 'string' ? captured.extraMeta.authSource.trim() : 'cookie');
+              const museParsed = appId === 'metamuse' && captured?.usageData ? extractMetaMuseQuotas(captured.usageData) : null;
+              const resolvedPlan = captured?.plan || museParsed?.plan || null;
+              const fallbackLabel = viewerId
+                ? `${webSpec.labelPrefix} · ID ${viewerId}`
+                : `${webSpec.labelPrefix} (${flow.alias})`;
               const account = await onAccountAuthorized({
                 appId,
                 alias: flow.alias,
                 email,
-                label: email || captured?.label || `${webSpec.labelPrefix} (${flow.alias})`,
-                plan: captured?.plan || null,
+                label: email || captured?.label || fallbackLabel,
+                plan: resolvedPlan,
                 usageData: captured?.usageData || null,
                 oauthToken: appId === 'cursor' && cookieValue.includes('%3A%3A')
                   ? decodeURIComponent(cookieValue).split('::').slice(1).join('::') || null
                   : (captured?.accessToken || null),
                 refreshToken: captured?.refreshToken || null,
-                quotaState: captured?.usageData ? 'synced' : 'local_detected',
+                quotaState: (captured?.usageData && (!museParsed || museParsed.quotas.length)) ? 'synced' : (appId === 'metamuse' ? 'container_ready' : 'local_detected'),
                 source: 'oauth',
                 extraMeta: {
                   sessionCookie: cookieValue || null,
                   cookieName: captured?.cookieName || (cookieValue ? webSpec.cookieNames[0] : null),
                   ...(captured?.extraMeta || {}),
+                  ...(viewerId ? { viewerId } : {}),
                   ...(capturedCookies && capturedCookies.length ? { capturedCookies } : {}),
                   ...(localStorageSeed ? { localStorageSeed } : {}),
                   authSource,

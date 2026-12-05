@@ -20,7 +20,7 @@ const server=createServer(async(req,res)=>{
   if(url.pathname==='/api/v1/client/device/sessions'&&req.method==='POST'){
     let raw='';for await(const part of req)raw+=part;const body=JSON.parse(raw);
     assert.equal(body.redirectUri,redirectUri);assert.equal(body.authorizationCode,'local-smoke-code');assert.ok(body.codeVerifier.length>=43);exchanges++;
-    send(201,{device:{id:'11111111-1111-4111-8111-111111111111',platform:'windows',appVersion:'0.2.3',status:'active',createdAt:new Date().toISOString()},session:{accessToken:'nda_local-smoke-fixture-only',refreshToken:'ndr_local-smoke-fixture-only',expiresIn:600,refreshExpiresAt:new Date(Date.now()+86400000).toISOString(),scope:['customer.read','catalog.read','identity.read','tunnel.read','tunnel.heartbeat']}});return;
+    send(201,{device:{id:'11111111-1111-4111-8111-111111111111',platform:'windows',appVersion:'0.2.4',status:'active',createdAt:new Date().toISOString()},session:{accessToken:'nda_local-smoke-fixture-only',refreshToken:'ndr_local-smoke-fixture-only',expiresIn:600,refreshExpiresAt:new Date(Date.now()+86400000).toISOString(),scope:['customer.read','catalog.read','identity.read','tunnel.read','tunnel.heartbeat']}});return;
   }
   if(url.pathname==='/api/v1/client/tunnel/heartbeat'&&req.method==='POST'){
     assert.equal(req.headers.authorization,'Bearer nda_local-smoke-fixture-only');
@@ -62,7 +62,7 @@ try{
   assert.deepEqual(errors,[]);
   await electron.close();
   electron=null;
-  assert.ok(heartbeats.some(h=>h.deviceId==='11111111-1111-4111-8111-111111111111'&&h.clientVersion==='0.2.3'&&h.localProxy?.host==='127.0.0.1'&&h.localProxy?.port===17899&&h.localProxy?.state==='stopped'),'before-quit must emit bounded stopped heartbeat with clientVersion 0.2.3');
+  assert.ok(heartbeats.some(h=>h.deviceId==='11111111-1111-4111-8111-111111111111'&&h.clientVersion==='0.2.4'&&h.localProxy?.host==='127.0.0.1'&&h.localProxy?.port===17899&&h.localProxy?.state==='stopped'),'before-quit must emit bounded stopped heartbeat with clientVersion 0.2.4');
   assert.ok((await stat(path.join(userdata,'noya-device-session-v1.bin'))).size>0,'normal quit must preserve device session');
   console.log(JSON.stringify({result:'passed',exchangeCount:exchanges,shutdownHeartbeatCount:heartbeats.length,secureStore:true,renderer:'local packaged source',productionTraffic:false}));
 }finally{if(electron)await electron.close();server.closeAllConnections();server.close();}

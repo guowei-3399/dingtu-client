@@ -88,6 +88,11 @@ test('packaged preload executes in the restricted sandbox and exposes only immut
     assert.equal(res.ok, true, `Expected ${op} to pass preload allowlist`);
   }
   assert.throws(() => api.accounts.invoke('accounts.exec'));
+  for (const op of ['agent.adapters', 'agent.list', 'agent.inspect', 'agent.create', 'agent.ensure', 'agent.start', 'agent.stop', 'agent.remove', 'agent.closeApp', 'agent.isRunning']) {
+    const aRes = await api.agent.invoke(op, {});
+    assert.equal(aRes.ok, true, `Expected ${op} to pass preload allowlist`);
+  }
+  assert.throws(() => api.agent.invoke('agent.exec'));
   assert.throws(()=>api.browser.open('https://evil.test','browser-1'));
   assert.throws(()=>api.browser.open('claude','../escape'));
   assert.doesNotThrow(() => api.browser.open('claude', 'main', { appShell: true, engine: 'chrome_app' }));

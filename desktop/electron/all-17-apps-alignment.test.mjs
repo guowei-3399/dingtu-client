@@ -983,3 +983,84 @@ test('Claude Web (claude) hydrates real email + 5h/7d quotas over placeholder se
     try { rmSync(root, { recursive: true, force: true }); } catch {}
   }
 });
+
+test('Meta Muse aligns with web-container quota apps: hydrates viewer_id + dual quotas (Free plan & Additional tokens) and degrades cleanly', async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'dingtu-muse-align-'));
+  try {
+    const ss = makeSafeStorage();
+    const mgr = createWorkbenchAccountManager({
+      platform: 'windows',
+      homeDir: root,
+      appDataDir: root,
+      filePath: path.join(root, 'vault.enc'),
+      safeStorage: ss,
+      environmentModeProvider: () => 'own_network',
+      launcher: { inspect: async () => ({ status: 'container', path: null }) },
+      webSessionProber: async ({ appId, instanceId }) => {
+        if (appId !== 'metamuse') return null;
+        if (instanceId === 'main') {
+          return {
+            viewerId: '1020304050',
+            plan: 'FREE',
+            sessionVerified: true,
+            accessToken: 'muse_align_tok_1234567890',
+            usageData: {
+              success: true,
+              subscription: {
+                subscriptionType: 'FREE',
+                tier: { tierId: 'hatch_free', name: 'Muse Free', tierCode: 'HATCH_FREE', isPaid: false, rank: 0 },
+                usage: { state: 'METERED', percentUsed: 0, resetsAt: 1796311279, quotaStatus: 'SUFFICIENT' },
+                statusSubtitle: 'Weekly limit resets on Dec 3',
+                usageRowLabel: 'Free plan',
+                usageRowValueLabel: '0% used',
+                topupBalance: 40000000,
+                topupTotal: 40000000,
+                topupRowLabel: 'Additional tokens',
+                topupRowValueLabel: '0% used (1B tokens left)',
+              },
+            },
+          };
+        }
+        return { viewerId: '6070809010', sessionVerified: true, usageData: null };
+      },
+    });
+
+    mgr.upsertAuthorizedAccount({
+      appId: 'metamuse',
+      alias: 'main',
+      label: 'Meta Muse 已授权会话 #315f00',
+      source: 'isolated-container',
+      quotaState: 'container_ready',
+    });
+    mgr.upsertAuthorizedAccount({
+      appId: 'metamuse',
+      alias: 'muse-degraded',
+      label: 'Meta Muse 已授权会话 #8899aa',
+      source: 'isolated-container',
+      quotaState: 'container_ready',
+    });
+
+    await mgr.refreshQuota({ appId: 'metamuse' });
+    const accounts = mgr.list('metamuse').accounts;
+
+    const mainSlot = accounts.find(a => a.id === 'main');
+    assert.equal(mainSlot.label, 'Meta Muse · ID 1020304050');
+    assert.equal(mainSlot.plan, 'FREE');
+    assert.equal(mainSlot.quotaState, 'synced');
+    assert.equal(mainSlot.quotas.length, 2);
+    assert.equal(mainSlot.quotas[0].id, 'weekly_plan');
+    assert.equal(mainSlot.quotas[0].label, 'Free plan');
+    assert.equal(mainSlot.quotas[0].remainingPct, 100);
+    assert.equal(mainSlot.quotas[1].id, 'additional_tokens');
+    assert.equal(mainSlot.quotas[1].label, 'Additional tokens');
+    assert.equal(mainSlot.quotas[1].remainingPct, 100);
+    assert.equal(mainSlot.quotas[1].statusHint, '永不过期');
+
+    const degradedSlot = accounts.find(a => a.id === 'muse-degraded');
+    assert.equal(degradedSlot.label, 'Meta Muse · ID 6070809010');
+    assert.equal(degradedSlot.quotaState, 'container_ready');
+    assert.equal(degradedSlot.lastError, null);
+  } finally {
+    try { rmSync(root, { recursive: true, force: true }); } catch {}
+  }
+});

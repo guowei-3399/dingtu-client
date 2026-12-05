@@ -116,6 +116,8 @@ try {
       closedApps: [],
       inspectedApps: [],
       startedProfiles: [],
+      agentCreateCalls: [],
+      agentEnsureCalls: [],
       closeAppOverride: null,
       importLocalCalls: [],
       totpSaved: [],
@@ -356,11 +358,28 @@ try {
             return { ok: true, value: { appId: args.appId || 'claude-code', status: 'installed', activation: 'immediate' } };
           }
           if (op === 'agent.create') {
+            v2Control.agentCreateCalls.push({ alias: args.alias, appId: args.appId, relayId: args.relayId || null });
             v2Control.lastCreatedRelayIds.push(args.relayId || null);
-            if (!v2Control.agentProfiles.some(p => p.profileId === args.alias)) {
-              v2Control.agentProfiles.push({ profileId: args.alias, appId: args.appId, appName: args.appId, status: 'stopped', pid: null, activation: 'immediate', relayId: args.relayId || null });
+            const existing = v2Control.agentProfiles.find(p => p.profileId === args.alias);
+            if (existing) {
+              return { ok: false, error: { code: 'PROFILE_ALIAS_CONFLICT', message: '应用实例名称已经存在，请更换其他名称或直接启动已有实例。' } };
             }
-            return { ok: true, value: { profileId: args.alias, status: 'ready' } };
+            v2Control.agentProfiles.push({ profileId: args.alias, appId: args.appId, appName: args.appId, status: 'stopped', pid: null, activation: 'immediate', relayId: args.relayId || null });
+            return { ok: true, value: { profileId: args.alias, appId: args.appId, status: 'ready', relayId: args.relayId || null } };
+          }
+          if (op === 'agent.ensure') {
+            v2Control.agentEnsureCalls.push({ alias: args.alias, appId: args.appId, relayId: args.relayId || null });
+            v2Control.lastCreatedRelayIds.push(args.relayId || null);
+            const existing = v2Control.agentProfiles.find(p => p.profileId === args.alias);
+            if (existing) {
+              if (existing.appId && existing.appId !== args.appId) {
+                return { ok: false, error: { code: 'PROFILE_ALIAS_CONFLICT', message: '应用实例名称已经存在，请更换其他名称或直接启动已有实例。' } };
+              }
+              existing.relayId = args.relayId || null;
+              return { ok: true, value: { profileId: existing.profileId, appId: existing.appId, status: existing.status, relayId: existing.relayId } };
+            }
+            v2Control.agentProfiles.push({ profileId: args.alias, appId: args.appId, appName: args.appId, status: 'stopped', pid: null, activation: 'immediate', relayId: args.relayId || null });
+            return { ok: true, value: { profileId: args.alias, appId: args.appId, status: 'ready', relayId: args.relayId || null } };
           }
           if (op === 'agent.start') {
             v2Control.startedProfiles.push(args.instanceId);
@@ -898,7 +917,17 @@ try {
     if (ccMain && !ccMain.quotas.some(q => q.id === 'seven_day')) {
       ccMain.quotas.push({ id: 'seven_day', label: '7d 限额', remainingPct: 82, usedText: '82% 剩余', resetAt: new Date(Date.now() + 86400_000).toISOString(), tone: 'high' });
     }
+    window.v2Control.openBrowsers.push({ appId: 'manus', name: 'Manus', instanceId: 'manus-kpi-probe', appShell: true, mode: 'own_network', status: 'opened' });
     window.v2Control.openBrowsers.push({ appId: 'metamuse', name: 'Meta Muse', instanceId: 'muse-kpi-probe', appShell: true, mode: 'own_network', status: 'opened' });
+    window.v2Control.accounts.push({
+      id: 'muse-kpi-probe', appId: 'metamuse', label: 'Meta Muse · ID 1234567890', email: null,
+      plan: 'FREE', source: 'isolated-container', isActive: true, status: 'ready', quotaState: 'synced',
+      quotas: [
+        { id: 'weekly_plan', label: 'Free plan', remainingPct: 100, usedText: '0% used', resetAt: new Date(1796311279 * 1000).toISOString(), statusHint: 'Weekly limit resets on Dec 3', tone: 'high' },
+        { id: 'additional_tokens', label: 'Additional tokens', remainingPct: 100, usedText: '0% used (1B tokens left)', resetAt: null, statusHint: '永不过期', tone: 'high' },
+      ],
+    });
+    window.v2Control.activeByApp.metamuse = 'muse-kpi-probe';
     window.v2Control.agentProfiles.push({ profileId: 'cursor-main', appId: 'cursor', appName: 'Cursor', status: 'running', pid: 5511 });
     window.v2Control.accounts.push({
       id: 'main', appId: 'cursor', label: 'cursor-pro@dingtu.test', email: 'cursor-pro@dingtu.test',
@@ -910,13 +939,34 @@ try {
   });
   await page.waitForFunction(() => document.querySelector('[data-kpi-running-quota="five-hour"]')?.innerText.includes('5h 76% · 周 82%'));
   await page.locator('.common-tools-bar [data-overview-select-app="metamuse"]').click();
+  await page.waitForFunction(() => {
+    const card = document.querySelector('.overview-account-card')?.innerText || '';
+    return card.includes('Meta Muse · ID 1234567890') && card.includes('Free plan') && card.includes('Additional tokens') && card.includes('永不过期');
+  });
+  assert.equal(await page.locator('.overview-quota-head [data-action="refresh-single-quota"][data-app-id="metamuse"]').count(), 1, 'Meta Muse overview card must expose inline single-account refresh');
+  await page.evaluate(async () => {
+    const museAcct = window.v2Control.accounts.find(a => a.appId === 'metamuse' && a.id === 'muse-kpi-probe');
+    if (museAcct) { museAcct.quotaState = 'container_ready'; museAcct.quotas = []; }
+    await syncDesktopWorkbench();
+  });
+  await page.locator('.overview-quota-head [data-action="refresh-single-quota"][data-app-id="metamuse"]').click();
+  await page.waitForFunction(() => Boolean(document.getElementById('toast')?.textContent));
+  const museToast = await page.locator('#toast').innerText();
+  assert.doesNotMatch(museToast, /该应用暂无公开线上配额接口/, 'Meta Muse refresh toast must never claim no public online quota API');
+  await page.evaluate(async () => {
+    window.v2Control.openBrowsers = window.v2Control.openBrowsers.filter(b => b.instanceId !== 'muse-kpi-probe');
+    window.v2Control.accounts = window.v2Control.accounts.filter(a => !(a.appId === 'metamuse' && a.id === 'muse-kpi-probe'));
+    delete window.v2Control.activeByApp.metamuse;
+    state.selectedApp = 'manus';
+    await syncDesktopWorkbench();
+  });
   await page.waitForFunction(() => document.querySelector('[data-kpi-running-quota="web-session"]')?.innerText.includes('会话在线')
     && document.querySelector('[data-kpi-running-quota="web-session"]')?.innerText.includes('无 5h 窗口'));
   await page.locator('.common-tools-bar [data-overview-select-app="cursor"]').click();
   await page.waitForFunction(() => document.querySelector('[data-kpi-running-quota="cycle"]')?.innerText.includes('84%')
     && document.querySelector('[data-kpi-running-quota="cycle"]')?.innerText.includes('无 5h 窗口'));
   await page.evaluate(async () => {
-    window.v2Control.openBrowsers = window.v2Control.openBrowsers.filter(b => b.instanceId !== 'muse-kpi-probe');
+    window.v2Control.openBrowsers = window.v2Control.openBrowsers.filter(b => b.instanceId !== 'manus-kpi-probe');
     window.v2Control.agentProfiles = window.v2Control.agentProfiles.filter(p => p.profileId !== 'cursor-main');
     await window.NoyaDesktop.accounts.invoke('accounts.switch', { appId: 'claude-code', accountId: 'team3' }).catch(() => null);
     window.v2Control.activeByApp['claude-code'] = 'work-3';
@@ -1254,6 +1304,85 @@ try {
   await page.evaluate(() => { window.v2Control.closeAppOverride = null; });
   assertionsPassed += 4;
 
+  // P1 PROFILE_ALIAS_CONFLICT regression:
+  // 1) Repeated normal launches reuse same-app profile via agent.ensure (zero agent.create collisions);
+  // 2) New named instance dialog strictly blocks duplicate same-app and cross-app aliases without calling agent.start.
+  await page.evaluate(() => {
+    window.v2Control.agentCreateCalls = [];
+    window.v2Control.agentEnsureCalls = [];
+    window.v2Control.startedProfiles = [];
+    window.v2Control.agentProfiles = window.v2Control.agentProfiles.filter(
+      p => !['antigravity-main', 'cursor-named-1'].includes(p.profileId),
+    );
+  });
+  await page.evaluate(async () => {
+    await quickLaunchApp('antigravity');
+    const ag = window.v2Control.agentProfiles.find(p => p.profileId === 'antigravity-main');
+    if (ag) ag.status = 'stopped';
+    await quickLaunchApp('antigravity');
+  });
+  const repeatLaunchCheck = await page.evaluate(() => ({
+    createCalls: [...window.v2Control.agentCreateCalls],
+    ensureCalls: [...window.v2Control.agentEnsureCalls],
+    started: [...window.v2Control.startedProfiles],
+    profiles: window.v2Control.agentProfiles.filter(p => p.profileId === 'antigravity-main').map(p => ({ profileId: p.profileId, appId: p.appId })),
+  }));
+  assert.equal(repeatLaunchCheck.createCalls.length, 0, 'Repeated normal launches must use agent.ensure instead of blind agent.create');
+  assert.equal(repeatLaunchCheck.ensureCalls.filter(c => c.alias === 'antigravity-main' && c.appId === 'antigravity').length, 2);
+  assert.equal(repeatLaunchCheck.started.filter(id => id === 'antigravity-main').length, 2);
+  assert.equal(repeatLaunchCheck.profiles.length, 1);
+
+  // Switch to Cursor instances tab & open New Instance dialog
+  await page.locator('#pinned-app-rail [data-open-workspace="cursor"]').click();
+  await page.locator('[data-workspace-tab="instances"]').click();
+  await page.locator('[data-action="open-workbench-modal"]').click();
+  await page.locator('#workbench-instance-alias').fill('cursor-named-1');
+  await page.locator('#workbench-submit-btn').click();
+  await page.waitForFunction(() => document.querySelector('.workbench-instance-list')?.innerText.includes('cursor-named-1'));
+
+  // Re-open dialog and try to create duplicate same-app alias 'cursor-named-1' -> must block in modal & NOT start
+  await page.evaluate(() => { window.v2Control.startedProfiles = []; });
+  await page.locator('[data-action="open-workbench-modal"]').click();
+  await page.locator('#workbench-instance-alias').fill('cursor-named-1');
+  await page.locator('#workbench-submit-btn').click();
+  await page.waitForFunction(() => document.getElementById('workbench-instance-error')?.textContent.includes('已存在'));
+  assert.equal(await page.evaluate(() => window.v2Control.startedProfiles.length), 0, 'Duplicate same-app alias in New Instance dialog must never call agent.start');
+
+  // Try cross-app alias 'antigravity-main' in Cursor New Instance dialog -> must block & preserve Antigravity profile
+  await page.locator('#workbench-instance-alias').fill('antigravity-main');
+  await page.locator('#workbench-submit-btn').click();
+  await page.waitForFunction(() => document.getElementById('workbench-instance-error')?.textContent.includes('已被其他应用'));
+  const crossModalCheck = await page.evaluate(() => ({
+    startedCount: window.v2Control.startedProfiles.length,
+    agOwner: window.v2Control.agentProfiles.find(p => p.profileId === 'antigravity-main')?.appId,
+  }));
+  assert.equal(crossModalCheck.startedCount, 0, 'Cross-app alias collision must never call agent.start');
+  assert.equal(crossModalCheck.agOwner, 'antigravity', 'Cross-app alias collision must never overwrite original appId');
+  await page.locator('#workbench-instance-dialog [data-action="close-workbench-dialog"]').first().click();
+  await page.locator('#pinned-app-rail [data-open-workspace="claude-code"]').click();
+  await page.waitForSelector('[data-account-card="work-2"]', { timeout: 5000 });
+
+  // Verify switchHistory popover renders real formatted timestamps + '切换激活' for BOTH legacy ISO strings and structured { at, action } entries (never blank '· 操作')
+  await page.evaluate(async () => {
+    const w2 = window.v2Control.accounts.find(a => a.appId === 'claude-code' && a.id === 'work-2');
+    if (w2) {
+      w2.lastSwitchedAt = '2026-11-27T13:47:00.000Z';
+      w2.switchHistory = [
+        '2026-11-27T13:47:00.000Z',
+        { at: '2026-11-26T09:15:00.000Z', action: 'switch' },
+      ];
+    }
+    await syncDesktopWorkbench();
+  });
+  await page.locator('[data-account-card="work-2"] [data-action="toggle-switch-history"]').click();
+  await page.waitForSelector('[data-account-card="work-2"] .account-history-popover', { timeout: 3000 });
+  const histText = await page.locator('[data-account-card="work-2"] .account-history-popover').innerText();
+  assert.match(histText, /2026\/11\/27 \d{2}:\d{2} · 切换激活/, 'Legacy string switchHistory item must render timestamp + 切换激活');
+  assert.match(histText, /2026\/11\/26 \d{2}:\d{2} · 切换激活/, 'Structured switchHistory item must render timestamp + 切换激活');
+  assert.doesNotMatch(histText, /^\s*·\s*操作/m, 'switchHistory popover must never render blank timestamp with · 操作');
+  await page.locator('[data-account-card="work-2"] [data-action="toggle-switch-history"]').click();
+  assertionsPassed += 12;
+
   // Verify light-orange toast (#fff7ed), invalid badge on right of 加备注 row, dock auto-hide only when connected, & splash scrollbar lock
   const uiPolishCheck = await page.evaluate(async () => {
     notify('颜色对比测试提示');
@@ -1386,7 +1515,7 @@ try {
   // Check Antigravity account-grid & version pill
   await page.locator('#pinned-app-rail [data-open-workspace="antigravity"]').click();
   await page.waitForSelector('.account-grid .account-card', { timeout: 5000 });
-  assert.match(await page.locator('.cockpit-version-pill').innerText(), /v0\.2\.3/);
+  assert.match(await page.locator('.cockpit-version-pill').innerText(), /v0\.2\.4/);
   assertionsPassed += 1;
 
   for (const tier of responsiveTiers) {
@@ -1450,7 +1579,7 @@ try {
     return {
       mainWidth: mainEl ? Math.round(mainEl.getBoundingClientRect().width) : 0,
       noOverflow: document.documentElement.scrollWidth <= window.innerWidth,
-      aboutVersion: document.body.innerText.includes('v0.2.3'),
+      aboutVersion: document.body.innerText.includes('v0.2.4'),
       hasTwoColumnsSideBySide: Boolean(leftRect && rightRect && rightRect.left > leftRect.left + 100 && Math.abs(leftRect.top - rightRect.top) < 40),
       metricCards,
       copyBtns,
@@ -1817,7 +1946,7 @@ try {
     return loadPublicSiteConfig({ silent: false });
   });
   await v134Page.locator('#force-upgrade-overlay').waitFor({ state: 'visible', timeout: 4000 });
-  assert.match(await v134Page.locator('#force-upgrade-overlay').innerText(), /v0\.2\.3.*v0\.3\.0/);
+  assert.match(await v134Page.locator('#force-upgrade-overlay').innerText(), /v0\.2\.4.*v0\.3\.0/);
   await v134Page.locator('#force-upgrade-overlay [data-action="open-release-download"]').click();
   await v134Page.waitForFunction(() => window.v134Control.downloadOpenCalls === 1, { timeout: 3000 });
   // Restore minimumVersion so overlay closes before testing structured revocation card
