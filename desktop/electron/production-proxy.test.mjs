@@ -1101,4 +1101,384 @@ test('dead-slot TUN-spoof fast recovery: 1ms fake tcp.ok + EOF/consecutive probe
   await flushAsync();
   assert.equal(promoteCalls.length, 4, '1st EOF burst with prior exit probe failure under 3ms local TUN spoof must trigger fast renew');
   assert.ok(audited.filter(e => e.event === 'proxy_fast_renewal_triggered').length >= 4);
+
+  // 11. P2 THIRD_PARTY_TUN_HIJACK diagnostic hint:
+  // Normal 42ms RTT exit probe failure does NOT raise hijack hint
+  controller.notifyExitProbeSucceeded();
+  assert.equal(controller.status().localConflictHint, undefined);
+  await controller.notifyExitProbeFailed({ tcpOk: true, clientToOriginMs: 42, errorCode: 'EXIT_PROBE_FAILED' });
+  await controller.notifyExitProbeFailed({ tcpOk: true, clientToOriginMs: 40, errorCode: 'REQUEST_TIMEOUT' });
+  assert.equal(controller.status().localConflictHint, undefined, 'Normal remote RTT must never trigger THIRD_PARTY_TUN_HIJACK');
+
+  // macOS/Windows real fingerprint: DATA_PLANE_UPSTREAM_TLS_ERROR + 1ms TCP + REQUEST_TIMEOUT raises THIRD_PARTY_TUN_HIJACK immediately
+  currentTime += 130_000;
+  controller.notifyDataPlaneError({ source: 'backend_stderr', errorCode: 'DATA_PLANE_UPSTREAM_TLS_ERROR' });
+  await controller.notifyExitProbeFailed({ tcpOk: true, clientToOriginMs: 1, errorCode: 'REQUEST_TIMEOUT' });
+  await flushAsync();
+  assert.deepEqual(controller.status().localConflictHint, { code: 'THIRD_PARTY_TUN_HIJACK', clientToOriginMs: 1 });
+
+  // Healthy exit probe automatically clears localConflictHint
+  controller.notifyExitProbeSucceeded();
+  assert.equal(controller.status().localConflictHint, undefined);
+
+  // 2 consecutive <=2ms EXIT_PROBE_FAILED failures without data-plane error also raise THIRD_PARTY_TUN_HIJACK
+  // and preserve the hint across fast-renewal until a healthy exit probe succeeds (or tunnel stops).
+  currentTime += 130_000;
+  await controller.notifyExitProbeFailed({ tcpOk: true, clientToOriginMs: 2, errorCode: 'EXIT_PROBE_FAILED' });
+  assert.equal(controller.status().localConflictHint, undefined, 'Single <=2ms probe failure without data-plane error waits for confirmation');
+  await controller.notifyExitProbeFailed({ tcpOk: true, clientToOriginMs: 2, errorCode: 'EXIT_PROBE_FAILED' });
+  await flushAsync();
+  assert.deepEqual(controller.status().localConflictHint, { code: 'THIRD_PARTY_TUN_HIJACK', clientToOriginMs: 2 });
+  controller.notifyExitProbeSucceeded();
+  assert.equal(controller.status().localConflictHint, undefined);
+
+  // Tunnel stop also clears localConflictHint
+  controller.notifyDataPlaneError({ source: 'backend_stderr', errorCode: 'DATA_PLANE_UPSTREAM_TLS_ERROR' });
+  await controller.notifyExitProbeFailed({ tcpOk: true, clientToOriginMs: 1, errorCode: 'REQUEST_TIMEOUT' });
+  assert.deepEqual(controller.status().localConflictHint, { code: 'THIRD_PARTY_TUN_HIJACK', clientToOriginMs: 1 });
+  controller.stop();
+  assert.equal(controller.status().localConflictHint, undefined);
+});
+
+test('R1 & R6-3: safe_tunnel starts single-process sing-box config and refreshes topology on renewal without strong_tun modules', async () => {
+  const signedConfig = {
+    inbounds: [{ type: 'mixed', listen: '127.0.0.1', listen_port: 17899 }],
+    outbounds: [{
+      type: 'vless',
+      tag: 'noya-device',
+      server: 'edge.noyapi.cn',
+      server_port: 28443,
+      uuid: '11111111-1111-4111-8111-111111111111',
+      flow: 'xtls-rprx-vision',
+      tls: { enabled: true, server_name: 'edge.noyapi.cn', utls: { enabled: true, fingerprint: 'chrome' } },
+    }],
+    route: { final: 'noya-device' },
+  };
+  let currentTopology = {
+    physicalInterface: '以太网',
+    physicalIpv4: '192.168.1.4',
+    thirdPartyTun: { detected: true, interfaces: ['Meta'], fakeIpDetected: true },
+    systemProxy: { detected: true, endpoint: '127.0.0.1:7897', port: 7897, suspectedClash: true },
+  };
+  let running = false;
+  let probeCalls = 0;
+  const startCalls = [];
+  const reloadCalls = [];
+  const origins = [];
+
+  const proxy = {
+    isRunning: () => running,
+    status: () => ({ state: running ? 'running' : 'stopped', host: '127.0.0.1', port: 17899, lastExit: null }),
+    startConfig: async input => {
+      startCalls.push(input);
+      running = true;
+      return { state: 'running' };
+    },
+    reloadConfig: async input => {
+      reloadCalls.push(input);
+      return { state: 'running', reused: true };
+    },
+    stop: () => { running = false; return { state: 'stopped' }; },
+  };
+
+  const controller = createProductionProxyController({
+    binary: 'bundled-sing-box',
+    configPath: 'runtime.json',
+    hasBinary: () => true,
+    loadTransport: () => ({ getConfig() {} }),
+    environmentModeProvider: () => 'safe_tunnel',
+    probeNetworkTopology: async () => {
+      probeCalls += 1;
+      return currentTopology;
+    },
+    resolveHostIps: async () => ['203.0.113.10'],
+    resolvePhysicalDns: () => '192.168.1.1',
+    onOriginResolved: ev => origins.push(ev),
+    auth: {
+      productionConfig: async () => ({
+        data_source: 'production',
+        config: signedConfig,
+        expiresAt: new Date(Date.now() + 600_000).toISOString(),
+        bindingRevision: 'binding-1',
+        configRevision: 'cfg-' + 'a'.repeat(64),
+      }),
+    },
+    proxy,
+  });
+
+  await controller.start();
+  assert.equal(running, true);
+  assert.equal(startCalls.length, 1);
+  assert.equal(probeCalls, 1);
+  assert.equal(origins[0]?.originIp, '203.0.113.10');
+
+  currentTopology = { ...currentTopology, physicalInterface: 'WLAN', physicalIpv4: '192.168.1.9' };
+  controller.notifySessionRefreshed();
+  await new Promise(r => setTimeout(r, 30));
+  assert.equal(reloadCalls.length, 1);
+  assert.equal(probeCalls, 2);
+
+  controller.stop();
+  assert.equal(running, false);
+});
+
+test('C2: host network watcher debounces NIC/DNS switches, ignores transient link drops, clears DNS/IP caches, and forces reload restart', async () => {
+  let currentTime = Date.parse('2026-11-30T00:00:00Z');
+  let running = false;
+  let round = 0;
+  let currentDns = '192.168.1.1';
+  let currentTopology = {
+    physicalInterface: '以太网',
+    physicalIpv4: '192.168.1.4',
+    thirdPartyTun: { detected: false, interfaces: [], fakeIpDetected: false },
+    systemProxy: { detected: false, endpoint: null, port: null, suspectedClash: false },
+  };
+  let resolveHostCalls = 0;
+  const promoteCalls = [];
+  const audited = [];
+  const telemetry = [];
+  const timers = new Map();
+  const intervals = new Map();
+  let timerSeq = 0;
+  let intervalSeq = 0;
+  const flushAsync = async () => {
+    for (let i = 0; i < 4; i += 1) await new Promise(r => setImmediate(r));
+  };
+
+  const controller = createProductionProxyController({
+    now: () => currentTime,
+    schedule: (fn, delay) => { const id = ++timerSeq; timers.set(id, { fn, delay }); return id; },
+    cancelSchedule: id => { timers.delete(id); },
+    scheduleInterval: (fn, delay) => { const id = ++intervalSeq; intervals.set(id, { fn, delay }); return id; },
+    cancelInterval: id => { intervals.delete(id); },
+    networkWatchIntervalMs: 3_000,
+    networkChangeDebounceMs: 800,
+    binary: 'bundled-sing-box',
+    configPath: 'runtime.json',
+    hasBinary: () => true,
+    loadTransport: () => ({ getConfig() {} }),
+    environmentModeProvider: () => 'safe_tunnel',
+    probeNetworkTopology: async () => currentTopology,
+    resolvePhysicalDns: () => currentDns,
+    resolveHostIps: async () => {
+      resolveHostCalls += 1;
+      return ['203.0.113.10'];
+    },
+    onAudit: (event, details) => audited.push(sanitizeAuthAudit(event, details)),
+    onTelemetryEvent: ev => telemetry.push(ev),
+    auth: {
+      snapshot: () => ({ status: 'authenticated' }),
+      productionConfig: async () => {
+        round += 1;
+        return {
+          data_source: 'production',
+          config: {
+            inbounds: [{ type: 'mixed', listen: '127.0.0.1', listen_port: 17899 }],
+            outbounds: [{
+              type: 'vless',
+              tag: 'noya-device',
+              server: 'edge.noyapi.cn',
+              server_port: 28443,
+              uuid: '11111111-1111-4111-8111-111111111111',
+              flow: 'xtls-rprx-vision',
+              tls: { enabled: true, server_name: 'edge.noyapi.cn' },
+            }],
+            route: { final: 'noya-device' },
+          },
+          expiresAt: new Date(currentTime + 600_000).toISOString(),
+          bindingRevision: 'binding-c2',
+          configRevision: 'cfg-' + String(round).padStart(64, '0'),
+        };
+      },
+    },
+    proxy: {
+      isRunning: () => running,
+      status: () => ({ state: running ? 'running' : 'stopped' }),
+      startConfig: async () => {
+        running = true;
+        return { state: 'running' };
+      },
+      reloadConfig: async input => {
+        promoteCalls.push({ forceNewBackend: Boolean(input.forceRestart), config: input.config });
+        return { state: 'running', reused: false };
+      },
+      stop: () => { running = false; return { state: 'stopped' }; },
+    },
+  });
+
+  await controller.start();
+  const callsAfterStart = resolveHostCalls;
+  const watchInterval = [...intervals.values()].find(i => i.delay === 3_000);
+  assert.ok(watchInterval, '3s network watcher interval must be armed');
+
+  // 1. Transient link-drop gap (null physicalInterface) must NOT trigger a premature renew
+  currentTopology = { ...currentTopology, physicalInterface: null, physicalIpv4: null };
+  watchInterval.fn();
+  await flushAsync();
+  assert.equal([...timers.values()].some(t => t.delay === 800), false, 'link drop must not schedule debounce timer');
+  assert.equal(promoteCalls.length, 0);
+
+  // 2. Switch to mobile hotspot WLAN + new DNS 172.20.10.1 -> schedules 800ms debounce timer
+  currentTopology = { ...currentTopology, physicalInterface: 'WLAN', physicalIpv4: '172.20.10.4' };
+  currentDns = '172.20.10.1';
+  watchInterval.fn();
+  await flushAsync();
+  const debounceEntry = [...timers.entries()].find(([, v]) => v.delay === 800);
+  assert.ok(debounceEntry, 'NIC/DNS change must arm 800ms debounce timer');
+  assert.equal(promoteCalls.length, 0, 'must wait for 800ms debounce to settle');
+
+  // 3. Fire debounce -> clears cachedHostIps & cachedPhysicalDns and triggers forced reload
+  timers.delete(debounceEntry[0]);
+  debounceEntry[1].fn();
+  await flushAsync();
+  assert.equal(promoteCalls.length, 1);
+  assert.equal(promoteCalls[0].forceNewBackend, true, 'network switch must pass forceRestart on reload');
+  assert.ok(resolveHostCalls > callsAfterStart, 'cachedHostIps must be cleared before network-switch renew');
+  assert.ok(audited.some(e => e?.event === 'proxy_network_topology_changed'));
+  assert.ok(telemetry.some(e => e.action === 'host_network_changed_renew'));
+
+  controller.stop();
+  assert.equal(intervals.size, 0, 'stopping must clear networkWatchTimer and all intervals');
+});
+
+test('C5: system resume forces reload restart while valid, auto-reconnects after sleep lease expiry (including wake-timer race), and degrades cleanly on revoked/manual stop', async () => {
+  let currentTime = Date.parse('2026-11-30T01:00:00Z');
+  let running = false;
+  let authStatus = 'authenticated';
+  let startFailureCode = null;
+  let stopAndWaitCalls = 0;
+  let startRelayCalls = 0;
+  const promoteCalls = [];
+  const audited = [];
+  const telemetry = [];
+  const timers = new Map();
+  const intervals = new Map();
+  let timerSeq = 0;
+  let intervalSeq = 0;
+  const flushAsync = async () => {
+    for (let i = 0; i < 6; i += 1) await new Promise(r => setImmediate(r));
+  };
+
+  let releaseStopWait = null;
+  const controller = createProductionProxyController({
+    now: () => currentTime,
+    schedule: (fn, delay) => { const id = ++timerSeq; timers.set(id, { fn, delay }); return id; },
+    cancelSchedule: id => { timers.delete(id); },
+    scheduleInterval: (fn, delay) => { const id = ++intervalSeq; intervals.set(id, { fn, delay }); return id; },
+    cancelInterval: id => { intervals.delete(id); },
+    binary: 'bundled-sing-box',
+    configPath: 'runtime.json',
+    hasBinary: () => true,
+    loadTransport: () => ({ getConfig() {} }),
+    resolveHostIps: async () => ['203.0.113.10'],
+    onAudit: (event, details) => audited.push(sanitizeAuthAudit(event, details)),
+    onTelemetryEvent: ev => telemetry.push(ev),
+    auth: {
+      snapshot: () => ({ status: authStatus }),
+      productionConfig: async () => {
+        if (startFailureCode) {
+          const err = Object.assign(new Error('auth revoked'), { code: startFailureCode, status: 401 });
+          throw err;
+        }
+        return {
+          data_source: 'production',
+          config: {
+            inbounds: [{ type: 'mixed', listen: '127.0.0.1', listen_port: 17899 }],
+            outbounds: [{
+              type: 'vless',
+              tag: 'noya-device',
+              server: '203.0.113.10',
+              server_port: 28443,
+              uuid: '11111111-1111-4111-8111-111111111111',
+              tls: { enabled: true, server_name: 'edge.noyapi.cn' },
+            }],
+            route: { final: 'noya-device' },
+          },
+          expiresAt: new Date(currentTime + 600_000).toISOString(),
+          bindingRevision: 'binding-c5',
+          configRevision: 'cfg-' + 'b'.repeat(64),
+        };
+      },
+    },
+    proxy: {
+      isRunning: () => running,
+      status: () => ({ state: running ? 'running' : 'stopped' }),
+      startConfig: async () => {
+        startRelayCalls += 1;
+        running = true;
+        return { state: 'running' };
+      },
+      reloadConfig: async input => {
+        promoteCalls.push({ forceNewBackend: Boolean(input.forceRestart) });
+        return { state: 'running', reused: false };
+      },
+      stop: () => { running = false; return { state: 'stopped' }; },
+      stopAndWait: async () => {
+        stopAndWaitCalls += 1;
+        running = false;
+        if (releaseStopWait) {
+          await releaseStopWait.promise;
+          releaseStopWait = null;
+        }
+        return { state: 'stopped' };
+      },
+    },
+  });
+
+  await controller.start();
+  assert.equal(startRelayCalls, 1);
+
+  // 1. Short sleep (lease still valid): notifySystemResume({ force: true }) forces reload restart
+  currentTime += 60_000;
+  controller.notifySystemResume({ force: true });
+  await flushAsync();
+  assert.equal(promoteCalls.length, 1);
+  assert.equal(promoteCalls[0].forceNewBackend, true, 'resume while valid must pass forceRestart');
+
+  // 2. Long sleep (lease expired while running & authenticated): stops cleanly then auto-starts, projecting state=starting mid-flight
+  currentTime += 900_000;
+  let resolveGate;
+  releaseStopWait = { promise: new Promise(r => { resolveGate = r; }) };
+  controller.notifySystemResume({ force: true });
+  await new Promise(r => setImmediate(r));
+  assert.equal(controller.status().state, 'starting', 'must project starting state during resume auto-reconnect so UI does not flash disconnected');
+  resolveGate();
+  await flushAsync();
+  assert.equal(stopAndWaitCalls, 1);
+  assert.equal(startRelayCalls, 2, 'must auto-reconnect after lease expiry on resume');
+  assert.equal(running, true);
+  assert.ok(audited.some(e => e?.event === 'proxy_resume_auto_reconnect_started'));
+  assert.ok(audited.some(e => e?.event === 'proxy_resume_auto_reconnect_succeeded'));
+  assert.ok(telemetry.some(e => e.action === 'resume_auto_reconnect_succeeded'));
+
+  // 3. OS wake race: watchdogTimer catches lease expiry 200ms BEFORE powerMonitor.on('resume') fires -> still auto-reconnects!
+  currentTime += 900_000;
+  const watchdog = [...intervals.values()][0];
+  watchdog.fn();
+  assert.equal(running, false, 'watchdog stops expired lease immediately');
+  currentTime += 200;
+  controller.notifySystemResume({ force: true });
+  await flushAsync();
+  assert.equal(startRelayCalls, 3, 'resume arriving right after watchdog lease expiry must still auto-reconnect');
+  assert.equal(running, true);
+
+  // 4. Revoked / 401 failure during auto-reconnect degrades cleanly to stopped without crash
+  currentTime += 900_000;
+  startFailureCode = 'AUTH_REQUIRED';
+  controller.notifySystemResume({ force: true });
+  await flushAsync();
+  assert.equal(running, false);
+  assert.equal(controller.status().state, 'stopped');
+  assert.ok(audited.some(e => e?.event === 'proxy_resume_auto_reconnect_failed' && e?.code === 'AUTH_REQUIRED'));
+
+  // 5. Manual stop MUST NOT auto-reconnect on subsequent system resume
+  startFailureCode = null;
+  await controller.start();
+  assert.equal(startRelayCalls, 4);
+  controller.stop();
+  currentTime += 200;
+  controller.notifySystemResume({ force: true });
+  await flushAsync();
+  assert.equal(running, false, 'manually stopped connection must NEVER auto-start on resume');
+  assert.equal(startRelayCalls, 4);
 });

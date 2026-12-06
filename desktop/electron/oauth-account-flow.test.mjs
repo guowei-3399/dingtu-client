@@ -1,34 +1,52 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import zlib from 'node:zlib';
 import {
   CLOUD_CODE_USER_AGENT,
   META_MUSE_FALLBACK_SUBSCRIPTION_ACTION_ID,
   WEB_LOGIN_TARGETS,
   buildCloudCodeUserAgent,
+  buildLoadCodeAssistUserAgent,
   buildWebSessionProfileScript,
+  classifyProbeNetworkReason,
   cookieMatchesOrigins,
   createOAuthAccountFlowManager,
+  createProxyKeepAliveAgent,
   detectAuthorizedWebSession,
   exchangeAntigravityCode,
   extractAuthTokenFromRequestHeaders,
+  extractCloudCodeValidationInfo,
   extractMetaMuseActionIdFromChunk,
   extractMetaMuseChunkUrlsFromHtml,
   extractMetaMuseDeploymentIdFromHtml,
   extractMetaMuseQuotas,
   fetchAntigravityQuota,
+  fetchCopilotQuota,
+  getCloudCodeEndpointHealthSnapshot,
   httpRequestWithProxy,
+  isRetiredArgonSummaryGroup,
+  isRetiredArgonSummaryWindow,
   isTransientNetworkError,
   isUnauthenticatedLoginUrl,
+  normalizeCloudCodeModelQuotas,
   normalizeCloudCodeQuotas,
   parseNextActionRscPayload,
   parseQuotaSummaryResponse,
+  probeAntigravityValidationUrl,
   probeMetaMuseWithFetch,
   refreshAntigravityToken,
   refreshClaudeCodeToken,
   refreshCodexToken,
   refreshGeminiCliToken,
   refreshKiroToken,
+  resetCloudCodeEndpointHealth,
+  sanitizeVerificationUrl,
 } from './oauth-account-flow.mjs';
 
 test('oauth-account-flow exchanges, refreshes, and parses Cloud Code Antigravity quota with tier prioritization', async () => {
@@ -114,13 +132,12 @@ test('oauth-account-flow exchanges, refreshes, and parses Cloud Code Antigravity
   assert.equal(quota.plan, 'ULTRA');
   assert.equal(quota.projectId, 'proj-ag-123');
   assert.equal(quota.credits[0].amount, '1200');
-  assert.equal(quota.quotas.length, 3);
+  assert.equal(quota.quotas.length, 2);
   assert.equal(quota.quotas[0].label, 'Gemini · Weekly');
   assert.equal(quota.quotas[0].remainingPct, 94);
   assert.equal(quota.quotas[1].label, 'Claude · Weekly');
   assert.equal(quota.quotas[1].remainingPct, 0);
-  assert.equal(quota.quotas[2].label, 'Gemini 2.5 Flash');
-  assert.equal(quota.quotas[2].remainingPct, 72);
+  assert.deepEqual(quota.modelQuotas, []);
 });
 
 test('oauth flow manager completes Antigravity loopback callback, rejects mismatched state, and supports Copilot device polling', async () => {
@@ -238,7 +255,7 @@ test('oauth flow manager completes Antigravity loopback callback, rejects mismat
 
 test('oauth-account-flow supports Codex PKCE OAuth, Gemini CLI PKCE OAuth, Kiro Builder ID device flow, token refreshes, and Web Login window capture', async () => {
   const nowMs = Date.parse('2026-11-22T06:00:00Z');
-  const norm = normalizeCloudCodeQuotas({
+  const sampleModels = {
     'gemini-3-pro': { displayName: 'Gemini 3 Pro', quotaInfo: { remainingFraction: 0.94, resetTime: '2026-11-22T10:00:00Z' } },
     'gemini-3-flash': { displayName: 'Gemini 3 Flash', quotaInfo: { remainingFraction: 0.97, resetTime: '2026-11-28T10:00:00Z' } },
     'claude-sonnet-4': { displayName: 'Claude 4 Sonnet', quotaInfo: { resetTime: '2026-11-26T00:00:00Z' } },
@@ -246,13 +263,18 @@ test('oauth-account-flow supports Codex PKCE OAuth, Gemini CLI PKCE OAuth, Kiro 
     tab_flash_lite_preview: { displayName: 'tab_flash_lite_preview', quotaInfo: { remainingFraction: 1 } },
     tab_jump_flash_lite_preview: { displayName: 'tab_jump_flash_lite_preview', quotaInfo: { remainingFraction: 1 } },
     'internal-hidden': { displayName: 'Hidden Internal', isInternal: true, quotaInfo: { remainingFraction: 1 } },
-  }, nowMs);
-  assert.equal(norm.length, 4);
+  };
+  const norm = normalizeCloudCodeQuotas(sampleModels, nowMs);
+  assert.equal(norm.length, 3);
   assert.equal(norm[0].label, 'Gemini · 5h');
   assert.equal(norm[1].label, 'Gemini · Weekly');
   assert.equal(norm[2].label, 'Claude · Weekly');
   assert.equal(norm[2].remainingPct, 0);
-  assert.equal(norm[3].label, 'Gemini 4 Argon (Weekly)');
+  const normModels = normalizeCloudCodeModelQuotas(sampleModels, nowMs);
+  assert.equal(normModels.length, 4);
+  assert.equal(normModels.some(m => m.id === 'gemini-3-pro'), true);
+  assert.equal(normModels.some(m => m.id === 'claude-sonnet-4'), true);
+  assert.equal(normModels.some(m => m.id.includes('tab_')), false);
 
   const authorized = [];
   const fetchMock = async (url, init = {}) => {
@@ -473,13 +495,13 @@ test('detectAuthorizedWebSession recognizes Manus, Meta Muse, and Gemini Web whi
 test('Cockpit alignment: CLOUD_CODE_USER_AGENT, retrieveUserQuotaSummary 5h+Weekly+Argon+Carbon parsing, and exhaustion rounding', async () => {
   assert.equal(
     buildCloudCodeUserAgent('win32', 'x64'),
-    'antigravity/2.25.0 (aidev_client; os_type=windows; arch=amd64; cl=1003475615)',
+    'antigravity/2.36.0 (aidev_client; os_type=windows; arch=amd64; cl=1003475615)',
   );
   assert.equal(
     buildCloudCodeUserAgent('darwin', 'arm64'),
-    'antigravity/2.25.0 (aidev_client; os_type=darwin; arch=arm64; cl=1003475615)',
+    'antigravity/2.36.0 (aidev_client; os_type=darwin; arch=arm64; cl=1003475615)',
   );
-  assert.match(CLOUD_CODE_USER_AGENT, /^antigravity\/2\.25\.0 \(aidev_client; os_type=(windows|darwin|linux); arch=(amd64|arm64); cl=1003475615\)$/);
+  assert.match(CLOUD_CODE_USER_AGENT, /^antigravity\/2\.36\.0 \(aidev_client; os_type=(windows|darwin|linux); arch=(amd64|arm64); cl=1003475615\)$/);
 
   // Summary failure vs valid empty summary (matches Cockpit quota_summary_tests.rs)
   assert.equal(parseQuotaSummaryResponse(null).stale, true);
@@ -505,7 +527,7 @@ test('Cockpit alignment: CLOUD_CODE_USER_AGENT, retrieveUserQuotaSummary 5h+Week
     assert.equal(fh.remainingPct, 63);
   }
 
-  // Full fetchAntigravityQuota merges real retrieveUserQuotaSummary buckets with GPT-OSS from fetchAvailableModels
+  // Full fetchAntigravityQuota returns authoritative retrieveUserQuotaSummary buckets and excludes GPT-OSS (Cockpit parity)
   const seenRequests = [];
   const fetchMock = async (url, init = {}) => {
     seenRequests.push({ url, ua: init?.headers?.['User-Agent'], body: init?.body ? JSON.parse(init.body) : null });
@@ -575,11 +597,14 @@ test('Cockpit alignment: CLOUD_CODE_USER_AGENT, retrieveUserQuotaSummary 5h+Week
       ['gemini-weekly', 'Gemini · Weekly', 91],
       ['claude-5h', 'Claude · 5h', 100],
       ['claude-weekly', 'Claude · Weekly', 50],
-      ['gemini-argon-wtu-weekly', 'Gemini 4 Argon (Weekly)', 75],
       ['gemini-carbon-wtu-weekly', 'Gemini 4 Carbon (Weekly)', 60],
-      ['gpt-oss-120b', 'GPT-OSS 120B (Medium)', 50],
     ],
   );
+  assert.equal(res.quotas.some(q => /gpt|argon/i.test(`${q.id} ${q.label}`)), false);
+  // Summary-first optimization: when retrieveUserQuotaSummary already yields core 4 + Row-3 Carbon,
+  // skip fetchAvailableModels completely (zero full-model scan).
+  assert.equal(seenRequests.some(r => r.url.includes('v1internal:fetchAvailableModels')), false);
+  assert.deepEqual(res.modelQuotas, []);
 });
 
 test('Cockpit alignment: fetchAvailableModels 403 falls back to retrieveUserQuotaSummary and keeps ambiguous denials retryable', async () => {
@@ -622,11 +647,11 @@ test('Cockpit alignment: fetchAvailableModels 403 falls back to retrieveUserQuot
       expectReason: 'VALIDATION_REQUIRED',
     },
     {
-      name: 'explicit Subscription required skips summary and marks forbidden',
+      name: 'explicit Subscription required from fallback models marks forbidden',
       modelMsg: 'Subscription required',
       summaryStatus: 200,
       summaryBody: { groups: [] },
-      expectSummaryCalls: 0,
+      expectSummaryCalls: 1,
       expectOk: false,
       expectForbidden: true,
     },
@@ -683,24 +708,27 @@ test('Cockpit alignment: fetchAvailableModels 403 falls back to retrieveUserQuot
     }
   }
 
-  // Models 200 + summary 403 Verify your account preserves model quotas but marks summary stale & exposes VALIDATION_REQUIRED
-  const resVerify = await fetchAntigravityQuota({
-    accessToken: 'tok-verify',
-    endpoints: ['https://daily-cloudcode-pa.googleapis.com'],
-    fetchImpl: async url => {
-      if (url.includes('v1internal:loadCodeAssist')) return { ok: true, status: 200, text: async () => JSON.stringify({}) };
-      if (url.includes('v1internal:fetchAvailableModels')) {
-        return { ok: true, status: 200, text: async () => JSON.stringify({ models: { 'gemini-pro': { displayName: 'Gemini Pro', quotaInfo: { remainingFraction: 1.0 } } } }) };
-      }
-      if (url.includes('v1internal:retrieveUserQuotaSummary')) {
-        return { ok: false, status: 403, text: async () => JSON.stringify({ error: { message: 'Verify your account' } }) };
-      }
-      return { ok: false, status: 404, text: async () => '{}' };
-    },
-  });
-  assert.equal(resVerify.quotaSummaryStale, true);
-  assert.equal(resVerify.summaryError?.reason, 'VALIDATION_REQUIRED');
-  assert.equal(resVerify.quotas[0].remainingPct, 100);
+  // Summary-first: explicit 403 Verify your account from retrieveUserQuotaSummary short-circuits without scanning fetchAvailableModels
+  let verifyModelsCalls = 0;
+  await assert.rejects(
+    fetchAntigravityQuota({
+      accessToken: 'tok-verify',
+      endpoints: ['https://daily-cloudcode-pa.googleapis.com'],
+      fetchImpl: async url => {
+        if (url.includes('v1internal:loadCodeAssist')) return { ok: true, status: 200, text: async () => JSON.stringify({}) };
+        if (url.includes('v1internal:fetchAvailableModels')) {
+          verifyModelsCalls += 1;
+          return { ok: true, status: 200, text: async () => JSON.stringify({ models: { 'gemini-pro': { displayName: 'Gemini Pro', quotaInfo: { remainingFraction: 1.0 } } } }) };
+        }
+        if (url.includes('v1internal:retrieveUserQuotaSummary')) {
+          return { ok: false, status: 403, text: async () => JSON.stringify({ error: { message: 'Verify your account' } }) };
+        }
+        return { ok: false, status: 404, text: async () => '{}' };
+      },
+    }),
+    err => err.code === 'QUOTA_FETCH_FAILED' && err.isForbidden === true && err.reason === 'VALIDATION_REQUIRED',
+  );
+  assert.equal(verifyModelsCalls, 0);
 });
 
 test('httpRequestWithProxy retries transient ECONNRESET/TLS disconnects for GET, refresh_token, and read-only quota POST without retrying non-idempotent POST or 401/403', async () => {
@@ -1101,6 +1129,8 @@ test('Meta Muse RSC parsing, dual quota extraction, viewerId identity, dynamic N
 });
 
 test('fetchAntigravityQuota skips dead endpoint on loadCodeAssist network failure, respects totalTimeoutMs, and stops fast on 401', async () => {
+  resetCloudCodeEndpointHealth();
+  try {
   // 1. When loadCodeAssist fails with a network error on primary endpoint, must NOT call fetchAvailableModels on that same dead host and falls back cleanly to secondary
   const seen1 = [];
   const resFallback = await fetchAntigravityQuota({
@@ -1157,4 +1187,904 @@ test('fetchAntigravityQuota skips dead endpoint on loadCodeAssist network failur
     err => err.code === 'QUOTA_FETCH_FAILED' && err.status === 401 && err.isNetworkError === false,
   );
   assert.equal(seen3.length, 1, '401 on loadCodeAssist must fail fast without probing fetchAvailableModels or fallback endpoints');
+  } finally {
+    resetCloudCodeEndpointHealth();
+  }
+});
+
+test('fetchAntigravityQuota preserves HTTP 200 ineligibleTiers VALIDATION_REQUIRED even when models are non-empty, supports recursive URL extraction + goo.gle allowlist, and probeAntigravityValidationUrl is read-only', async () => {
+  // 1. UA alignment to antigravity/2.36.0
+  assert.match(buildLoadCodeAssistUserAgent('win32', 'x64'), /^antigravity\/2\.36\.0 windows\/amd64 /);
+
+  // 2. Allowlist covers goo.gle, *.goo.gle, accounts.youtube.com while rejecting http, creds, LAN IPs, phishing
+  assert.equal(sanitizeVerificationUrl('https://goo.gle/antigravity-verify?id=1'), 'https://goo.gle/antigravity-verify?id=1');
+  assert.equal(sanitizeVerificationUrl('https://verify.goo.gle/step/1'), 'https://verify.goo.gle/step/1');
+  assert.equal(sanitizeVerificationUrl('https://accounts.youtube.com/accounts/CheckConnection'), 'https://accounts.youtube.com/accounts/CheckConnection');
+  assert.equal(sanitizeVerificationUrl('http://goo.gle/insecure'), null);
+  assert.equal(sanitizeVerificationUrl('https://user:pass@accounts.google.com/v3'), null);
+  assert.equal(sanitizeVerificationUrl('https://127.0.0.1/verify'), null);
+  assert.equal(sanitizeVerificationUrl('https://192.168.1.5/verify'), null);
+  assert.equal(sanitizeVerificationUrl('https://evil.example/verify'), null);
+
+  // 3. Bounded recursive extraction handles nested help.links, allowedTiers, appealUrl, actionUrl, validationUri
+  const nested1 = extractCloudCodeValidationInfo({
+    data: {
+      allowedTiers: [{
+        id: 'standard',
+        reasonCode: 'VALIDATION_REQUIRED',
+        help: { links: [{ description: 'Verify', url: 'https://goo.gle/verify-nested-1' }] },
+      }],
+    },
+  });
+  assert.equal(nested1.validationRequired, true);
+  assert.equal(nested1.validationUrl, 'https://goo.gle/verify-nested-1');
+
+  const nested2 = extractCloudCodeValidationInfo(null, {
+    data: {
+      error: {
+        message: 'Account verification required',
+        details: [{
+          reason: 'VALIDATION_REQUIRED',
+          metadata: { appealUrl: 'https://accounts.google.com/ServiceLogin?appeal=1' },
+        }],
+      },
+    },
+  });
+  assert.equal(nested2.validationRequired, true);
+  assert.equal(nested2.validationUrl, 'https://accounts.google.com/ServiceLogin?appeal=1');
+
+  // 4. HTTP 200 loadCodeAssist with ineligibleTiers[VALIDATION_REQUIRED] + non-empty fetchAvailableModels MUST NOT swallow validationRequired/validationUrl!
+  const audits = [];
+  const res200 = await fetchAntigravityQuota({
+    accessToken: 'tok-200-verify',
+    retryDelaysMs: [],
+    onAudit: (ev, details) => audits.push({ ev, details }),
+    fetchImpl: async url => {
+      if (url.includes('v1internal:loadCodeAssist')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            cloudaicompanionProject: 'proj-unverified',
+            currentTier: { id: 'free-tier' },
+            ineligibleTiers: [{
+              reasonCode: 'VALIDATION_REQUIRED',
+              reasonMessage: 'Verify your account to continue.',
+              validationUrl: 'https://goo.gle/ag-verify-200?secret=abc',
+            }],
+          }),
+        };
+      }
+      if (url.includes('v1internal:fetchAvailableModels')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            models: { 'gemini-pro': { displayName: 'Gemini Pro', quotaInfo: { remainingFraction: 1.0 } } },
+          }),
+        };
+      }
+      if (url.includes('v1internal:retrieveUserQuotaSummary')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ groups: [] }) };
+      }
+      return { ok: false, status: 404, text: async () => '{}' };
+    },
+  });
+  assert.equal(res200.validationRequired, true, 'HTTP 200 ineligibleTiers VALIDATION_REQUIRED must NEVER be swallowed');
+  assert.equal(res200.validationUrl, 'https://goo.gle/ag-verify-200?secret=abc');
+  assert.equal(res200.quotas.length, 1);
+  assert.ok(audits.some(a => a.ev === 'antigravity_quota_probe' && a.details.hostname === 'goo.gle' && a.details.validationRequired === true));
+  assert.doesNotMatch(JSON.stringify(audits), /secret=abc|ag-verify-200/);
+
+  // 5. probeAntigravityValidationUrl is strictly read-only (only loadCodeAssist, never onboardUser)
+  const calledUrls = [];
+  const probed = await probeAntigravityValidationUrl({
+    accessToken: 'tok-live-probe',
+    fetchImpl: async url => {
+      calledUrls.push(url);
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          ineligibleTiers: [{
+            reasonCode: 'VALIDATION_REQUIRED',
+            validationUri: 'https://accounts.google.com/v3/signin/challenge?token=xyz',
+          }],
+        }),
+      };
+    },
+  });
+  assert.equal(probed.validationRequired, true);
+  assert.equal(probed.validationUrl, 'https://accounts.google.com/v3/signin/challenge?token=xyz');
+  assert.equal(calledUrls.length, 1);
+  assert.match(calledUrls[0], /v1internal:loadCodeAssist$/);
+  assert.equal(calledUrls.some(u => /onboardUser/i.test(u)), false);
+});
+
+test('fetchAntigravityQuota attributes fetch_models network timeouts accurately and createProxyKeepAliveAgent builds/destroys cleanly', async () => {
+  const audits = [];
+  await assert.rejects(
+    fetchAntigravityQuota({
+      accessToken: 'tok-models-timeout',
+      endpoints: ['https://daily-cloudcode-pa.googleapis.com'],
+      requestTimeoutMs: 400,
+      totalTimeoutMs: 1_200,
+      retryDelaysMs: [],
+      onAudit: (ev, details) => audits.push({ ev, details }),
+      fetchImpl: async url => {
+        if (url.includes('v1internal:loadCodeAssist')) {
+          return { ok: true, status: 200, text: async () => JSON.stringify({ cloudaicompanionProject: 'proj-1' }) };
+        }
+        if (url.includes('v1internal:fetchAvailableModels')) {
+          throw Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' });
+        }
+        return { ok: false, status: 404, text: async () => '{}' };
+      },
+    }),
+    err => err.code === 'QUOTA_FETCH_FAILED' && err.isNetworkError === true,
+  );
+  const netAudit = audits.find(a => a.ev === 'antigravity_quota_probe' && a.details.reason === 'REQUEST_TIMEOUT');
+  assert.ok(netAudit);
+  assert.equal(netAudit.details.stage, 'fetch_models');
+  assert.equal(netAudit.details.loadStatus, 200);
+  assert.equal(netAudit.details.modelsStatus, 0);
+
+  // createProxyKeepAliveAgent handles invalid URLs safely and creates/destroys valid proxy agents cleanly
+  assert.equal(createProxyKeepAliveAgent(null), null);
+  assert.equal(createProxyKeepAliveAgent('not-a-url'), null);
+  const agent = createProxyKeepAliveAgent('http://127.0.0.1:17899');
+  assert.ok(agent && agent.keepAlive === true && typeof agent.destroy === 'function');
+  agent.destroy();
+});
+
+test('Cockpit parity: 3-row compact quotas, retired Argon filter, 0% Carbon preservation, legacy GPT-OSS Row 3, and summary-first skip of fetchAvailableModels', async () => {
+  // 1) Exact Cockpit retired Argon summary group/window matcher
+  for (const retired of ['argon', 'gemini-argon', 'gemini-argon-wtu', 'argon:weekly', 'argon:5h', 'gemini-argon-5h', 'gemini-argon-wtu-weekly', 'gemini-argon-pro-weekly']) {
+    assert.equal(isRetiredArgonSummaryGroup(retired), true, `Expected retired Argon key: ${retired}`);
+    assert.equal(isRetiredArgonSummaryWindow(retired), true, `Expected retired Argon window: ${retired}`);
+  }
+  assert.equal(isRetiredArgonSummaryWindow('gemini-carbon-wtu-weekly', 'Gemini 4 Carbon (Weekly)'), false);
+  assert.equal(isRetiredArgonSummaryWindow('gpt-oss-120b-medium', 'GPT-OSS 120B (Medium)'), false);
+
+  // 2) parseQuotaSummaryResponse filters retired Argon groups/buckets, preserves 0% Carbon, skips :5h when isFree=true
+  const rawSummaryWithCarbon = {
+    groups: [
+      {
+        groupId: 'gemini-argon',
+        buckets: [
+          { bucketId: 'gemini-argon-wtu-weekly', remainingFraction: 0.75, resetTime: '2026-12-05T00:00:00Z' },
+        ],
+      },
+      {
+        groupId: 'main',
+        buckets: [
+          { bucketId: 'gemini-5h', remainingFraction: 0.0, resetTime: '2026-11-29T15:00:00Z' },
+          { bucketId: 'gemini-weekly', remainingFraction: 0.0, resetTime: '2026-12-05T00:00:00Z' },
+          { bucketId: '3p-5h', remainingFraction: 0.5, resetTime: '2026-11-29T15:00:00Z' },
+          { bucketId: '3p-weekly', remainingFraction: 0.0, resetTime: '2026-12-05T00:00:00Z' },
+          { bucketId: 'argon:weekly', remainingFraction: 0.9, resetTime: '2026-12-05T00:00:00Z' },
+          { bucketId: 'gemini-carbon-wtu-weekly', remainingFraction: 0.0, resetTime: '2026-12-05T00:00:00Z' },
+        ],
+      },
+    ],
+  };
+  const parsedPaid = parseQuotaSummaryResponse(rawSummaryWithCarbon, { isFree: false });
+  assert.deepEqual(
+    parsedPaid.buckets.map(b => [b.id, b.remainingPct]),
+    [
+      ['gemini-5h', 0],
+      ['gemini-weekly', 0],
+      ['claude-5h', 50],
+      ['claude-weekly', 0],
+      ['gemini-carbon-wtu-weekly', 0],
+    ],
+  );
+  const parsedFree = parseQuotaSummaryResponse(rawSummaryWithCarbon, { isFree: true });
+  assert.deepEqual(
+    parsedFree.buckets.map(b => [b.id, b.remainingPct]),
+    [
+      ['gemini-weekly', 0],
+      ['claude-weekly', 0],
+      ['gemini-carbon-wtu-weekly', 0],
+    ],
+  );
+
+  // 3) normalizeCloudCodeQuotas keeps strictly <= 3 rows (max 6 slots):
+  //    - New account (has Carbon): core 4 + 0% Carbon (no extra individual models)
+  //    - Old account (no Carbon, has GPT-OSS): core 4 + GPT-OSS 120B (Medium) (ignores other individual models)
+  const nowMs = Date.parse('2026-11-29T12:00:00Z');
+  const legacyModels = {
+    'gpt-oss-120b': { displayName: 'GPT-OSS 120B (Medium)', quotaInfo: { remainingFraction: 0.5, resetTime: '2026-12-05T00:00:00Z' } },
+    'gpt-oss-120b-medium': { displayName: 'GPT-OSS 120B (Medium)', quotaInfo: { remainingFraction: 0.4, resetTime: '2026-12-04T00:00:00Z' } },
+    'claude-sonnet-4-6': { displayName: 'Claude Sonnet 4.6', quotaInfo: { remainingFraction: 0.8, resetTime: '2026-11-29T15:00:00Z' } },
+    'gemini-3.1-pro': { displayName: 'Gemini 3.1 Pro', quotaInfo: { remainingFraction: 0.7, resetTime: '2026-11-29T15:00:00Z' } },
+    'gemini-3.8-flash': { displayName: 'Gemini 3.8 Flash', quotaInfo: { remainingFraction: 0.9, resetTime: '2026-11-29T15:00:00Z' } },
+    'tab_jump_flash_lite_preview': { displayName: 'tab_jump', quotaInfo: { remainingFraction: 1.0 } },
+  };
+  const newAcctQuotas = normalizeCloudCodeQuotas(legacyModels, nowMs, rawSummaryWithCarbon, { isFree: false });
+  assert.deepEqual(
+    newAcctQuotas.map(q => [q.id, q.label, q.remainingPct]),
+    [
+      ['gemini-5h', 'Gemini · 5h', 0],
+      ['gemini-weekly', 'Gemini · Weekly', 0],
+      ['claude-5h', 'Claude · 5h', 50],
+      ['claude-weekly', 'Claude · Weekly', 0],
+      ['gemini-carbon-wtu-weekly', 'Gemini 4 Carbon (Weekly)', 0],
+    ],
+  );
+  const oldSummaryNoCarbon = {
+    groups: [{
+      buckets: [
+        { bucketId: 'gemini-5h', remainingFraction: 0.9, resetTime: '2026-11-29T15:00:00Z' },
+        { bucketId: 'gemini-weekly', remainingFraction: 0.7, resetTime: '2026-12-05T00:00:00Z' },
+        { bucketId: '3p-5h', remainingFraction: 1.0, resetTime: '2026-11-29T15:00:00Z' },
+        { bucketId: '3p-weekly', remainingFraction: 0.25, resetTime: '2026-12-05T00:00:00Z' },
+      ],
+    }],
+  };
+  const oldAcctQuotas = normalizeCloudCodeQuotas(legacyModels, nowMs, oldSummaryNoCarbon, { isFree: false });
+  assert.deepEqual(
+    oldAcctQuotas.map(q => [q.id, q.label, q.remainingPct]),
+    [
+      ['gemini-5h', 'Gemini · 5h', 90],
+      ['gemini-weekly', 'Gemini · Weekly', 70],
+      ['claude-5h', 'Claude · 5h', 100],
+      ['claude-weekly', 'Claude · Weekly', 25],
+      ['gpt-oss-120b-medium', 'GPT-OSS 120B (Medium)', 40],
+    ],
+  );
+
+  // 4a) New account with summary Carbon: retries transient retrieveUserQuotaSummary error and SKIPS fetchAvailableModels completely
+  let newSummaryAttempts = 0;
+  let newModelsCalls = 0;
+  const newRes = await fetchAntigravityQuota({
+    accessToken: 'tok-summary-first-new',
+    endpoints: ['https://daily-cloudcode-pa.googleapis.com'],
+    nowMs,
+    requestTimeoutMs: 400,
+    totalTimeoutMs: 1_500,
+    retryDelaysMs: [10],
+    summaryRetryDelaysMs: [10],
+    fetchImpl: async url => {
+      if (url.includes('v1internal:loadCodeAssist')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ cloudaicompanionProject: 'proj-new', paidTier: { id: 'pro' } }) };
+      }
+      if (url.includes('v1internal:fetchAvailableModels')) {
+        newModelsCalls += 1;
+        return { ok: true, status: 200, text: async () => JSON.stringify({ models: legacyModels }) };
+      }
+      if (url.includes('v1internal:retrieveUserQuotaSummary')) {
+        newSummaryAttempts += 1;
+        if (newSummaryAttempts === 1) throw Object.assign(new Error('ECONNRESET'), { code: 'ECONNRESET' });
+        return { ok: true, status: 200, text: async () => JSON.stringify(rawSummaryWithCarbon) };
+      }
+      return { ok: false, status: 404, text: async () => '{}' };
+    },
+  });
+  assert.equal(newSummaryAttempts, 2, 'retrieveUserQuotaSummary must retry once after transient network error');
+  assert.equal(newModelsCalls, 0, 'Must skip fetchAvailableModels when summary already fills core 4 + Row-3 Carbon');
+  assert.equal(newRes.quotaSummaryStale, false);
+  assert.deepEqual(newRes.modelQuotas, []);
+  assert.deepEqual(
+    newRes.quotas.map(q => [q.id, q.remainingPct]),
+    [
+      ['gemini-5h', 0],
+      ['gemini-weekly', 0],
+      ['claude-5h', 50],
+      ['claude-weekly', 0],
+      ['gemini-carbon-wtu-weekly', 0],
+    ],
+  );
+
+  // 4b) Old account without summary Carbon: checks fetchAvailableModels ONLY to populate Row-3 GPT-OSS (no modelQuotas dump)
+  let oldModelsCalls = 0;
+  const oldRes = await fetchAntigravityQuota({
+    accessToken: 'tok-summary-first-old',
+    endpoints: ['https://daily-cloudcode-pa.googleapis.com'],
+    nowMs,
+    retryDelaysMs: [10],
+    fetchImpl: async url => {
+      if (url.includes('v1internal:loadCodeAssist')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ cloudaicompanionProject: 'proj-old', paidTier: { id: 'pro' } }) };
+      }
+      if (url.includes('v1internal:retrieveUserQuotaSummary')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify(oldSummaryNoCarbon) };
+      }
+      if (url.includes('v1internal:fetchAvailableModels')) {
+        oldModelsCalls += 1;
+        return { ok: true, status: 200, text: async () => JSON.stringify({ models: legacyModels }) };
+      }
+      return { ok: false, status: 404, text: async () => '{}' };
+    },
+  });
+  assert.equal(oldModelsCalls, 1);
+  assert.deepEqual(oldRes.modelQuotas, []);
+  assert.deepEqual(
+    oldRes.quotas.map(q => [q.id, q.remainingPct]),
+    [
+      ['gemini-5h', 90],
+      ['gemini-weekly', 70],
+      ['claude-5h', 100],
+      ['claude-weekly', 25],
+      ['gpt-oss-120b-medium', 40],
+    ],
+  );
+});
+
+test('HTTP/TLS proxy transport: Keep-Alive clears socket timeout, negotiates HTTP/1.1 ALPN, waits for secureConnect without unref, fail-fasts aborted responses, bypasses dirty agent on retry, and decodes gzip', async () => {
+  // Verify precise error classification and transient retry coverage (including REQUEST_TIMEOUT)
+  assert.equal(isTransientNetworkError(Object.assign(new Error('timeout'), { code: 'REQUEST_TIMEOUT' })), true);
+  assert.equal(isTransientNetworkError(Object.assign(new Error('bad gzip'), { code: 'Z_DATA_ERROR' })), false);
+  assert.equal(classifyProbeNetworkReason(Object.assign(new Error('timeout'), { code: 'REQUEST_TIMEOUT' })), 'REQUEST_TIMEOUT');
+  assert.equal(classifyProbeNetworkReason(Object.assign(new Error('reset'), { code: 'ECONNRESET' })), 'ECONNRESET');
+  assert.equal(classifyProbeNetworkReason(Object.assign(new Error('proxy 502'), { code: 'PROXY_CONNECT_FAILED' })), 'PROXY_CONNECT_FAILED');
+  assert.equal(classifyProbeNetworkReason(new Error('unknown failure')), 'NETWORK_ERROR');
+
+  // Helper: local HTTP CONNECT tunnel proxy forwarding to a local target server
+  let connectCount = 0;
+  let proxyForceStatus = 200;
+  const proxyServer = http.createServer((_req, res) => {
+    res.writeHead(405);
+    res.end();
+  });
+  const activeSockets = new Set();
+  proxyServer.on('connect', (req, clientSocket, head) => {
+    connectCount += 1;
+    activeSockets.add(clientSocket);
+    clientSocket.on('close', () => activeSockets.delete(clientSocket));
+    if (proxyForceStatus !== 200) {
+      clientSocket.write(`HTTP/1.1 ${proxyForceStatus} Bad Gateway\r\n\r\n`);
+      clientSocket.destroy();
+      return;
+    }
+    const [host, portStr] = String(req.url || '').split(':');
+    const upstream = net.connect(Number(portStr), host, () => {
+      activeSockets.add(upstream);
+      upstream.on('close', () => activeSockets.delete(upstream));
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head && head.length) upstream.write(head);
+      upstream.pipe(clientSocket);
+      clientSocket.pipe(upstream);
+    });
+    upstream.on('error', () => { try { clientSocket.destroy(); } catch {} });
+    clientSocket.on('error', () => { try { upstream.destroy(); } catch {} });
+  });
+
+  // Target server handling: /abort-then-ok, /timeout-then-ok, /gzip-json
+  let abortHits = 0;
+  let timeoutHits = 0;
+  let seenAcceptEncoding = '';
+  const targetServer = http.createServer((req, res) => {
+    if (req.url === '/abort-then-ok') {
+      abortHits += 1;
+      if (abortHits === 1) {
+        // Send HTTP 200 headers with Content-Length larger than sent body, then hard-destroy mid-stream
+        res.socket.write('HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n{"partial":');
+        setTimeout(() => { try { res.socket.destroy(); } catch {} }, 15);
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ recovered: 'abort', hits: abortHits }));
+      return;
+    }
+    if (req.url === '/timeout-then-ok') {
+      timeoutHits += 1;
+      if (timeoutHits === 1) {
+        setTimeout(() => {
+          try {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ slow: true }));
+          } catch {}
+        }, 450);
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ recovered: 'timeout', hits: timeoutHits }));
+      return;
+    }
+    if (req.url === '/gzip-json') {
+      seenAcceptEncoding = String(req.headers['accept-encoding'] || '');
+      const gz = zlib.gzipSync(JSON.stringify({ compressed: true, models: ['gemini-5h', 'claude-5h'] }));
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'Content-Encoding': 'gzip',
+        'Content-Length': String(gz.length),
+      });
+      res.end(gz);
+      return;
+    }
+    res.writeHead(404);
+    res.end('{}');
+  });
+
+  await new Promise(resolve => targetServer.listen(0, '127.0.0.1', resolve));
+  await new Promise(resolve => proxyServer.listen(0, '127.0.0.1', resolve));
+  const targetPort = targetServer.address().port;
+  const proxyPort = proxyServer.address().port;
+  const proxyUrl = `http://127.0.0.1:${proxyPort}`;
+
+  try {
+    // 1) createProxyKeepAliveAgent: clears socket.setTimeout(0), passes ALPNProtocols:['http/1.1'],
+    //    waits for 'secureConnect' before returning socket, and NEVER calls tlsSocket.unref()
+    let capturedTlsOpts = null;
+    let socketTimeoutCleared = false;
+    let unrefCalls = 0;
+    let cbInvoked = false;
+    let fakeTls = null;
+    const agent = createProxyKeepAliveAgent(proxyUrl, {
+      maxSockets: 2,
+      maxFreeSockets: 1,
+      connectTimeoutMs: 3_000,
+      tlsConnectImpl: opts => {
+        capturedTlsOpts = opts;
+        // Spy on whether socket timeout was cleared before TLS upgrade (socket.timeout === undefined or 0)
+        socketTimeoutCleared = opts.socket.timeout === undefined || opts.socket.timeout === 0;
+        fakeTls = new EventEmitter();
+        fakeTls.unref = () => { unrefCalls += 1; };
+        fakeTls.destroy = () => { try { opts.socket.destroy(); } catch {} };
+        setTimeout(() => fakeTls.emit('secureConnect'), 25);
+        return fakeTls;
+      },
+    });
+    const readySocket = await new Promise((resolve, reject) => {
+      agent.createConnection({ host: '127.0.0.1', port: targetPort, servername: 'daily-cloudcode-pa.googleapis.com' }, (err, sock) => {
+        cbInvoked = true;
+        if (err) reject(err);
+        else resolve(sock);
+      });
+      // Immediately after synchronous call, cb must NOT have fired before secureConnect
+      assert.equal(cbInvoked, false);
+    });
+    assert.equal(readySocket, fakeTls);
+    assert.equal(socketTimeoutCleared, true, 'TCP socket timeout must be cleared to 0 after CONNECT');
+    assert.deepEqual(capturedTlsOpts.ALPNProtocols, ['http/1.1']);
+    assert.equal(capturedTlsOpts.servername, 'daily-cloudcode-pa.googleapis.com');
+    assert.equal(unrefCalls, 0, 'Active TLS socket must NEVER call .unref()');
+    readySocket.destroy();
+    agent.destroy();
+
+    // 2) Mid-stream aborted/truncated HTTP 200 response fails fast (not waiting 5s timeout) and recovers on fresh CONNECT retry
+    const cBeforeAbort = connectCount;
+    const t0 = Date.now();
+    const abortRes = await httpRequestWithProxy({
+      url: `http://127.0.0.1:${targetPort}/abort-then-ok`,
+      method: 'GET',
+      proxyUrl,
+      timeoutMs: 5_000,
+      retryDelaysMs: [15],
+    });
+    const abortElapsed = Date.now() - t0;
+    assert.equal(abortRes.ok, true);
+    assert.deepEqual(abortRes.data, { recovered: 'abort', hits: 2 });
+    assert.ok(abortElapsed < 1_500, `Expected fail-fast on mid-stream abort (<1500ms), got ${abortElapsed}ms`);
+    assert.equal(connectCount - cBeforeAbort, 2, 'Retry must open a fresh CONNECT tunnel');
+
+    // 3) REQUEST_TIMEOUT triggers transient retry and succeeds on fresh CONNECT tunnel
+    const cBeforeTimeout = connectCount;
+    const timeoutRes = await httpRequestWithProxy({
+      url: `http://127.0.0.1:${targetPort}/timeout-then-ok`,
+      method: 'GET',
+      proxyUrl,
+      timeoutMs: 140,
+      retryDelaysMs: [15],
+    });
+    assert.equal(timeoutRes.ok, true);
+    assert.deepEqual(timeoutRes.data, { recovered: 'timeout', hits: 2 });
+    assert.equal(connectCount - cBeforeTimeout, 2);
+
+    // 4) Automatically sends Accept-Encoding: gzip, deflate, routes STRICTLY through proxy CONNECT (never direct),
+    //    and decodes gzip JSON body
+    const cBeforeGz = connectCount;
+    const gzRes = await httpRequestWithProxy({
+      url: `http://127.0.0.1:${targetPort}/gzip-json`,
+      method: 'GET',
+      proxyUrl,
+      timeoutMs: 3_000,
+      retryDelaysMs: [],
+    });
+    assert.equal(gzRes.ok, true);
+    assert.equal(connectCount - cBeforeGz, 1, 'One-shot proxied request must strictly traverse CONNECT tunnel (never bypass proxy)');
+    assert.match(seenAcceptEncoding, /gzip/i);
+    assert.match(seenAcceptEncoding, /deflate/i);
+    assert.deepEqual(gzRes.data, { compressed: true, models: ['gemini-5h', 'claude-5h'] });
+
+    // 5) Retry (attempt > 0) bypasses dirty proxyAgent (passes proxyAgent: null -> fresh CONNECT path)
+    let dirtyAgentHits = 0;
+    const dirtyFakeAgent = {
+      addRequest(req) {
+        dirtyAgentHits += 1;
+        setImmediate(() => req.destroy(Object.assign(new Error('dirty keep-alive socket reset'), { code: 'ECONNRESET' })));
+      },
+    };
+    const cBeforeDirty = connectCount;
+    proxyForceStatus = 502;
+    await assert.rejects(
+      httpRequestWithProxy({
+        url: `https://127.0.0.1:${targetPort}/v1internal:retrieveUserQuotaSummary`,
+        method: 'POST',
+        body: {},
+        proxyUrl,
+        proxyAgent: dirtyFakeAgent,
+        timeoutMs: 2_000,
+        retryDelaysMs: [10],
+      }),
+      err => err.code === 'PROXY_CONNECT_FAILED',
+    );
+    proxyForceStatus = 200;
+    assert.equal(dirtyAgentHits, 1, 'Dirty proxyAgent must only be used on attempt 0');
+    assert.equal(connectCount - cBeforeDirty, 1, 'Attempt 1 must bypass dirty agent and dial fresh CONNECT tunnel');
+  } finally {
+    for (const s of activeSockets) { try { s.destroy(); } catch {} }
+    await new Promise(resolve => proxyServer.close(resolve));
+    await new Promise(resolve => targetServer.close(resolve));
+  }
+});
+
+test('Cockpit parity: fetchCopilotQuota prefers premium_models, handles unlimited/non-displayable snapshots, normalizes PRO+, and sends API version header', async () => {
+  let seenHeaders = null;
+  const res = await fetchCopilotQuota({
+    accessToken: 'ghu-test-token',
+    fetchImpl: async (url, init = {}) => {
+      assert.equal(url, 'https://api.github.com/copilot_internal/user');
+      seenHeaders = init.headers;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          copilot_plan: 'individual',
+          quota_reset_date_utc: '2026-12-01T00:00:00Z',
+          quota_snapshots: {
+            premium_models: { entitlement: 1500, remaining: 1200, percent_remaining: 80 },
+            premium_interactions: { entitlement: 300, remaining: 30, percent_remaining: 10 },
+            chat: { unlimited: true, entitlement: -1 },
+            completions: { entitlement: 0, percent_remaining: 0, has_quota: false },
+          },
+        }),
+      };
+    },
+  });
+  assert.equal(seenHeaders['X-GitHub-Api-Version'], '2022-11-28');
+  assert.equal(res.plan, 'PRO+');
+  assert.equal(res.quotas.length, 2, 'completions with entitlement=0/has_quota=false must be skipped');
+  assert.deepEqual(res.quotas[0], {
+    id: 'premium_interactions',
+    label: 'Premium 交互',
+    remainingPct: 80,
+    usedText: '1200/1500',
+    resetAt: '2026-12-01T00:00:00.000Z',
+    tone: 'high',
+  });
+  assert.deepEqual(res.quotas[1], {
+    id: 'chat',
+    label: 'Chat 额度',
+    remainingPct: 100,
+    usedText: '无限',
+    statusHint: '套餐包含 · 无上限',
+    resetAt: null,
+    tone: 'high',
+  });
+
+  // Fallback calculation when percent_remaining is omitted + individual (< 1500) -> PRO
+  const res2 = await fetchCopilotQuota({
+    accessToken: 'ghu-pro-token',
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        copilot_plan: 'individual',
+        limited_user_reset_date: 1796083200,
+        quota_snapshots: {
+          premium_interactions: { entitlement: 300, remaining: 75 },
+          completions: { entitlement: -1 },
+        },
+      }),
+    }),
+  });
+  assert.equal(res2.plan, 'PRO');
+  assert.equal(res2.quotas[0].remainingPct, 25);
+  assert.equal(res2.quotas[0].usedText, '75/300');
+  assert.equal(res2.quotas[0].resetAt, new Date(1796083200 * 1000).toISOString());
+  assert.equal(res2.quotas[1].usedText, '无限');
+});
+
+test('C7: Cloud Code endpoints fast-fail on 400/401/403/404, fall back on 429/5xx/network, and demote ECONNRESET/TLS hosts for 10 minutes', async () => {
+  resetCloudCodeEndpointHealth();
+  let fakeNow = Date.parse('2026-11-30T02:00:00Z');
+  try {
+    // 1. Business HTTP errors 400 / 401 / 403 / 404 on primary must fast-fail WITHOUT hitting secondary endpoint
+    for (const status of [400, 401, 403, 404]) {
+      const seen = [];
+      await assert.rejects(
+        fetchAntigravityQuota({
+          accessToken: `tok-${status}`,
+          retryDelaysMs: [],
+          healthNow: () => fakeNow,
+          fetchImpl: async url => {
+            seen.push(url);
+            return {
+              ok: false,
+              status,
+              text: async () => JSON.stringify({ error: { message: `HTTP_${status}` } }),
+            };
+          },
+        }),
+        err => err.code === 'QUOTA_FETCH_FAILED' && err.status === status,
+      );
+      assert.equal(seen.length, 1, `HTTP ${status} must fast-fail on primary endpoint without falling back`);
+      assert.ok(seen[0].startsWith('https://daily-cloudcode-pa.googleapis.com'));
+    }
+
+    // 2. probeAntigravityValidationUrl also fast-fails on 403 without hitting secondary endpoint
+    const probeSeen = [];
+    const probeRes = await probeAntigravityValidationUrl({
+      accessToken: 'tok-probe-403',
+      healthNow: () => fakeNow,
+      fetchImpl: async url => {
+        probeSeen.push(url);
+        return {
+          ok: false,
+          status: 403,
+          text: async () => JSON.stringify({
+            error: {
+              message: 'Verify your account',
+              details: [{ reason: 'VALIDATION_REQUIRED', metadata: { validation_url: 'https://accounts.google.com/v3/signin/continue?plt=abc' } }],
+            },
+          }),
+        };
+      },
+    });
+    assert.equal(probeSeen.length, 1, 'probeAntigravityValidationUrl must stop on 403 without trying secondary endpoint');
+    assert.equal(probeRes.validationRequired, true);
+    assert.match(probeRes.validationUrl, /^https:\/\/accounts\.google\.com\//);
+
+    // 3. HTTP 429 and 503 DO fall back cleanly to secondary endpoint (without demoting primary)
+    for (const status of [429, 503]) {
+      const seen = [];
+      const res = await fetchAntigravityQuota({
+        accessToken: `tok-${status}`,
+        retryDelaysMs: [],
+        healthNow: () => fakeNow,
+        fetchImpl: async url => {
+          seen.push(url);
+          if (url.startsWith('https://daily-cloudcode-pa.googleapis.com')) {
+            return { ok: false, status, text: async () => '{}' };
+          }
+          if (url.includes('loadCodeAssist')) {
+            return { ok: true, status: 200, text: async () => JSON.stringify({ paidTier: { id: 'pro' } }) };
+          }
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ models: { 'gemini-pro': { displayName: 'Gemini Pro', quotaInfo: { remainingFraction: 0.7 } } } }),
+          };
+        },
+      });
+      assert.equal(res.plan, 'PRO');
+      assert.ok(seen.some(u => u.startsWith('https://daily-cloudcode-pa.googleapis.com')));
+      assert.ok(seen.some(u => u.startsWith('https://cloudcode-pa.googleapis.com')));
+      assert.deepEqual(getCloudCodeEndpointHealthSnapshot(fakeNow), {}, `HTTP ${status} must not demote primary`);
+    }
+
+    // 4. ECONNRESET / TLS handshake failure demotes primary for 10 minutes -> next request tries healthy secondary FIRST!
+    const seenReset = [];
+    const resAfterReset = await fetchAntigravityQuota({
+      accessToken: 'tok-reset',
+      retryDelaysMs: [],
+      healthNow: () => fakeNow,
+      fetchImpl: async url => {
+        seenReset.push(url);
+        if (url.startsWith('https://daily-cloudcode-pa.googleapis.com')) {
+          throw Object.assign(new Error('Client network socket disconnected before secure TLS connection was established'), { code: 'ECONNRESET' });
+        }
+        if (url.includes('loadCodeAssist')) {
+          return { ok: true, status: 200, text: async () => JSON.stringify({ paidTier: { id: 'ultra' } }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ models: { 'gemini-pro': { displayName: 'Gemini Pro', quotaInfo: { remainingFraction: 0.9 } } } }),
+        };
+      },
+    });
+    assert.equal(resAfterReset.plan, 'ULTRA');
+    const healthSnap = getCloudCodeEndpointHealthSnapshot(fakeNow);
+    assert.ok(healthSnap['https://daily-cloudcode-pa.googleapis.com'], 'Primary endpoint must be recorded as demoted');
+    assert.equal(healthSnap['https://daily-cloudcode-pa.googleapis.com'].demotedUntilMs, fakeNow + 10 * 60_000);
+
+    // 5 minutes later: daily-cloudcode-pa is still demoted -> cloudcode-pa is tried FIRST!
+    fakeNow += 5 * 60_000;
+    const seenDemoted = [];
+    await fetchAntigravityQuota({
+      accessToken: 'tok-demoted',
+      retryDelaysMs: [],
+      healthNow: () => fakeNow,
+      fetchImpl: async url => {
+        seenDemoted.push(url);
+        if (url.includes('loadCodeAssist')) {
+          return { ok: true, status: 200, text: async () => JSON.stringify({ paidTier: { id: 'pro' } }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ models: { 'gemini-pro': { displayName: 'Gemini Pro', quotaInfo: { remainingFraction: 0.8 } } } }),
+        };
+      },
+    });
+    assert.ok(seenDemoted[0].startsWith('https://cloudcode-pa.googleapis.com'), 'Demoted primary must be skipped in favor of healthy secondary');
+    assert.equal(seenDemoted.some(u => u.startsWith('https://daily-cloudcode-pa.googleapis.com')), false);
+
+    // After 10 minutes total: demotion expires and daily-cloudcode-pa is tried first again
+    fakeNow += 5 * 60_000 + 1;
+    assert.deepEqual(getCloudCodeEndpointHealthSnapshot(fakeNow), {});
+    const seenRecovered = [];
+    await fetchAntigravityQuota({
+      accessToken: 'tok-recovered',
+      retryDelaysMs: [],
+      healthNow: () => fakeNow,
+      fetchImpl: async url => {
+        seenRecovered.push(url);
+        if (url.includes('loadCodeAssist')) {
+          return { ok: true, status: 200, text: async () => JSON.stringify({ paidTier: { id: 'pro' } }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ models: { 'gemini-pro': { displayName: 'Gemini Pro', quotaInfo: { remainingFraction: 0.85 } } } }),
+        };
+      },
+    });
+    assert.ok(seenRecovered[0].startsWith('https://daily-cloudcode-pa.googleapis.com'), 'Primary endpoint must recover automatically after 10 min TTL');
+  } finally {
+    resetCloudCodeEndpointHealth();
+  }
+});
+
+test('probeAntigravityValidationUrl queries retrieveUserQuotaSummary when loadCodeAssist=200 returns no URL and stops after definitive single-endpoint response', async () => {
+  resetCloudCodeEndpointHealth();
+  try {
+    // 1. Real production pattern (noya-auth.log): loadCodeAssist=200 (projectId present, no validationUrl)
+    //    -> must query retrieveUserQuotaSummary on the SAME primary endpoint, extract 403 VALIDATION_REQUIRED URL,
+    //    and make ZERO requests to secondary endpoint or onboardUser!
+    const seen = [];
+    const customAgent = { destroy() {} };
+    const probed = await probeAntigravityValidationUrl({
+      accessToken: 'tok-summary-403',
+      proxyAgent: customAgent,
+      fetchImpl: async (url, init = {}) => {
+        seen.push(url);
+        if (url === 'https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist') {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({
+              cloudaicompanionProject: 'proj-ag-123',
+              currentTier: { id: 'free-tier' },
+            }),
+          };
+        }
+        if (url === 'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary') {
+          assert.equal(JSON.parse(init.body).project, 'proj-ag-123');
+          return {
+            ok: false,
+            status: 403,
+            text: async () => JSON.stringify({
+              error: {
+                code: 403,
+                message: 'Verify your account to continue.',
+                details: [{
+                  reason: 'VALIDATION_REQUIRED',
+                  metadata: {
+                    validation_url: 'https://accounts.google.com/v3/signin/continue?plt=fresh-summary-tok',
+                  },
+                }],
+              },
+            }),
+          };
+        }
+        throw new Error(`Unexpected fallback/extra call: ${url}`);
+      },
+    });
+    assert.equal(probed.validationRequired, true);
+    assert.equal(probed.validationUrl, 'https://accounts.google.com/v3/signin/continue?plt=fresh-summary-tok');
+    assert.equal(probed.loadStatus, 200);
+    assert.equal(probed.summaryStatus, 403);
+    assert.deepEqual(seen, [
+      'https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist',
+      'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary',
+    ]);
+    assert.equal(seen.some(u => /onboardUser/i.test(u)), false);
+
+    // 2. When loadCodeAssist=200 AND retrieveUserQuotaSummary=200 (already verified), must break cleanly with 0 fallback calls
+    const seenVerified = [];
+    const resVerified = await probeAntigravityValidationUrl({
+      accessToken: 'tok-verified-200',
+      fetchImpl: async url => {
+        seenVerified.push(url);
+        if (url.startsWith('https://cloudcode-pa.googleapis.com')) {
+          throw new Error('Must NOT scan fallback endpoint after primary 200+200');
+        }
+        if (url.includes('loadCodeAssist')) {
+          return { ok: true, status: 200, text: async () => JSON.stringify({ paidTier: { id: 'pro' } }) };
+        }
+        return { ok: true, status: 200, text: async () => JSON.stringify({ buckets: [] }) };
+      },
+    });
+    assert.equal(resVerified.validationRequired, false);
+    assert.equal(resVerified.validationUrl, null);
+    assert.equal(resVerified.loadStatus, 200);
+    assert.equal(resVerified.summaryStatus, 200);
+    assert.equal(seenVerified.length, 2);
+  } finally {
+    resetCloudCodeEndpointHealth();
+  }
+});
+
+test('Google OAuth flow allocates persistent profile dir, passes verifyProfileKey on success, and cleans unbound temp dir on cancel', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-oauth-profile-flow-'));
+  try {
+    const verifyRoot = path.join(tmp, 'verify-profiles');
+    mkdirSync(verifyRoot, { recursive: true });
+    const browserOpens = [];
+    const authorizedPayloads = [];
+    const mgr = createOAuthAccountFlowManager({
+      environmentModeProvider: () => 'own_network',
+      verifyProfileRootDir: verifyRoot,
+      resolveOAuthProfile: ({ appId, alias }) => {
+        if (alias === 'existing-ag') {
+          const dir = path.join(verifyRoot, 'eeeeeeeeeeeeeeeeeeeeeeee');
+          mkdirSync(dir, { recursive: true });
+          return { key: 'eeeeeeeeeeeeeeeeeeeeeeee', dir, isExistingAccount: true };
+        }
+        return null;
+      },
+      openOAuthWindow: async opts => {
+        browserOpens.push(opts);
+        if (opts.persistentUserDataDir) mkdirSync(opts.persistentUserDataDir, { recursive: true });
+        return { browser: 'chrome', close() {} };
+      },
+      onAccountAuthorized: async payload => {
+        authorizedPayloads.push(payload);
+        return { id: payload.alias, appId: payload.appId, email: payload.email };
+      },
+      fetchImpl: async url => {
+        if (url.includes('oauth2.googleapis.com/token')) {
+          return { ok: true, status: 200, text: async () => JSON.stringify({ access_token: 'ag-tok', refresh_token: '1//0g', expires_in: 3600 }) };
+        }
+        if (url.includes('oauth2/v2/userinfo')) {
+          return { ok: true, status: 200, text: async () => JSON.stringify({ email: 'new-oauth@gmail.com' }) };
+        }
+        if (url.includes('loadCodeAssist')) {
+          return { ok: true, status: 200, text: async () => JSON.stringify({ currentTier: { id: 'free-tier' } }) };
+        }
+        return { ok: true, status: 200, text: async () => JSON.stringify({}) };
+      },
+    });
+
+    // 1. Cancel unbound new OAuth flow -> temp verify dir is deleted
+    const cancelledFlow = await mgr.start({ appId: 'antigravity', alias: 'new-cancel' });
+    const cancelledDir = browserOpens[0].persistentUserDataDir;
+    assert.ok(cancelledDir && cancelledDir.startsWith(verifyRoot));
+    assert.equal(existsSync(cancelledDir), true);
+    mgr.cancel({ flowId: cancelledFlow.flowId });
+    assert.equal(existsSync(cancelledDir), false, 'Cancelled unbound temp OAuth dir must be cleaned up');
+
+    // 2. Cancel existing account reauth -> persistent profile dir MUST be preserved
+    const reauthFlow = await mgr.start({ appId: 'antigravity', alias: 'existing-ag' });
+    const existingDir = browserOpens[1].persistentUserDataDir;
+    assert.equal(existingDir, path.join(verifyRoot, 'eeeeeeeeeeeeeeeeeeeeeeee'));
+    mgr.cancel({ flowId: reauthFlow.flowId });
+    assert.equal(existsSync(existingDir), true, 'Existing account verify profile must never be deleted on cancel');
+
+    // 3. Successful Google OAuth passes verifyProfileKey and marks .dingtu-profile-state.json
+    const okFlow = await mgr.start({ appId: 'antigravity', alias: 'new-ok' });
+    const okDir = browserOpens[2].persistentUserDataDir;
+    await mgr.submitCallback({ flowId: okFlow.flowId, callbackUrl: 'test-code-123' });
+    assert.equal(authorizedPayloads.length, 1);
+    assert.equal(authorizedPayloads[0].verifyProfileKey, path.basename(okDir));
+    const stateObj = JSON.parse(readFileSync(path.join(okDir, '.dingtu-profile-state.json'), 'utf8'));
+    assert.equal(stateObj.version, 1);
+    assert.ok(Date.parse(stateObj.googleWebSessionObservedAt) > 0);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

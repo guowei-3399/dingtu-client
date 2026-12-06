@@ -190,3 +190,33 @@ test('instance host ensure idempotently reuses same-app profiles and syncs relay
   assert.equal(launches, 1);
   assert.deepEqual(resolvedRelays, ['relay-jp-2']);
 });
+
+test('instance host forwards synchronous extraArgs and invokes onInstanceExit on termination', () => {
+  const seenExtraArgs = [];
+  const exited = [];
+  let spawnedProc = null;
+  const host = createAgentInstanceHost({
+    platform: 'windows',
+    isAuthenticated: () => true,
+    isProxyReady: () => true,
+    onInstanceExit: info => exited.push(info),
+    launcher: {
+      plan: app => ({ appId: app.id, adapter: app.template.adapter, activation: 'restart-required', command: app.template.launch.argv[0] }),
+      launch: () => child(),
+      launchWithSafeContext: (app, aug) => {
+        seenExtraArgs.push(aug?.extraArgs || []);
+        spawnedProc = child();
+        spawnedProc.kill = () => true;
+        return spawnedProc;
+      },
+    },
+  });
+  host.create({ alias: 'ag-cap', appId: 'antigravity' });
+  const rec = host.start('ag-cap', {
+    extraArgs: ['--remote-debugging-address=127.0.0.1', '--remote-debugging-port=45678'],
+  });
+  assert.equal(rec.status, 'starting');
+  assert.deepEqual(seenExtraArgs[0].slice(-2), ['--remote-debugging-address=127.0.0.1', '--remote-debugging-port=45678']);
+  spawnedProc.emit('exit', 0, null);
+  assert.deepEqual(exited, [{ id: 'ag-cap', appId: 'antigravity' }]);
+});

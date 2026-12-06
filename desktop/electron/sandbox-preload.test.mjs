@@ -3,6 +3,14 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 import * as contract from './runtime-contract.mjs';
+import {
+  ALLOWED_PORTAL_TARGETS,
+  DESKTOP_CHANNEL,
+  DESKTOP_OPERATIONS,
+  DESKTOP_READ_KINDS,
+  registerDesktopIpc,
+} from './desktop-ipc.mjs';
+import { ALLOWED_BROWSER_APP_IDS } from './isolated-browser.mjs';
 
 const packageJson = JSON.parse(await readFile(new URL('./package.json', import.meta.url), 'utf8'));
 const preloads = packageJson.build.files.filter(file => /^preload\.(?:cjs|mjs)$/.test(file));
@@ -19,7 +27,7 @@ const argument = value => configPrefix + encodeURIComponent(JSON.stringify(value
 
 // Execute the packaged artifact as Electron does in a sandbox: plain JS, a
 // restricted require, and no Node built-ins, Buffer, environment, or local imports.
-function executePreload(argv) {
+function executePreload(argv, { ipcInvoke = async () => ({ ok: true }) } = {}) {
   const exposed = new Map();
   const sandboxProcess = Object.freeze(Object.defineProperty({ argv: Object.freeze([...argv]) }, 'env', {
     get() { throw new Error('preload must not read process.env'); },
@@ -32,7 +40,7 @@ function executePreload(argv) {
       return { contextBridge: { exposeInMainWorld(key, value) {
         assert.equal(exposed.has(key), false, 'a bridge may only be exposed once');
         exposed.set(key, value);
-      } }, ipcRenderer: { invoke: async () => ({ ok: true }) } };
+      } }, ipcRenderer: { invoke: ipcInvoke } };
     },
   }, { filename: preloads[0], timeout: 1000 });
   return exposed;
@@ -216,4 +224,185 @@ test('main configuration and the real preload support every desktop platform and
   assert.throws(() => api.proxy.invoke('proxy.exec', {}));
   assert.equal(typeof api.accounts.onUpdated, 'function');
   assert.equal(typeof api.accounts.onUpdated(() => {}), 'function');
+});
+
+test('preload allowlists stay in strict 1:1 bi-directional parity with desktop-ipc operations, read kinds, portal targets, and browser apps', async () => {
+  const api = executePreload(contract.buildPreloadArguments({ platform: 'win32' })).get('NoyaDesktop');
+  const ipcOpSet = new Set(DESKTOP_OPERATIONS);
+
+  // 1. Every operation registered in desktop-ipc.mjs must be callable through real sandboxed preload.cjs
+  for (const op of DESKTOP_OPERATIONS) {
+    if (op === 'read') {
+      for (const kind of DESKTOP_READ_KINDS) {
+        const res = await api.read(kind, {});
+        assert.equal(res.ok, true, `preload rejected read kind ${kind}`);
+      }
+      continue;
+    }
+    if (op === 'portal.open') {
+      for (const target of Object.keys(ALLOWED_PORTAL_TARGETS)) {
+        const res = await api.portal.open(target);
+        assert.equal(res.ok, true, `preload rejected portal target ${target}`);
+      }
+      continue;
+    }
+    if (op === 'browser.open') {
+      for (const appId of ALLOWED_BROWSER_APP_IDS) {
+        const res = await api.browser.open(appId, 'main');
+        assert.equal(res.ok, true, `preload rejected browser.open(${appId})`);
+      }
+      continue;
+    }
+    if (op === 'browser.close') {
+      for (const appId of ALLOWED_BROWSER_APP_IDS) {
+        const res = await api.browser.close(appId, 'main');
+        assert.equal(res.ok, true, `preload rejected browser.close(${appId})`);
+      }
+      continue;
+    }
+    if (op === 'browser.list') {
+      const res = await api.browser.list();
+      assert.equal(res.ok, true, 'preload rejected browser.list()');
+      continue;
+    }
+    if (op === 'browser.fingerprintCheck') {
+      const res = await api.browser.fingerprintCheck(ALLOWED_BROWSER_APP_IDS[0], 'main');
+      assert.equal(res.ok, true, 'preload rejected browser.fingerprintCheck()');
+      continue;
+    }
+    const namespace = op.split('.')[0];
+    assert.equal(typeof api[namespace]?.invoke, 'function', `preload missing namespace ${namespace} for ${op}`);
+    const res = await api[namespace].invoke(op, {});
+    assert.equal(res.ok, true, `preload rejected desktop-ipc operation ${op}`);
+  }
+
+  // 2. Every regex-allowlisted operation declared in preload.cjs must exist in desktop-ipc.mjs (no dead/drifted entries)
+  for (const match of preloadSource.matchAll(/\/\^([a-z]+)\\\.\(\?:([^)]+)\)\$\//g)) {
+    const namespace = match[1];
+    for (const rawSubOp of match[2].split('|')) {
+      const op = `${namespace}.${rawSubOp.replaceAll('\\.', '.')}`;
+      assert.equal(ipcOpSet.has(op), true, `preload allowlists unknown operation ${op} missing from desktop-ipc.mjs`);
+    }
+  }
+});
+
+test('every renderer NoyaDesktop invoke/read/portal call in app.js passes both real preload.cjs and desktop-ipc contract', async () => {
+  const api = executePreload(contract.buildPreloadArguments({ platform: 'win32' })).get('NoyaDesktop');
+  const ipcOpSet = new Set(DESKTOP_OPERATIONS);
+  const readKindSet = new Set(DESKTOP_READ_KINDS);
+  const appSource = await readFile(new URL('../app.js', import.meta.url), 'utf8');
+
+  const invokeMatches = [...appSource.matchAll(/NoyaDesktop\??\.([a-z]+)\??\.invoke\(\s*'([^']+)'/g)];
+  assert.ok(invokeMatches.length >= 20, 'expected renderer to contain NoyaDesktop.*.invoke calls');
+  for (const [, ns, op] of invokeMatches) {
+    assert.equal(ipcOpSet.has(op), true, `app.js invokes ${op} which is missing from desktop-ipc.mjs`);
+    const res = await api[ns].invoke(op, {});
+    assert.equal(res.ok, true, `app.js invoke ${ns}.invoke('${op}') was rejected by preload.cjs`);
+  }
+
+  for (const [, kind] of appSource.matchAll(/NoyaDesktop\??\.read\(\s*'([^']+)'/g)) {
+    assert.equal(readKindSet.has(kind), true, `app.js read('${kind}') is missing from DESKTOP_READ_KINDS`);
+    const res = await api.read(kind, {});
+    assert.equal(res.ok, true, `app.js read('${kind}') was rejected by preload.cjs`);
+  }
+
+  for (const [, target] of appSource.matchAll(/NoyaDesktop\??\.portal\??\.open\(\s*'([^']+)'/g)) {
+    assert.equal(Object.prototype.hasOwnProperty.call(ALLOWED_PORTAL_TARGETS, target), true, `app.js portal.open('${target}') missing from ALLOWED_PORTAL_TARGETS`);
+    const res = await api.portal.open(target);
+    assert.equal(res.ok, true, `app.js portal.open('${target}') was rejected by preload.cjs`);
+  }
+});
+
+test('real sandboxed preload.cjs routes accounts.openVerification and accounts.completeVerification end-to-end into desktop-ipc', async () => {
+  const handlers = new Map();
+  const mainFrame = { url: 'file:///D:/apps/dingtu/index.html#accounts' };
+  const webContents = { mainFrame, getURL: () => mainFrame.url, isDestroyed: () => false };
+  const win = { webContents, isDestroyed: () => false };
+  const calls = [];
+  let hydratedGeo = null;
+  const environment = {
+    getMode: () => 'safe_tunnel',
+    getExitGeo: () => hydratedGeo,
+    updateExitGeo: geo => { hydratedGeo = geo; },
+  };
+  const host = {
+    snapshot: () => ({ status: 'authenticated', platform: 'windows', device: { id: 'dev-1' } }),
+    async read(kind) {
+      if (kind === 'tunnelStatus') {
+        return {
+          status: 'running',
+          desired: 'active',
+          applied: 'active',
+          observed: 'active',
+          observedAt: '2026-11-29T00:00:00.000Z',
+          configRevision: 1,
+          bindingRevision: 'rev-1',
+          health: 'known',
+          revoked: false,
+          device: null,
+          exitContext: { countryCode: 'US', timezone: 'America/Los_Angeles', locale: 'en-US', regionLabel: 'US-West' },
+        };
+      }
+      return { data_source: 'real' };
+    },
+  };
+  const accounts = {
+    async openVerification(args) {
+      calls.push({ op: 'openVerification', args, exitGeo: hydratedGeo });
+      return {
+        opened: true,
+        needsManualUrl: false,
+        reason: null,
+        appId: args.appId,
+        accountId: args.accountId,
+        url: args.manualUrl || 'https://accounts.google.com/v3/signin/verify',
+        source: args.manualUrl ? 'manual' : 'cached',
+        browser: 'chrome',
+        proxied: true,
+        fallback: false,
+      };
+    },
+    async completeVerification(args) {
+      calls.push({ op: 'completeVerification', args });
+      return { verified: true, needsReauth: false, stillPending: false, syncedToLocal: true, account: { id: args.accountId, status: 'ready' }, accounts: [], activeByApp: {}, groups: [] };
+    },
+  };
+
+  registerDesktopIpc({
+    ipcMain: { handle(channel, fn) { handlers.set(channel, fn); }, removeHandler(channel) { handlers.delete(channel); } },
+    getWindow: () => win,
+    portalUrl: ['file:///D:/apps/dingtu/index.html'],
+    host,
+    environment,
+    accounts,
+  });
+
+  const api = executePreload(contract.buildPreloadArguments({ platform: 'win32' }), {
+    ipcInvoke: (channel, payload) => {
+      assert.equal(channel, DESKTOP_CHANNEL);
+      return handlers.get(channel)({ sender: webContents, senderFrame: mainFrame }, payload);
+    },
+  }).get('NoyaDesktop');
+
+  const openRes = await api.accounts.invoke('accounts.openVerification', { appId: 'antigravity', accountId: 'ag-1' });
+  assert.equal(openRes.ok, true);
+  assert.equal(openRes.value.opened, true);
+  assert.equal(openRes.value.browser, 'chrome');
+  assert.equal(calls[0].op, 'openVerification');
+  assert.equal(calls[0].args.manualUrl, null);
+  assert.equal(calls[0].exitGeo?.timezone, 'America/Los_Angeles');
+
+  const manualRes = await api.accounts.invoke('accounts.openVerification', {
+    appId: 'antigravity',
+    accountId: 'ag-1',
+    manualUrl: 'https://goo.gle/antigravity-verify?flow=1',
+  });
+  assert.equal(manualRes.ok, true);
+  assert.equal(manualRes.value.source, 'manual');
+  assert.equal(calls[1].args.manualUrl, 'https://goo.gle/antigravity-verify?flow=1');
+
+  const completeRes = await api.accounts.invoke('accounts.completeVerification', { appId: 'antigravity', accountId: 'ag-1' });
+  assert.equal(completeRes.ok, true);
+  assert.equal(completeRes.value.verified, true);
+  assert.equal(completeRes.value.syncedToLocal, true);
 });

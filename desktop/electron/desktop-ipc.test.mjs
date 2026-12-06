@@ -1241,3 +1241,291 @@ test('desktop-ipc agent.ensure fallback works when injected agent stub only expo
   assert.equal(rNew.ok, true);
   assert.equal(createdCalls.length, 1);
 });
+
+test('desktop-ipc proxy.status projects sanitized THIRD_PARTY_TUN_HIJACK hint only when present and omits unknown hints', async () => {
+  const h = harness();
+  let currentStatus = { state: 'running', host: '127.0.0.1', port: 17899, lastExit: null };
+  registerDesktopIpc({
+    ...h,
+    portalUrl: 'https://noyapi.cn/assistant/',
+    proxy: { status: () => currentStatus },
+  });
+  const invoke = h.handlers.get(DESKTOP_CHANNEL);
+
+  const s1 = await invoke(h.event(), { operation: 'proxy.status' });
+  assert.equal(s1.ok, true);
+  assert.equal('localConflictHint' in s1.value, false);
+
+  currentStatus = {
+    state: 'running',
+    host: '127.0.0.1',
+    port: 17899,
+    lastExit: null,
+    localConflictHint: { code: 'THIRD_PARTY_TUN_HIJACK', clientToOriginMs: 1, rawLeak: 'secret' },
+  };
+  const s2 = await invoke(h.event(), { operation: 'proxy.status' });
+  assert.equal(s2.ok, true);
+  assert.deepEqual(s2.value.localConflictHint, { code: 'THIRD_PARTY_TUN_HIJACK', clientToOriginMs: 1 });
+  assert.doesNotMatch(JSON.stringify(s2), /rawLeak|secret/);
+
+  currentStatus = {
+    state: 'running',
+    host: '127.0.0.1',
+    port: 17899,
+    lastExit: null,
+    localConflictHint: { code: 'ARBITRARY_UNKNOWN', clientToOriginMs: 1 },
+  };
+  const s3 = await invoke(h.event(), { operation: 'proxy.status' });
+  assert.equal(s3.ok, true);
+  assert.equal('localConflictHint' in s3.value, false);
+});
+
+test('desktop-ipc validates and dispatches accounts.openVerification and accounts.completeVerification', async () => {
+  const h = harness();
+  const calls = [];
+  registerDesktopIpc({
+    ...h,
+    portalUrl: 'https://noyapi.cn/assistant/',
+    accounts: {
+      openVerification: async args => {
+        calls.push(['open', args]);
+        return { opened: true, appId: args.appId, accountId: args.accountId, url: 'https://accounts.google.com/', proxied: true };
+      },
+      completeVerification: async args => {
+        calls.push(['complete', args]);
+        return { verified: true, syncedToLocal: true, account: { id: args.accountId, status: 'ready' } };
+      },
+    },
+  });
+  const invoke = h.handlers.get(DESKTOP_CHANNEL);
+
+  const openRes = await invoke(h.event(), { operation: 'accounts.openVerification', appId: 'antigravity', accountId: 'ag-1' });
+  assert.equal(openRes.ok, true);
+  assert.equal(openRes.value.opened, true);
+
+  const openManualRes = await invoke(h.event(), {
+    operation: 'accounts.openVerification',
+    appId: 'antigravity',
+    accountId: 'ag-1',
+    manualUrl: 'https://goo.gle/antigravity-verify',
+  });
+  assert.equal(openManualRes.ok, true);
+
+  const compRes = await invoke(h.event(), { operation: 'accounts.completeVerification', appId: 'antigravity', accountId: 'ag-1' });
+  assert.equal(compRes.ok, true);
+  assert.equal(compRes.value.verified, true);
+  assert.deepEqual(calls, [
+    ['open', { appId: 'antigravity', accountId: 'ag-1', manualUrl: null }],
+    ['open', { appId: 'antigravity', accountId: 'ag-1', manualUrl: 'https://goo.gle/antigravity-verify' }],
+    ['complete', { appId: 'antigravity', accountId: 'ag-1' }],
+  ]);
+
+  const badOpen = await invoke(h.event(), { operation: 'accounts.openVerification', appId: 'antigravity', accountId: '../bad' });
+  assert.equal(badOpen.ok, false);
+  assert.equal(badOpen.error.code, 'IPC_MESSAGE_INVALID');
+
+  const badManualHttp = await invoke(h.event(), {
+    operation: 'accounts.openVerification',
+    appId: 'antigravity',
+    accountId: 'ag-1',
+    manualUrl: 'http://accounts.google.com/verify',
+  });
+  assert.equal(badManualHttp.ok, false);
+  assert.equal(badManualHttp.error.code, 'IPC_MESSAGE_INVALID');
+
+  const badManualCred = await invoke(h.event(), {
+    operation: 'accounts.openVerification',
+    appId: 'antigravity',
+    accountId: 'ag-1',
+    manualUrl: 'https://user:pass@accounts.google.com/verify',
+  });
+  assert.equal(badManualCred.ok, false);
+  assert.equal(badManualCred.error.code, 'IPC_MESSAGE_INVALID');
+});
+
+test('R4 & R6-3: proxy.environment projects sanitized hostConflict and proxy.mode.set rejects strong_tun in open-source edition', async () => {
+  const h = harness();
+  const envCtrl = createEnvironmentModeController({ initialMode: 'safe_tunnel' });
+  let tunActive = true;
+  const hostNetworkTopology = {
+    async probe() {
+      return {
+        physicalInterface: '以太网',
+        physicalIpv4: '192.168.1.4',
+        thirdPartyTun: { detected: tunActive, interfaces: tunActive ? ['Meta'] : [], fakeIpDetected: tunActive },
+        systemProxy: { detected: true, endpoint: '127.0.0.1:7897', port: 7897, suspectedClash: true },
+      };
+    },
+  };
+  registerDesktopIpc({
+    ...h,
+    portalUrl: 'https://noyapi.cn/assistant/',
+    environment: envCtrl,
+    hostNetworkTopology,
+  });
+  const invoke = h.handlers.get(DESKTOP_CHANNEL);
+
+  const envRes = await invoke(h.event(), { operation: 'proxy.environment' });
+  assert.equal(envRes.ok, true);
+  assert.deepEqual(envRes.value.hostConflict, {
+    thirdPartyTunDetected: true,
+    thirdPartyTunInterfaces: ['Meta'],
+    fakeIpDetected: true,
+    systemProxyDetected: true,
+    systemProxyEndpoint: '127.0.0.1:7897',
+    suspectedClash: true,
+    physicalInterfaceDetected: true,
+  });
+
+  const denied = await invoke(h.event(), { operation: 'proxy.mode.set', mode: 'strong_tun' });
+  assert.equal(denied.ok, false);
+  assert.equal(denied.error.code, 'IPC_MESSAGE_INVALID');
+
+  tunActive = false;
+  const ownRes = await invoke(h.event(), { operation: 'proxy.mode.set', mode: 'own_network' });
+  assert.equal(ownRes.ok, true);
+  assert.equal(ownRes.value.mode, 'own_network');
+});
+
+test('desktop-ipc validates accounts.exportJson 3 modes, blocks unconfirmed sensitive exports, and emits sanitized audit only', async () => {
+  const h = harness();
+  const exportCalls = [];
+  const auditEvents = [];
+  registerDesktopIpc({
+    ...h,
+    portalUrl: 'https://noyapi.cn/assistant/',
+    onAudit: (ev, details) => auditEvents.push({ ev, details }),
+    accounts: {
+      exportJson: async args => {
+        exportCalls.push(args);
+        if (args.mode === 'cockpit') {
+          return {
+            count: 1,
+            skippedCount: 2,
+            mode: 'cockpit',
+            jsonText: JSON.stringify([{ email: 'secret-user@example.com', refresh_token: '1//0SECRET-NEVER-IN-AUDIT' }]),
+          };
+        }
+        return {
+          count: 2,
+          skippedCount: 0,
+          mode: args.mode,
+          jsonText: JSON.stringify({
+            kind: args.mode === 'credentials' ? 'dingtu-accounts-credentials' : 'dingtu-accounts-sanitized',
+            accounts: [{ email: 'secret-user@example.com', refresh_token: '1//0SECRET-NEVER-IN-AUDIT' }],
+          }),
+        };
+      },
+    },
+  });
+  const invoke = h.handlers.get(DESKTOP_CHANNEL);
+
+  // 1. Default sanitized export succeeds without confirmSensitiveExport and emits no sensitive audit event
+  const sanRes = await invoke(h.event(), { operation: 'accounts.exportJson', appId: 'antigravity' });
+  assert.equal(sanRes.ok, true);
+  assert.equal(sanRes.value.mode, 'sanitized');
+  assert.deepEqual(exportCalls[0], { appId: 'antigravity', accountIds: null, mode: 'sanitized', confirmSensitiveExport: false });
+  assert.equal(auditEvents.length, 0);
+
+  // 2. Unconfirmed credentials / cockpit modes or unknown mode are rejected with IPC_MESSAGE_INVALID
+  const unconfirmedCreds = await invoke(h.event(), { operation: 'accounts.exportJson', appId: 'antigravity', mode: 'credentials' });
+  assert.equal(unconfirmedCreds.ok, false);
+  assert.equal(unconfirmedCreds.error.code, 'IPC_MESSAGE_INVALID');
+
+  const unconfirmedCockpit = await invoke(h.event(), { operation: 'accounts.exportJson', appId: 'antigravity', mode: 'cockpit', confirmSensitiveExport: false });
+  assert.equal(unconfirmedCockpit.ok, false);
+  assert.equal(unconfirmedCockpit.error.code, 'IPC_MESSAGE_INVALID');
+
+  const badMode = await invoke(h.event(), { operation: 'accounts.exportJson', appId: 'antigravity', mode: 'raw-dump', confirmSensitiveExport: true });
+  assert.equal(badMode.ok, false);
+  assert.equal(badMode.error.code, 'IPC_MESSAGE_INVALID');
+
+  // 3. Confirmed credentials and cockpit exports succeed and emit strictly sanitized audit records
+  const credsRes = await invoke(h.event(), { operation: 'accounts.exportJson', appId: 'antigravity', mode: 'credentials', confirmSensitiveExport: true });
+  assert.equal(credsRes.ok, true);
+  assert.equal(credsRes.value.mode, 'credentials');
+
+  const cockpitRes = await invoke(h.event(), { operation: 'accounts.exportJson', appId: 'antigravity', accountIds: ['main'], mode: 'cockpit', confirmSensitiveExport: true });
+  assert.equal(cockpitRes.ok, true);
+  assert.equal(cockpitRes.value.mode, 'cockpit');
+  assert.equal(cockpitRes.value.skippedCount, 2);
+
+  assert.deepEqual(auditEvents, [
+    { ev: 'account_credentials_exported', details: { appId: 'antigravity', mode: 'credentials', count: 2, skippedCount: 0 } },
+    { ev: 'account_credentials_exported', details: { appId: 'antigravity', mode: 'cockpit', count: 1, skippedCount: 2 } },
+  ]);
+  assert.doesNotMatch(JSON.stringify(auditEvents), /secret-user|SECRET-NEVER-IN-AUDIT|main/);
+
+  // 4. Batch IDs limit is raised cleanly to 256 while rejecting 257
+  const ids256 = Array.from({ length: 256 }, (_, i) => `ag_${i}`);
+  const ok256 = await invoke(h.event(), { operation: 'accounts.exportJson', appId: 'antigravity', accountIds: ids256 });
+  assert.equal(ok256.ok, true);
+  const bad257 = await invoke(h.event(), { operation: 'accounts.exportJson', appId: 'antigravity', accountIds: [...ids256, 'ag_256'] });
+  assert.equal(bad257.ok, false);
+  assert.equal(bad257.error.code, 'IPC_MESSAGE_INVALID');
+});
+
+test('desktop-ipc validates antigravityComposerCapsule toggle and coordinates agent.start/stop/closeApp with composerCapsule', async () => {
+  const h = harness();
+  const capsuleCalls = [];
+  const startCalls = [];
+  let settingsState = { autoRefreshMinutes: 5, customDataDirs: {}, webContainerEngine: 'electron', antigravityComposerCapsule: false };
+
+  registerDesktopIpc({
+    ...h,
+    portalUrl: 'https://noyapi.cn/assistant/',
+    accounts: {
+      settingsGet: async () => ({ ...settingsState }),
+      settingsUpdate: async patch => {
+        if (typeof patch.antigravityComposerCapsule === 'boolean') {
+          settingsState.antigravityComposerCapsule = patch.antigravityComposerCapsule;
+        }
+        return { ...settingsState };
+      },
+    },
+    agents: {
+      list: async () => [{ id: 'ag-main', appId: 'antigravity', status: 'stopped' }],
+      start: async (id, opts) => {
+        startCalls.push({ id, opts });
+        return { id, appId: 'antigravity', status: 'starting', pid: 4321, activation: 'restart-required' };
+      },
+      stop: async id => ({ id, appId: 'antigravity', status: 'stopping' }),
+    },
+    composerCapsule: {
+      prepareLaunch: async ({ appId, instanceId }) => {
+        capsuleCalls.push(['prepare', appId, instanceId, settingsState.antigravityComposerCapsule]);
+        return settingsState.antigravityComposerCapsule
+          ? { enabled: true, port: 43123, extraArgs: ['--remote-debugging-address=127.0.0.1', '--remote-debugging-port=43123'] }
+          : { enabled: false, port: null, extraArgs: [] };
+      },
+      attach: info => { capsuleCalls.push(['attach', info.appId, info.instanceId, info.port]); },
+      detach: async (id, opts) => { capsuleCalls.push(['detach', id, Boolean(opts?.disposeRemote)]); },
+      setEnabled: async val => { capsuleCalls.push(['setEnabled', val]); },
+    },
+  });
+  const invoke = h.handlers.get(DESKTOP_CHANNEL);
+
+  // Reject non-boolean capsule toggle
+  const badToggle = await invoke(h.event(), { operation: 'accounts.settingsUpdate', antigravityComposerCapsule: 'yes' });
+  assert.equal(badToggle.ok, false);
+  assert.equal(badToggle.error.code, 'IPC_MESSAGE_INVALID');
+
+  // When disabled -> agent.start receives no extraArgs and no attach
+  await invoke(h.event(), { operation: 'agent.start', instanceId: 'ag-main' });
+  assert.deepEqual(startCalls.at(-1), { id: 'ag-main', opts: undefined });
+
+  // Enable -> notifies composerCapsule.setEnabled(true), agent.start receives loopback flags + attach
+  const enabledRes = await invoke(h.event(), { operation: 'accounts.settingsUpdate', antigravityComposerCapsule: true });
+  assert.equal(enabledRes.ok, true);
+  assert.equal(enabledRes.value.antigravityComposerCapsule, true);
+
+  await invoke(h.event(), { operation: 'agent.start', instanceId: 'ag-main' });
+  assert.deepEqual(startCalls.at(-1), {
+    id: 'ag-main',
+    opts: { extraArgs: ['--remote-debugging-address=127.0.0.1', '--remote-debugging-port=43123'] },
+  });
+  await invoke(h.event(), { operation: 'agent.stop', instanceId: 'ag-main' });
+  assert.ok(capsuleCalls.some(c => c[0] === 'attach' && c[3] === 43123));
+  assert.ok(capsuleCalls.some(c => c[0] === 'detach' && c[1] === 'ag-main' && c[2] === true));
+  assert.ok(capsuleCalls.some(c => c[0] === 'setEnabled' && c[1] === true));
+});

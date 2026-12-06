@@ -5,6 +5,7 @@
 // response.
 import { LOCAL_PROXY, resolveControlBase } from './runtime-contract.mjs';
 import { validateRedirectUri } from './pkce.mjs';
+import { directFetch } from './direct-http.mjs';
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
 const ISO = value => typeof value === 'string' && Number.isFinite(Date.parse(value));
@@ -201,7 +202,7 @@ function safeResponse(payload, status) {
   return payload;
 }
 
-export function createControlClient({ baseUrl, fetch: fetchImpl = globalThis.fetch, tokenProvider, refreshTokenProvider, production = true, timeoutMs = 15000, onResponse } = {}) {
+export function createControlClient({ baseUrl, fetch: fetchImpl = directFetch, tokenProvider, refreshTokenProvider, production = true, timeoutMs = 15000, onResponse } = {}) {
   const base = resolveControlBase(baseUrl, { production });
   if (!base) fail('CONFIGURATION_INVALID', '生产控制面必须配置 HTTPS 地址。');
   if (typeof fetchImpl !== 'function') fail('CONFIGURATION_INVALID', '控制面请求能力不可用。');

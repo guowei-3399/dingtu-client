@@ -7,7 +7,7 @@
 <img src="desktop/assets/launch-slogan-v1.png" alt="定途智联 · 桌面与移动端 AI 工作台" width="560" />
 
 <p>
-  <img src="https://img.shields.io/badge/Desktop-v0.2.4-2563EB?style=for-the-badge&logo=electron&logoColor=white" alt="Desktop v0.2.4" />
+  <img src="https://img.shields.io/badge/Desktop-v0.2.5-2563EB?style=for-the-badge&logo=electron&logoColor=white" alt="Desktop v0.2.5" />
   <img src="https://img.shields.io/badge/Android-v0.1.0-16A34A?style=for-the-badge&logo=android&logoColor=white" alt="Android v0.1.0" />
   <img src="https://img.shields.io/badge/AI%20Agents-17%20Supported-9333EA?style=for-the-badge" alt="17 AI Agents Supported" />
   <img src="https://img.shields.io/badge/sing--box-v1.14.2-0F172A?style=for-the-badge" alt="sing-box 1.14.2" />
@@ -38,7 +38,7 @@
 > [!IMPORTANT]
 > **开源学习交流版声明（请先阅读）：**
 >
-> 1. 本仓库发布的 **桌面端 `v0.2.4`** 与 **Android 端 `v0.1.0`** 为 **开源学习交流版**。在完整保留 **定途 2.0 多账号无缝切换、应用多开、17 款 AI Agent 注册表与多实例工作台、实时剩余流量视图、站内消息与工单评价闭环、隔离 Chrome/Edge App 模式容器引擎、PKCE 授权登录、Ed25519 验签及基础联通链路（桌面 `127.0.0.1:17899` / Android 基础 `VpnService`）** 的前提下：
+> 1. 本仓库发布的 **桌面端 `v0.2.5`** 与 **Android 端 `v0.1.0`** 为 **开源学习交流版**。在完整保留 **定途 2.0 多账号无缝切换、应用多开、17 款 AI Agent 注册表与多实例工作台、实时剩余流量视图、站内消息与工单评价闭环、隔离 Chrome/Edge App 模式容器引擎、PKCE 授权登录、Ed25519 验签及基础联通链路（桌面 `127.0.0.1:17899` / Android 基础 `VpnService`）** 的前提下：
 > 2. 为遵守开源边界，本版本 **已严格剥离所有「强代理 TUN、系统提权与环境指纹 / 防风控控件与模块」**——包括 Windows `strong_tun`（`dingtu-tun0`）虚拟网卡与 UAC 管理员提权模块（`tun-privilege`）、双进程零停机平滑热中继（`loopback-relay`）、CDP 0ms 硬件指纹与 Client Hints/字体注入引擎（`anti-detect-fingerprint`）、时区/语言/WebRTC/DNS 防泄露强制锁、`browser.fingerprintCheck`「环境指纹自检」弹窗与 UI 控件，以及 Android 端 `strict_route`、QUIC 拒绝规则与时区/DoH 深度泄露审计模块。
 > 3. **如需开箱使用上述提权强代理、全维环境指纹加强与防风控全功能，请前往官网下载正式完整发行版：[https://dingtu.noyapi.cn/download](https://dingtu.noyapi.cn/download)**。
 
@@ -49,12 +49,12 @@
 <table>
   <tr>
     <td align="center" width="40%">
-      <img src="docs/screenshots/desktop-overview.png" alt="定途桌面端 v0.2.4 接入总览与通道连接界面" width="100%" /><br/>
-      <sub><b>桌面端 v0.2.4 · 基础代理连接与接入总览</b></sub>
+      <img src="docs/screenshots/desktop-overview.png" alt="定途桌面端 v0.2.5 接入总览与通道连接界面" width="100%" /><br/>
+      <sub><b>桌面端 v0.2.5 · 基础代理连接与接入总览</b></sub>
     </td>
     <td align="center" width="40%">
-      <img src="docs/screenshots/desktop-17-ai-plaza.png" alt="定途桌面端 v0.2.4 17 款 AI 工作台、多账号与多开广场" width="100%" /><br/>
-      <sub><b>桌面端 v0.2.4 · 17 款 AI 工作台、多账号与多开面板</b></sub>
+      <img src="docs/screenshots/desktop-17-ai-plaza.png" alt="定途桌面端 v0.2.5 17 款 AI 工作台、多账号与多开广场" width="100%" /><br/>
+      <sub><b>桌面端 v0.2.5 · 17 款 AI 工作台、多账号与多开面板</b></sub>
     </td>
     <td align="center" width="20%">
       <img src="docs/screenshots/android-phone-connect-dark.png" alt="定途 Android v0.1.0 竖屏连接与按应用分流界面" width="140" /><br/>
@@ -220,7 +220,7 @@
 
 ```mermaid
 flowchart LR
-    subgraph Desktop["桌面端 Desktop v0.2.4 (Electron)"]
+    subgraph Desktop["桌面端 Desktop v0.2.5 (Electron)"]
         DUI["工作台 UI<br/>(多账号 / 17 AI 应用 / 多开)"]
         DIPC["受限 IPC 网关<br/>(desktop-ipc)"]
         DPXY["配置验签与租约<br/>(Ed25519 + 10m 续期)"]
@@ -281,7 +281,7 @@ dingtu-client/
 ├── README.md                                  # 仓库总览：能力全景、17 AI 矩阵、剥离说明、Mermaid 架构图
 ├── LICENSE                                    # MIT License
 ├── .gitignore                                 # 屏蔽本地缓存、node_modules、Gradle 构建产物与签名密钥
-├── desktop/                                   # 桌面端开源学习交流版 (v0.2.4)
+├── desktop/                                   # 桌面端开源学习交流版 (v0.2.5)
 │   ├── README.md                              # 桌面端工作台、多账号/多开及剥离细节说明
 │   ├── app.js / index.html / styles.css       # 定途 2.0 渲染器工作台
 │   ├── assistant-catalog.js                   # 17 款 AI Agent 与容器注册表契约
@@ -328,7 +328,7 @@ dingtu-client/
 
 如不自行源码编译，可直接在 [GitHub Releases](https://github.com/guowei-3399/dingtu-client/releases) 下载**基于本开源剥离分支重新构建**的试运行安装包（附带 `.sha256` 校验文件）：
 
-- **桌面端开源版 (`desktop-v0.2.4`)**：Windows x64 便携可执行文件（已剥离提权/强代理 TUN/指纹模块；同步支持 Meta Muse `auth/check` `viewer_id` 与双配额解析、同应用实例幂等复用 `agent.ensure` 与别名冲突保护、Antigravity 网络刷新防卡死及切号记录时间戳修复）
+- **桌面端开源版 (`desktop-v0.2.5`)**：Windows x64 便携可执行文件（已剥离提权/强代理 TUN/指纹模块，并已启用 `afterPack` Electron Fuses 二进制加固；同步集成 Win/macOS CLI 启动与 Codex 用量防重复统计修复、Antigravity Verify 双层验证闭环与浮动发送胶囊、同应用统一去重、3 模式 JSON 导出与 Cockpit 导入、Keep-Alive TLS 复用、Cockpit 6 款工具额度对齐、挂钟自适应自动刷新与宿主机网络拓扑/休眠重连恢复）
 - **Android 端开源版 (`android-v0.1.0`)**：Android 安装包 `.apk`（已剥离 `strict_route`/QUIC 拒绝/时区与 DoH 自检）
 
 > 若需要包含 **UAC 提权 `dingtu-tun0` 强代理与环境指纹防风控加强** 的正式生产客户端，请前往官网下载：**[https://dingtu.noyapi.cn/download](https://dingtu.noyapi.cn/download)**
@@ -341,7 +341,7 @@ cd desktop
 node electron/sync-renderer.cjs
 node electron/production-trust.mjs
 
-# 2. 运行全部单元测试（共 372 项用例）
+# 2. 运行全部单元测试（共 423 项用例）
 node --test --test-concurrency=2 *.test.mjs
 node --test --test-concurrency=2 electron/*.test.mjs
 node --test --test-concurrency=1 native/*.test.mjs

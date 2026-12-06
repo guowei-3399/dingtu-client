@@ -750,8 +750,9 @@ test('Antigravity merges daily-cloudcode-pa (Weekly) + cloudcode-pa (5h 100%) + 
       tokenExpiry: '2026-12-01T00:00:00Z',
     });
 
-    // Verify Studio import immediately got 5h=100%, Weekly=17%, Claude 5h=100%, Claude Weekly=0%, GPT-OSS=0%
+    // Verify Studio import keeps 3-row compact quotas: core 4 + legacy GPT-OSS 120B (Medium) on Row 3, no modelQuotas dump
     const importedUltra = mgr.list('antigravity').accounts.find(a => a.email === 'ultra@dingtu.test');
+    assert.equal(importedUltra.quotas.length, 5);
     assert.equal(importedUltra.quotas[0].label, 'Gemini · 5h');
     assert.equal(importedUltra.quotas[0].remainingPct, 100);
     assert.equal(importedUltra.quotas[1].label, 'Gemini · Weekly');
@@ -762,6 +763,7 @@ test('Antigravity merges daily-cloudcode-pa (Weekly) + cloudcode-pa (5h 100%) + 
     assert.equal(importedUltra.quotas[3].remainingPct, 0);
     assert.equal(importedUltra.quotas[4].label, 'GPT-OSS 120B (Medium)');
     assert.equal(importedUltra.quotas[4].remainingPct, 0);
+    assert.deepEqual(importedUltra.modelQuotas, []);
 
     // Verify 4-month-old Sub2API export was NOT imported with fake 100%/96% synced quotas
     const importedRevoked = mgr.list('codex').accounts.find(a => a.email === 'revoked-gpt@dingtu.test');
@@ -771,8 +773,8 @@ test('Antigravity merges daily-cloudcode-pa (Weekly) + cloudcode-pa (5h 100%) + 
     // Now run live refreshQuota across all accounts
     await mgr.refreshQuota({});
 
-    // 1) Live primary daily-cloudcode-pa refresh returns exact real Weekly quotas (17% / 0% / GPT-OSS 0%)
-    // without legacy cloudcode-pa 100%/5h pollution!
+    // 1) Live primary daily-cloudcode-pa refresh returns exact real Weekly quotas + Row-3 GPT-OSS (17% / 0% / 0%)
+    //    without legacy cloudcode-pa 100%/5h pollution or full-model scan!
     const liveUltra = mgr.list('antigravity').accounts.find(a => a.email === 'ultra@dingtu.test');
     assert.equal(liveUltra.quotas.length, 3);
     assert.equal(liveUltra.quotas[0].label, 'Gemini · Weekly');
@@ -781,6 +783,7 @@ test('Antigravity merges daily-cloudcode-pa (Weekly) + cloudcode-pa (5h 100%) + 
     assert.equal(liveUltra.quotas[1].remainingPct, 0);
     assert.equal(liveUltra.quotas[2].label, 'GPT-OSS 120B (Medium)');
     assert.equal(liveUltra.quotas[2].remainingPct, 0);
+    assert.deepEqual(liveUltra.modelQuotas, []);
 
     // 2) PRO account with 5h=100% reports exact 5h bars without fabricating synthetic Weekly partner tiles
     const livePro = mgr.list('antigravity').accounts.find(a => a.email === 'pro100@dingtu.test');

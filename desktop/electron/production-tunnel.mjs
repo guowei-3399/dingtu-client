@@ -1,6 +1,7 @@
 import {createHash,createPrivateKey,createPublicKey,sign,verify} from 'node:crypto';
 import {validateTunnelConfig} from './local-proxy.mjs';
 import {validateProductionConfigPolicy} from './production-config-policy.mjs';
+import {directFetch} from './direct-http.mjs';
 
 const CONFIG_PATH='/api/v1/client/tunnel/config';
 const MAX_BYTES=1024*1024;
@@ -55,7 +56,7 @@ export function productionConfigSigningInput(value) {
   ].join('\n'),'utf8');
 }
 
-export function createProductionTunnelClient({origin,trustedKeys,fetch:fetchImpl=globalThis.fetch,now=Date.now,timeoutMs=15000}={}) {
+export function createProductionTunnelClient({origin,trustedKeys,fetch:fetchImpl=directFetch,now=Date.now,timeoutMs=15000}={}) {
   let base;
   try {
     const url=new URL(origin);

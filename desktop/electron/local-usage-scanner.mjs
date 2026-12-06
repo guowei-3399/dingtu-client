@@ -321,11 +321,36 @@ function extractLeadingLinesFromBuffer(buf, maxLines = 10) {
   return out;
 }
 
+function normalizeCodexMutuallyExclusiveUsage({
+  input = 0,
+  cached = 0,
+  cacheWrite = 0,
+  output = 0,
+  reasoning = 0,
+} = {}) {
+  const rawInput = Math.max(0, Number(input || 0));
+  const rawCached = Math.max(0, Number(cached || 0));
+  const rawCacheWrite = Math.max(0, Number(cacheWrite || 0));
+  const rawOutput = Math.max(0, Number(output || 0));
+  const rawReasoning = Math.max(0, Number(reasoning || 0));
+  // OpenAI / Codex telemetry reports `input_tokens` inclusive of `cached_input_tokens`
+  // and `output_tokens` inclusive of `reasoning_output_tokens`. Strip the overlapping
+  // subsets here so downstream `input + thinking + output + cache` never double-counts.
+  return {
+    input: Math.max(0, rawInput - rawCached),
+    thinking: rawReasoning,
+    output: Math.max(0, rawOutput - rawReasoning),
+    cacheRead: rawCached,
+    cacheWrite: rawCacheWrite,
+  };
+}
+
 function parseCodexJsonlBuffer(file, st, buf) {
   let sessionId = path.basename(file, '.jsonl').slice(-16);
   let title = path.basename(file, '.jsonl');
   let cwd = '';
   let currentModel = 'gpt-5-codex';
+  let hasSeenTotal = false;
   let prevTotal = { input: 0, cached: 0, cacheWrite: 0, output: 0, reasoning: 0 };
   const turns = [];
   const fallbackRecordTurns = [];
@@ -347,19 +372,17 @@ function parseCodexJsonlBuffer(file, st, buf) {
         currentModel = String(obj.payload.model);
       } else if (obj.type === 'token_usage_record' && obj.payload?.usage) {
         const u = obj.payload.usage;
-        const turnInput = Math.max(0, Number(u.input_tokens || 0));
-        const turnCached = Math.max(0, Number(u.cached_input_tokens || 0));
-        const turnCacheWrite = Math.max(0, Number(u.cache_write_input_tokens || 0));
-        const turnOutput = Math.max(0, Number(u.output_tokens || 0));
-        const turnReasoning = Math.max(0, Number(u.reasoning_output_tokens || 0));
-        if (turnInput > 0 || turnOutput > 0 || turnCached > 0 || turnReasoning > 0) {
+        const norm = normalizeCodexMutuallyExclusiveUsage({
+          input: u.input_tokens,
+          cached: u.cached_input_tokens,
+          cacheWrite: u.cache_write_input_tokens,
+          output: u.output_tokens,
+          reasoning: u.reasoning_output_tokens,
+        });
+        if (norm.input > 0 || norm.output > 0 || norm.cacheRead > 0 || norm.cacheWrite > 0 || norm.thinking > 0) {
           fallbackRecordTurns.push({
             modelId: currentModel,
-            input: turnInput,
-            thinking: turnReasoning,
-            output: turnOutput,
-            cacheRead: turnCached,
-            cacheWrite: turnCacheWrite,
+            ...norm,
             exact: true,
             tsMs: Number.isFinite(tsMs) ? tsMs : st.mtimeMs,
           });
@@ -367,42 +390,63 @@ function parseCodexJsonlBuffer(file, st, buf) {
       } else if (obj.type === 'event_msg' && obj.payload?.type === 'token_count') {
         const info = obj.payload.info;
         if (!info) continue;
-        let turnInput = 0;
-        let turnCached = 0;
-        let turnCacheWrite = 0;
-        let turnOutput = 0;
-        let turnReasoning = 0;
-        if (info.last_token_usage) {
-          const l = info.last_token_usage;
-          turnInput = Math.max(0, Number(l.input_tokens || 0));
-          turnCached = Math.max(0, Number(l.cached_input_tokens || 0));
-          turnCacheWrite = Math.max(0, Number(l.cache_write_input_tokens || 0));
-          turnOutput = Math.max(0, Number(l.output_tokens || 0));
-          turnReasoning = Math.max(0, Number(l.reasoning_output_tokens || 0));
-        } else if (info.total_token_usage) {
+        let rawInput = 0;
+        let rawCached = 0;
+        let rawCacheWrite = 0;
+        let rawOutput = 0;
+        let rawReasoning = 0;
+        if (info.total_token_usage && typeof info.total_token_usage === 'object') {
           const t = info.total_token_usage;
-          turnInput = Math.max(0, Number(t.input_tokens || 0) - prevTotal.input);
-          turnCached = Math.max(0, Number(t.cached_input_tokens || 0) - prevTotal.cached);
-          turnCacheWrite = Math.max(0, Number(t.cache_write_input_tokens || 0) - prevTotal.cacheWrite);
-          turnOutput = Math.max(0, Number(t.output_tokens || 0) - prevTotal.output);
-          turnReasoning = Math.max(0, Number(t.reasoning_output_tokens || 0) - prevTotal.reasoning);
-          prevTotal = {
-            input: Number(t.input_tokens || 0),
-            cached: Number(t.cached_input_tokens || 0),
-            cacheWrite: Number(t.cache_write_input_tokens || 0),
-            output: Number(t.output_tokens || 0),
-            reasoning: Number(t.reasoning_output_tokens || 0),
+          const curTotal = {
+            input: Math.max(0, Number(t.input_tokens || 0)),
+            cached: Math.max(0, Number(t.cached_input_tokens || 0)),
+            cacheWrite: Math.max(0, Number(t.cache_write_input_tokens || 0)),
+            output: Math.max(0, Number(t.output_tokens || 0)),
+            reasoning: Math.max(0, Number(t.reasoning_output_tokens || 0)),
           };
+          // Deduplicate consecutive identical / non-advancing token_count heartbeats
+          // using monotonic cumulative `total_token_usage` alignment.
+          if (hasSeenTotal
+              && curTotal.input <= prevTotal.input
+              && curTotal.cached <= prevTotal.cached
+              && curTotal.cacheWrite <= prevTotal.cacheWrite
+              && curTotal.output <= prevTotal.output
+              && curTotal.reasoning <= prevTotal.reasoning) {
+            continue;
+          }
+          rawInput = Math.max(0, curTotal.input - prevTotal.input);
+          rawCached = Math.max(0, curTotal.cached - prevTotal.cached);
+          rawCacheWrite = Math.max(0, curTotal.cacheWrite - prevTotal.cacheWrite);
+          rawOutput = Math.max(0, curTotal.output - prevTotal.output);
+          rawReasoning = Math.max(0, curTotal.reasoning - prevTotal.reasoning);
+          prevTotal = {
+            input: Math.max(prevTotal.input, curTotal.input),
+            cached: Math.max(prevTotal.cached, curTotal.cached),
+            cacheWrite: Math.max(prevTotal.cacheWrite, curTotal.cacheWrite),
+            output: Math.max(prevTotal.output, curTotal.output),
+            reasoning: Math.max(prevTotal.reasoning, curTotal.reasoning),
+          };
+          hasSeenTotal = true;
+        } else if (info.last_token_usage && typeof info.last_token_usage === 'object') {
+          const l = info.last_token_usage;
+          rawInput = Math.max(0, Number(l.input_tokens || 0));
+          rawCached = Math.max(0, Number(l.cached_input_tokens || 0));
+          rawCacheWrite = Math.max(0, Number(l.cache_write_input_tokens || 0));
+          rawOutput = Math.max(0, Number(l.output_tokens || 0));
+          rawReasoning = Math.max(0, Number(l.reasoning_output_tokens || 0));
         }
-        const exact = turnInput > 0 || turnOutput > 0 || turnCached > 0 || turnReasoning > 0;
+        const norm = normalizeCodexMutuallyExclusiveUsage({
+          input: rawInput,
+          cached: rawCached,
+          cacheWrite: rawCacheWrite,
+          output: rawOutput,
+          reasoning: rawReasoning,
+        });
+        const exact = norm.input > 0 || norm.output > 0 || norm.cacheRead > 0 || norm.cacheWrite > 0 || norm.thinking > 0;
         if (exact) {
           turns.push({
             modelId: currentModel,
-            input: turnInput,
-            thinking: turnReasoning,
-            output: turnOutput,
-            cacheRead: turnCached,
-            cacheWrite: turnCacheWrite,
+            ...norm,
             exact: true,
             tsMs: Number.isFinite(tsMs) ? tsMs : st.mtimeMs,
           });

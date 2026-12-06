@@ -87,8 +87,8 @@ export function buildAntigravityCredentialJson({
     payload.id_token = idToken.trim();
   }
   let serialized = JSON.stringify(payload);
-  if (Buffer.byteLength(serialized, 'utf8') > MAX_WINDOWS_CREDENTIAL_BYTES && payload.id_token_email && !payload.id_token) {
-    // Keep below 2560B cap if needed; normally id_token_email is tiny (<64B).
+  if (Buffer.byteLength(serialized, 'utf8') > MAX_WINDOWS_CREDENTIAL_BYTES && payload.id_token_email) {
+    // Drop optional id_token_email first if payload approaches Windows 2560B CredWriteW cap.
     delete payload.id_token_email;
     serialized = JSON.stringify(payload);
   }

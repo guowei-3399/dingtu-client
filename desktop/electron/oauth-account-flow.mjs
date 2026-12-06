@@ -1,8 +1,12 @@
 import crypto from 'node:crypto';
+import fsSync from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import path from 'node:path';
 import tls from 'node:tls';
+import zlib from 'node:zlib';
 import { isTunnelEnvironmentMode } from './environment-mode.mjs';
+import { isNonPublicLocalUrl } from './oauth-browser-window.mjs';
 
 const fail = (code, message = code) => Object.assign(new Error(message), { code });
 const failHttp = (code, message, res) => Object.assign(new Error(message), {
@@ -23,15 +27,80 @@ export const CLOUD_CODE_ENDPOINTS = Object.freeze([
   'https://daily-cloudcode-pa.googleapis.com',
   'https://cloudcode-pa.googleapis.com',
 ]);
+const CLOUD_CODE_DEMOTION_TTL_MS = 10 * 60_000;
+const CLOUD_CODE_FAST_FAIL_HTTP_STATUSES = new Set([400, 401, 403, 404]);
+const cloudCodeEndpointDemotions = new Map();
+
+export function resetCloudCodeEndpointHealth() {
+  cloudCodeEndpointDemotions.clear();
+}
+
+export function getCloudCodeEndpointHealthSnapshot(nowMs = Date.now()) {
+  const out = {};
+  for (const [base, entry] of cloudCodeEndpointDemotions.entries()) {
+    if (entry.demotedUntilMs <= nowMs) {
+      cloudCodeEndpointDemotions.delete(base);
+    } else {
+      out[base] = { ...entry };
+    }
+  }
+  return out;
+}
+
+function isCloudCodeTransportResetError(err) {
+  const reason = classifyProbeNetworkReason(err);
+  if (reason === 'ECONNRESET' || reason === 'PROXY_CONNECT_FAILED') return true;
+  const code = String(err?.code || err?.cause?.code || '').toUpperCase();
+  const msg = String(err?.message || err?.cause?.message || '').toLowerCase();
+  return code.startsWith('ERR_SSL_')
+    || code === 'ECONNRESET'
+    || code === 'EPIPE'
+    || msg.includes('tls')
+    || msg.includes('handshake')
+    || msg.includes('socket hang up')
+    || msg.includes('connection reset')
+    || msg.includes('client network socket disconnected');
+}
+
+function recordCloudCodeEndpointFailure(base, err, nowMs = Date.now()) {
+  if (typeof base !== 'string' || !base) return;
+  if (!isCloudCodeTransportResetError(err)) return;
+  cloudCodeEndpointDemotions.set(base, {
+    demotedUntilMs: nowMs + CLOUD_CODE_DEMOTION_TTL_MS,
+    reason: classifyProbeNetworkReason(err),
+  });
+}
+
+function recordCloudCodeEndpointSuccess(base) {
+  if (typeof base === 'string' && base) {
+    cloudCodeEndpointDemotions.delete(base);
+  }
+}
+
+function orderCloudCodeEndpoints(endpoints, nowMs = Date.now()) {
+  const list = Array.isArray(endpoints) ? endpoints : [];
+  const healthy = [];
+  const demoted = [];
+  for (const base of list) {
+    const entry = cloudCodeEndpointDemotions.get(base);
+    if (entry && entry.demotedUntilMs > nowMs) {
+      demoted.push(base);
+    } else {
+      if (entry) cloudCodeEndpointDemotions.delete(base);
+      healthy.push(base);
+    }
+  }
+  return [...healthy, ...demoted];
+}
 export function buildCloudCodeUserAgent(platform = process.platform, arch = process.arch) {
   const osType = platform === 'darwin' ? 'darwin' : platform === 'linux' ? 'linux' : 'windows';
   const archType = arch === 'arm64' || arch === 'aarch64' ? 'arm64' : 'amd64';
-  return `antigravity/2.25.0 (aidev_client; os_type=${osType}; arch=${archType}; cl=1003475615)`;
+  return `antigravity/2.36.0 (aidev_client; os_type=${osType}; arch=${archType}; cl=1003475615)`;
 }
 export function buildLoadCodeAssistUserAgent(platform = process.platform, arch = process.arch) {
   const osType = platform === 'darwin' ? 'darwin' : platform === 'linux' ? 'linux' : 'windows';
   const archType = arch === 'arm64' || arch === 'aarch64' ? 'arm64' : 'amd64';
-  return `antigravity/2.25.0 ${osType}/${archType} google-api-nodejs-client/10.3.0`;
+  return `antigravity/2.36.0 ${osType}/${archType} google-api-nodejs-client/10.3.0`;
 }
 export const CLOUD_CODE_USER_AGENT = buildCloudCodeUserAgent();
 export const LOAD_CODE_ASSIST_USER_AGENT = buildLoadCodeAssistUserAgent();
@@ -1193,11 +1262,255 @@ function isRetryableHttpRequest(url, upperMethod, payload, explicitRetryable) {
 export function isTransientNetworkError(err) {
   if (!err) return false;
   const code = String(err.code || err.cause?.code || '').toUpperCase();
-  if (['ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'ECONNABORTED', 'ERR_SOCKET_CLOSED', 'UND_ERR_SOCKET'].includes(code)) {
+  if (['ERR_ZLIB_INITIALIZATION_FAILED', 'Z_DATA_ERROR', 'Z_BUF_ERROR', 'ERR_BUFFER_TOO_LARGE'].includes(code)) {
+    return false;
+  }
+  if (['REQUEST_TIMEOUT', 'ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'ECONNABORTED', 'ERR_SOCKET_CLOSED', 'UND_ERR_SOCKET', 'ERR_STREAM_PREMATURE_CLOSE'].includes(code)) {
     return true;
   }
   const msg = `${err.message || ''} ${err.cause?.message || ''}`;
-  return /ECONNRESET|EPIPE|ETIMEDOUT|socket hang up|TLS socket disconnected|socket disconnected before secure TLS|Client network socket disconnected/i.test(msg);
+  return /ECONNRESET|EPIPE|ETIMEDOUT|REQUEST_TIMEOUT|socket hang up|TLS socket disconnected|socket disconnected before secure TLS|Client network socket disconnected|premature close/i.test(msg);
+}
+
+export function classifyProbeNetworkReason(err) {
+  if (!err) return 'NETWORK_ERROR';
+  const code = String(err.code || err.cause?.code || '').toUpperCase();
+  const msg = `${err.message || ''} ${err.cause?.message || ''}`;
+  if (code === 'REQUEST_TIMEOUT' || code === 'ETIMEDOUT' || /\bETIMEDOUT\b|timeout|超时/i.test(msg)) {
+    return 'REQUEST_TIMEOUT';
+  }
+  if (code === 'PROXY_CONNECT_FAILED' || /PROXY_CONNECT_FAILED|代理握手失败/i.test(msg)) {
+    return 'PROXY_CONNECT_FAILED';
+  }
+  if (
+    ['ECONNRESET', 'ECONNABORTED', 'EPIPE', 'ERR_SOCKET_CLOSED', 'UND_ERR_SOCKET', 'ERR_STREAM_PREMATURE_CLOSE'].includes(code)
+    || /ECONNRESET|ECONNABORTED|EPIPE|socket hang up|disconnected|aborted|premature close/i.test(msg)
+  ) {
+    return 'ECONNRESET';
+  }
+  return 'NETWORK_ERROR';
+}
+
+const MAX_RAW_RESPONSE_BYTES = 1024 * 1024;
+const MAX_DECOMPRESSED_RESPONSE_BYTES = 2 * 1024 * 1024;
+
+function decodeProxyResponseBody(rawBuf, contentEncodingHeader) {
+  const enc = String(contentEncodingHeader || '').trim().toLowerCase();
+  if (!rawBuf.length || !enc || enc === 'identity') {
+    return rawBuf;
+  }
+  if (enc === 'gzip' || enc === 'x-gzip') {
+    return zlib.gunzipSync(rawBuf, { maxOutputLength: MAX_DECOMPRESSED_RESPONSE_BYTES });
+  }
+  if (enc === 'deflate') {
+    try {
+      return zlib.inflateSync(rawBuf, { maxOutputLength: MAX_DECOMPRESSED_RESPONSE_BYTES });
+    } catch {
+      return zlib.inflateRawSync(rawBuf, { maxOutputLength: MAX_DECOMPRESSED_RESPONSE_BYTES });
+    }
+  }
+  return rawBuf;
+}
+
+function attachHttpResponseCollector(response, finishOk, finishErr) {
+  const chunks = [];
+  let rawSize = 0;
+  let ended = false;
+  response.on('data', chunk => {
+    rawSize += chunk.length;
+    if (rawSize <= MAX_RAW_RESPONSE_BYTES) chunks.push(chunk);
+  });
+  response.on('error', err => finishErr(err));
+  response.on('aborted', () => {
+    finishErr(Object.assign(new Error('上游响应流中断 (ECONNRESET)。'), { code: 'ECONNRESET' }));
+  });
+  response.on('close', () => {
+    if (!ended && !response.complete) {
+      finishErr(Object.assign(new Error('上游连接在响应完成前关闭 (ECONNRESET)。'), { code: 'ECONNRESET' }));
+    }
+  });
+  response.on('end', () => {
+    ended = true;
+    if (response.complete === false) {
+      finishErr(Object.assign(new Error('上游响应体被截断 (ECONNRESET)。'), { code: 'ECONNRESET' }));
+      return;
+    }
+    try {
+      const status = response.statusCode || 0;
+      const rawBuf = Buffer.concat(chunks);
+      const decodedBuf = decodeProxyResponseBody(rawBuf, response.headers?.['content-encoding']);
+      const text = decodedBuf.toString('utf8');
+      let data = null;
+      if (text) {
+        try { data = JSON.parse(text); } catch {}
+      }
+      finishOk({ ok: status >= 200 && status < 300, status, data, text });
+    } catch (err) {
+      finishErr(err);
+    }
+  });
+}
+
+function openProxyTunnelSocket({
+  proxyHost,
+  proxyPort,
+  targetHost,
+  targetPort,
+  servername = targetHost,
+  useTls = true,
+  connectTimeoutMs = 9_000,
+  tlsConnectImpl = tls.connect,
+  pendingConnects = null,
+}, cb) {
+  let done = false;
+  let rawSocket = null;
+  let tlsSocket = null;
+  let handshakeTimer = null;
+
+  const connectReq = http.request({
+    host: proxyHost,
+    port: proxyPort,
+    method: 'CONNECT',
+    path: `${targetHost}:${targetPort}`,
+  });
+  pendingConnects?.add(connectReq);
+
+  const onRawSocketErr = err => finish(err);
+  const onTlsHandshakeErr = err => finish(err);
+
+  const clearHandshakeListeners = () => {
+    if (rawSocket) {
+      try { rawSocket.removeListener('error', onRawSocketErr); } catch {}
+    }
+    if (tlsSocket) {
+      try { tlsSocket.removeListener('error', onTlsHandshakeErr); } catch {}
+    }
+  };
+
+  const finish = (err, readySocket) => {
+    if (done) return;
+    done = true;
+    if (handshakeTimer !== null) {
+      clearTimeout(handshakeTimer);
+      handshakeTimer = null;
+    }
+    pendingConnects?.delete(connectReq);
+    clearHandshakeListeners();
+    if (err) {
+      try { tlsSocket?.destroy(); } catch {}
+      try { rawSocket?.destroy(); } catch {}
+      try { connectReq.destroy(); } catch {}
+      cb(err);
+      return;
+    }
+    cb(null, readySocket);
+  };
+
+  handshakeTimer = setTimeout(() => {
+    finish(fail('REQUEST_TIMEOUT', '经安全通道建立隧道超时。'));
+  }, Math.max(200, Number(connectTimeoutMs) || 9_000));
+
+  connectReq.once('connect', (res, socket) => {
+    rawSocket = socket;
+    // Clear any inherited socket timeout so reused keep-alive sockets are never killed mid-request.
+    if (typeof socket.setTimeout === 'function') socket.setTimeout(0);
+    if (res.statusCode !== 200) {
+      finish(fail('PROXY_CONNECT_FAILED', `安全通道代理握手失败 (${res.statusCode})`));
+      return;
+    }
+    if (!useTls) {
+      finish(null, socket);
+      return;
+    }
+    socket.once('error', onRawSocketErr);
+    try {
+      tlsSocket = tlsConnectImpl({
+        socket,
+        servername: servername || targetHost,
+        ALPNProtocols: ['http/1.1'],
+      });
+    } catch (err) {
+      finish(err);
+      return;
+    }
+    tlsSocket.once('error', onTlsHandshakeErr);
+    tlsSocket.once('secureConnect', () => {
+      finish(null, tlsSocket);
+    });
+  });
+  connectReq.once('error', err => finish(err));
+  connectReq.end();
+  return connectReq;
+}
+
+function createProxyTunnelAgent(proxyUrl, {
+  useTls = true,
+  keepAlive = true,
+  maxSockets = 6,
+  maxFreeSockets = 4,
+  connectTimeoutMs = 9_000,
+  tlsConnectImpl = tls.connect,
+} = {}) {
+  if (typeof proxyUrl !== 'string' || !proxyUrl.trim()) return null;
+  let parsedProxy;
+  try {
+    parsedProxy = new URL(proxyUrl);
+  } catch {
+    return null;
+  }
+  const proxyHost = parsedProxy.hostname;
+  const proxyPort = Number(parsedProxy.port || 17899);
+  const pendingConnects = new Set();
+  const BaseAgent = useTls ? https.Agent : http.Agent;
+
+  class ProxyTunnelAgent extends BaseAgent {
+    createConnection(options, cb) {
+      const targetHost = options.host || options.hostname;
+      const targetPort = Number(options.port || (useTls ? 443 : 80));
+      openProxyTunnelSocket({
+        proxyHost,
+        proxyPort,
+        targetHost,
+        targetPort,
+        servername: options.servername || targetHost,
+        useTls,
+        connectTimeoutMs,
+        tlsConnectImpl,
+        pendingConnects,
+      }, cb);
+    }
+
+    destroy() {
+      for (const req of pendingConnects) {
+        try { req.destroy(); } catch {}
+      }
+      pendingConnects.clear();
+      super.destroy();
+    }
+  }
+
+  return new ProxyTunnelAgent({
+    keepAlive,
+    ...(keepAlive ? { keepAliveMsecs: 15_000 } : {}),
+    maxSockets,
+    maxFreeSockets: keepAlive ? maxFreeSockets : 0,
+  });
+}
+
+export function createProxyKeepAliveAgent(proxyUrl, {
+  maxSockets = 6,
+  maxFreeSockets = 4,
+  connectTimeoutMs = 9_000,
+  tlsConnectImpl = tls.connect,
+} = {}) {
+  return createProxyTunnelAgent(proxyUrl, {
+    useTls: true,
+    keepAlive: true,
+    maxSockets,
+    maxFreeSockets,
+    connectTimeoutMs,
+    tlsConnectImpl,
+  });
 }
 
 async function httpRequestWithProxyOnce({
@@ -1206,10 +1519,11 @@ async function httpRequestWithProxyOnce({
   headers,
   payload,
   proxyUrl,
+  proxyAgent = null,
   timeoutMs,
   fetchImpl,
 }) {
-  if (!proxyUrl) {
+  if (!proxyUrl || fetchImpl !== globalThis.fetch) {
     let timer = null;
     const controller = new AbortController();
     const timeoutPromise = new Promise((_, reject) => {
@@ -1243,93 +1557,81 @@ async function httpRequestWithProxyOnce({
   }
 
   const parsedTarget = new URL(url);
-  const parsedProxy = new URL(proxyUrl);
-  const targetPort = Number(parsedTarget.port || (parsedTarget.protocol === 'https:' ? 443 : 80));
+  const isHttps = parsedTarget.protocol === 'https:';
+  const targetPort = Number(parsedTarget.port || (isHttps ? 443 : 80));
   const bodyBuf = payload !== null ? (Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload), 'utf8')) : null;
   const reqHeaders = { ...headers, Host: parsedTarget.host };
+  if (!Object.keys(reqHeaders).some(k => k.toLowerCase() === 'accept-encoding')) {
+    reqHeaders['Accept-Encoding'] = 'gzip, deflate';
+  }
   if (bodyBuf && !Object.keys(reqHeaders).some(k => k.toLowerCase() === 'content-length')) {
     reqHeaders['Content-Length'] = String(bodyBuf.length);
   }
 
+  // Unified proxied request path:
+  // - If caller passed a ProxyKeepAliveAgent (HTTPS), reuse its warm TLS socket.
+  // - Otherwise (fresh tunnel / retry attempt > 0 / HTTP), allocate a dedicated one-shot
+  //   ProxyTunnelAgent (keepAlive: false, maxSockets: 1) so Node NEVER falls back to globalAgent
+  //   and NEVER ignores createConnection (which Node's `agent: false` silently does!).
+  const useProvidedAgent = Boolean(proxyAgent && isHttps);
+  const oneShotAgent = useProvidedAgent
+    ? null
+    : createProxyTunnelAgent(proxyUrl, {
+      useTls: isHttps,
+      keepAlive: false,
+      maxSockets: 1,
+      maxFreeSockets: 0,
+      connectTimeoutMs: timeoutMs,
+    });
+  if (!useProvidedAgent && !oneShotAgent) {
+    throw fail('PROXY_CONNECT_FAILED', '安全通道代理地址无效。');
+  }
+  const effectiveAgent = useProvidedAgent ? proxyAgent : oneShotAgent;
+  const transport = isHttps ? https : http;
+
   return new Promise((resolve, reject) => {
     let settled = false;
-    let connectReq = null;
-    let tlsSocket = null;
     let upstreamReq = null;
-    const cleanup = () => {
-      try { upstreamReq?.destroy(); } catch {}
-      try { tlsSocket?.destroy(); } catch {}
-      try { connectReq?.destroy(); } catch {}
+    const destroyOneShot = () => {
+      if (oneShotAgent) {
+        try { oneShotAgent.destroy(); } catch {}
+      }
     };
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      cleanup();
+      try { upstreamReq?.destroy(); } catch {}
+      destroyOneShot();
       reject(fail('REQUEST_TIMEOUT', '经安全通道请求上游超时。'));
     }, timeoutMs);
-
     const finishOk = value => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      destroyOneShot();
       resolve(value);
     };
     const finishErr = err => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      cleanup();
+      try { upstreamReq?.destroy(); } catch {}
+      destroyOneShot();
       reject(err);
     };
-
-    connectReq = http.request({
-      host: parsedProxy.hostname,
-      port: Number(parsedProxy.port || 17899),
-      method: 'CONNECT',
-      path: `${parsedTarget.hostname}:${targetPort}`,
+    upstreamReq = transport.request({
+      hostname: parsedTarget.hostname,
+      port: targetPort,
+      path: `${parsedTarget.pathname}${parsedTarget.search}`,
+      method: upperMethod,
+      headers: reqHeaders,
+      agent: effectiveAgent,
+    }, response => {
+      attachHttpResponseCollector(response, finishOk, finishErr);
     });
-    connectReq.on('connect', (res, socket) => {
-      if (res.statusCode !== 200) {
-        socket.destroy();
-        finishErr(fail('PROXY_CONNECT_FAILED', `安全通道代理握手失败 (${res.statusCode})`));
-        return;
-      }
-      tlsSocket = parsedTarget.protocol === 'https:'
-        ? tls.connect({ socket, servername: parsedTarget.hostname })
-        : socket;
-      tlsSocket.on('error', finishErr);
-
-      const transport = parsedTarget.protocol === 'https:' ? https : http;
-      upstreamReq = transport.request({
-        hostname: parsedTarget.hostname,
-        port: targetPort,
-        path: `${parsedTarget.pathname}${parsedTarget.search}`,
-        method: upperMethod,
-        headers: reqHeaders,
-        createConnection: () => tlsSocket,
-      }, response => {
-        const chunks = [];
-        let size = 0;
-        response.on('data', chunk => {
-          size += chunk.length;
-          if (size <= 512 * 1024) chunks.push(chunk);
-        });
-        response.on('end', () => {
-          const status = response.statusCode || 0;
-          const text = Buffer.concat(chunks).toString('utf8');
-          let data = null;
-          if (text) {
-            try { data = JSON.parse(text); } catch {}
-          }
-          finishOk({ ok: status >= 200 && status < 300, status, data, text });
-        });
-      });
-      upstreamReq.on('error', finishErr);
-      if (bodyBuf) upstreamReq.write(bodyBuf);
-      upstreamReq.end();
-    });
-    connectReq.on('error', finishErr);
-    connectReq.end();
+    upstreamReq.on('error', finishErr);
+    if (bodyBuf) upstreamReq.write(bodyBuf);
+    upstreamReq.end();
   });
 }
 
@@ -1339,6 +1641,7 @@ export async function httpRequestWithProxy({
   headers = {},
   body = null,
   proxyUrl = null,
+  proxyAgent = null,
   timeoutMs = 8_000,
   fetchImpl = globalThis.fetch,
   retryable = undefined,
@@ -1365,6 +1668,8 @@ export async function httpRequestWithProxy({
         headers,
         payload,
         proxyUrl,
+        // Bypass potentially dirty/half-closed Keep-Alive agent pool on retries so recovery uses a fresh CONNECT+TLS tunnel.
+        proxyAgent: attempt > 0 ? null : proxyAgent,
         timeoutMs,
         fetchImpl,
       });
@@ -1451,6 +1756,7 @@ export async function refreshGoogleOAuthToken({
   clientId = ANTIGRAVITY_OAUTH_CLIENT_ID,
   clientSecret = ANTIGRAVITY_OAUTH_CLIENT_SECRET,
   proxyUrl = null,
+  proxyAgent = null,
   fetchImpl = globalThis.fetch,
 }) {
   const cleanRefresh = typeof refreshToken === 'string' ? refreshToken.trim() : '';
@@ -1471,6 +1777,8 @@ export async function refreshGoogleOAuthToken({
     },
     body: form.toString(),
     proxyUrl,
+    proxyAgent,
+    timeoutMs: 10_000,
     fetchImpl,
   });
   if (!res.ok || !res.data?.access_token) {
@@ -1485,12 +1793,13 @@ export async function refreshGoogleOAuthToken({
   };
 }
 
-export async function refreshAntigravityToken({ refreshToken, proxyUrl = null, fetchImpl = globalThis.fetch }) {
+export async function refreshAntigravityToken({ refreshToken, proxyUrl = null, proxyAgent = null, fetchImpl = globalThis.fetch }) {
   return refreshGoogleOAuthToken({
     refreshToken,
     clientId: ANTIGRAVITY_OAUTH_CLIENT_ID,
     clientSecret: ANTIGRAVITY_OAUTH_CLIENT_SECRET,
     proxyUrl,
+    proxyAgent,
     fetchImpl,
   });
 }
@@ -1500,9 +1809,10 @@ export async function refreshGeminiCliToken({
   clientId = GEMINI_CLI_OAUTH_CLIENT_ID,
   clientSecret = GEMINI_CLI_OAUTH_CLIENT_SECRET,
   proxyUrl = null,
+  proxyAgent = null,
   fetchImpl = globalThis.fetch,
 }) {
-  return refreshGoogleOAuthToken({ refreshToken, clientId, clientSecret, proxyUrl, fetchImpl });
+  return refreshGoogleOAuthToken({ refreshToken, clientId, clientSecret, proxyUrl, proxyAgent, fetchImpl });
 }
 
 export async function exchangeCodexCode({ code, redirectUri, codeVerifier, proxyUrl = null, fetchImpl = globalThis.fetch }) {
@@ -1537,7 +1847,7 @@ export async function exchangeCodexCode({ code, redirectUri, codeVerifier, proxy
   };
 }
 
-export async function refreshCodexToken({ refreshToken, proxyUrl = null, fetchImpl = globalThis.fetch }) {
+export async function refreshCodexToken({ refreshToken, proxyUrl = null, proxyAgent = null, fetchImpl = globalThis.fetch }) {
   const cleanRefresh = typeof refreshToken === 'string' ? refreshToken.trim() : '';
   if (!cleanRefresh) throw fail('TOKEN_INVALID', '缺少 Codex Refresh Token。');
   const form = new URLSearchParams({
@@ -1555,6 +1865,7 @@ export async function refreshCodexToken({ refreshToken, proxyUrl = null, fetchIm
     },
     body: form.toString(),
     proxyUrl,
+    proxyAgent,
     fetchImpl,
   });
   if (!res.ok || !res.data?.access_token) {
@@ -1569,7 +1880,7 @@ export async function refreshCodexToken({ refreshToken, proxyUrl = null, fetchIm
   };
 }
 
-export async function refreshClaudeCodeToken({ refreshToken, proxyUrl = null, fetchImpl = globalThis.fetch }) {
+export async function refreshClaudeCodeToken({ refreshToken, proxyUrl = null, proxyAgent = null, fetchImpl = globalThis.fetch }) {
   const cleanRefresh = typeof refreshToken === 'string' ? refreshToken.trim() : '';
   if (!cleanRefresh) throw fail('TOKEN_INVALID', '缺少 Claude Code Refresh Token。');
   let lastErr = null;
@@ -1589,6 +1900,7 @@ export async function refreshClaudeCodeToken({ refreshToken, proxyUrl = null, fe
           client_id: CLAUDE_CODE_CLIENT_ID,
         },
         proxyUrl,
+        proxyAgent,
         fetchImpl,
       });
       if (res.ok && res.data?.access_token) {
@@ -1614,6 +1926,7 @@ export async function refreshKiroToken({
   region = KIRO_DEFAULT_REGION,
   authMethod = '',
   proxyUrl = null,
+  proxyAgent = null,
   fetchImpl = globalThis.fetch,
 }) {
   const cleanRefresh = typeof refreshToken === 'string' ? refreshToken.trim() : '';
@@ -1627,6 +1940,7 @@ export async function refreshKiroToken({
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       body: { refreshToken: cleanRefresh },
       proxyUrl,
+      proxyAgent,
       fetchImpl,
     });
     if (!res.ok || !res.data?.accessToken) {
@@ -1651,6 +1965,7 @@ export async function refreshKiroToken({
       grantType: 'refresh_token',
     },
     proxyUrl,
+    proxyAgent,
     fetchImpl,
   });
   if (!res.ok || !res.data?.accessToken) {
@@ -1664,13 +1979,14 @@ export async function refreshKiroToken({
   };
 }
 
-export async function fetchGoogleUserInfo({ accessToken, proxyUrl = null, fetchImpl = globalThis.fetch }) {
+export async function fetchGoogleUserInfo({ accessToken, proxyUrl = null, proxyAgent = null, fetchImpl = globalThis.fetch }) {
   if (!accessToken) return null;
   const res = await httpRequestWithProxy({
     url: GOOGLE_USERINFO_URL,
     method: 'GET',
     headers: { Authorization: `Bearer ${accessToken}` },
     proxyUrl,
+    proxyAgent,
     fetchImpl,
   });
   if (!res.ok || !res.data) return null;
@@ -1681,7 +1997,56 @@ export async function fetchGoogleUserInfo({ accessToken, proxyUrl = null, fetchI
   };
 }
 
-export async function fetchCopilotQuota({ accessToken, proxyUrl = null, fetchImpl = globalThis.fetch }) {
+function normalizeCopilotResetDate(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    const ms = raw > 10_000_000_000 ? raw : raw * 1000;
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const trimmed = raw.trim();
+    if (/^\d+$/.test(trimmed)) {
+      return normalizeCopilotResetDate(Number(trimmed));
+    }
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) ? new Date(parsed).toISOString() : trimmed;
+  }
+  return null;
+}
+
+function normalizeCopilotPlanLabel(rawPlan, premiumEntitlement) {
+  const raw = typeof rawPlan === 'string' ? rawPlan.trim() : '';
+  if (!raw) return 'FREE';
+  const upper = raw.toUpperCase();
+  const compact = upper.replace(/[\s-]+/g, '_');
+  if (upper.includes('FREE')) return 'FREE';
+  if (
+    upper.includes('PRO+')
+    || compact.includes('PRO_PLUS')
+    || compact.includes('PROPLUS')
+    || compact.includes('INDIVIDUAL_PRO')
+  ) {
+    return 'PRO+';
+  }
+  if (upper.includes('ENTERPRISE')) return 'ENTERPRISE';
+  if (upper.includes('BUSINESS')) return 'BUSINESS';
+  if (upper === 'PRO' || upper.includes('INDIVIDUAL')) {
+    if (Number.isFinite(premiumEntitlement) && premiumEntitlement >= 1500) return 'PRO+';
+    return 'PRO';
+  }
+  return upper.slice(0, 48);
+}
+
+function toFiniteCopilotNumber(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim()) {
+    const n = Number(value.trim());
+    if (Number.isFinite(n)) return n;
+  }
+  return null;
+}
+
+export async function fetchCopilotQuota({ accessToken, proxyUrl = null, proxyAgent = null, fetchImpl = globalThis.fetch }) {
   if (!accessToken) throw fail('TOKEN_INVALID', '缺少 GitHub Copilot Token。');
   const res = await httpRequestWithProxy({
     url: 'https://api.github.com/copilot_internal/user',
@@ -1689,40 +2054,85 @@ export async function fetchCopilotQuota({ accessToken, proxyUrl = null, fetchImp
       Accept: 'application/json',
       Authorization: `Bearer ${accessToken}`,
       'User-Agent': 'GithubCopilot/1.250.0',
+      'X-GitHub-Api-Version': '2022-11-28',
     },
     proxyUrl,
+    proxyAgent,
     fetchImpl,
   });
   if (!res.ok || !res.data) {
     throw failHttp('QUOTA_FETCH_FAILED', `Copilot 配额查询失败 (${res.status || 'network'})。`, res);
   }
-  const plan = typeof res.data.copilot_plan === 'string' && res.data.copilot_plan.trim()
-    ? res.data.copilot_plan.trim().toUpperCase().slice(0, 48)
-    : 'FREE';
-  const resetAt = typeof res.data.quota_reset_date === 'string'
-    ? res.data.quota_reset_date
-    : (typeof res.data.limited_user_reset_date === 'string' ? res.data.limited_user_reset_date : null);
+  const resetAt = normalizeCopilotResetDate(
+    res.data.quota_reset_date_utc
+    ?? res.data.quota_reset_date
+    ?? res.data.limited_user_reset_date
+    ?? null,
+  );
   const quotas = [];
-  const snapshots = res.data.quota_snapshots || {};
-  for (const [key, label] of [['premium_interactions', 'Premium 交互'], ['chat', 'Chat 额度'], ['completions', 'Inline 补全']]) {
-    const snap = snapshots[key];
-    if (snap && typeof snap.percent_remaining === 'number') {
-      const remainingPct = clampPct(snap.percent_remaining);
+  const snapshots = res.data.quota_snapshots && typeof res.data.quota_snapshots === 'object'
+    ? res.data.quota_snapshots
+    : {};
+  // Cockpit parity: VS Code Copilot now uses `premium_models` as the current key and keeps `premium_interactions` as a legacy fallback.
+  const premiumSnap = snapshots.premium_models && typeof snapshots.premium_models === 'object'
+    ? snapshots.premium_models
+    : (snapshots.premium_interactions && typeof snapshots.premium_interactions === 'object' ? snapshots.premium_interactions : null);
+  const premiumEntitlement = premiumSnap ? toFiniteCopilotNumber(premiumSnap.entitlement) : null;
+  const plan = normalizeCopilotPlanLabel(res.data.copilot_plan, premiumEntitlement);
+
+  const snapshotDefs = [
+    ['premium_interactions', 'Premium 交互', premiumSnap],
+    ['chat', 'Chat 额度', snapshots.chat && typeof snapshots.chat === 'object' ? snapshots.chat : null],
+    ['completions', 'Inline 补全', snapshots.completions && typeof snapshots.completions === 'object' ? snapshots.completions : null],
+  ];
+  for (const [id, label, snap] of snapshotDefs) {
+    if (!snap) continue;
+    const entitlement = toFiniteCopilotNumber(snap.entitlement);
+    const isUnlimited = snap.unlimited === true || (entitlement !== null && entitlement < 0);
+    if (isUnlimited) {
       quotas.push({
-        id: key,
+        id,
         label,
-        remainingPct,
-        usedText: `${remainingPct}%`,
-        resetAt,
-        tone: toneForPct(remainingPct),
+        remainingPct: 100,
+        usedText: '无限',
+        statusHint: '套餐包含 · 无上限',
+        resetAt: null,
+        tone: 'high',
       });
+      continue;
     }
+    // Skip snapshots that explicitly have no displayable quota (entitlement <= 0 or has_quota === false).
+    if ((entitlement !== null && entitlement <= 0) || snap.has_quota === false) {
+      continue;
+    }
+    const percentRemaining = toFiniteCopilotNumber(snap.percent_remaining);
+    const exactRemaining = toFiniteCopilotNumber(snap.remaining);
+    const computedPct = percentRemaining !== null
+      ? clampPct(percentRemaining)
+      : (exactRemaining !== null && entitlement !== null && entitlement > 0
+        ? clampPct((exactRemaining / entitlement) * 100)
+        : null);
+    if (computedPct === null) continue;
+    const displayRemaining = exactRemaining !== null
+      ? Math.max(0, Math.round(exactRemaining))
+      : (entitlement !== null && entitlement > 0 ? Math.max(0, Math.round((entitlement * computedPct) / 100)) : null);
+    const usedText = displayRemaining !== null && entitlement !== null && entitlement > 0
+      ? `${displayRemaining}/${Math.round(entitlement)}`
+      : `${computedPct}%`;
+    quotas.push({
+      id,
+      label,
+      remainingPct: computedPct,
+      usedText,
+      resetAt,
+      tone: toneForPct(computedPct),
+    });
   }
   if (!quotas.length && res.data.limited_user_quotas && res.data.monthly_quotas) {
     for (const [key, label] of [['chat', 'Chat 额度'], ['completions', 'Inline 补全']]) {
-      const rem = Number(res.data.limited_user_quotas[key]);
-      const cap = Number(res.data.monthly_quotas[key]);
-      if (Number.isFinite(rem) && Number.isFinite(cap) && cap > 0) {
+      const rem = toFiniteCopilotNumber(res.data.limited_user_quotas[key]);
+      const cap = toFiniteCopilotNumber(res.data.monthly_quotas[key]);
+      if (rem !== null && cap !== null && cap > 0) {
         const remainingPct = clampPct((rem / cap) * 100);
         quotas.push({
           id: key,
@@ -1751,12 +2161,12 @@ function normalizeAntigravityTier(rawTier) {
 
 function modelSortWeight(id, label) {
   const txt = `${id} ${label}`.toLowerCase();
-  if (txt.includes('argon')) return 50;
   if (txt.includes('carbon')) return 55;
   if (txt.includes('gemini') && txt.includes('5h')) return 10;
   if (txt.includes('gemini') && txt.includes('weekly')) return 20;
   if (txt.includes('claude') && txt.includes('5h')) return 30;
   if (txt.includes('claude') && txt.includes('weekly')) return 40;
+  if (txt.includes('wtu') || txt.includes('weekly')) return 58;
   if (txt.includes('gemini') && txt.includes('pro')) return 60;
   if (txt.includes('gemini') && txt.includes('flash')) return 70;
   if (txt.includes('claude')) return 80;
@@ -1765,13 +2175,38 @@ function modelSortWeight(id, label) {
   return 95;
 }
 
+// Exact Cockpit retired Argon summary filter (jlcodes99/cockpit-tools antigravityQuotaWindows / platformAccountPresentation)
+const RETIRED_ARGON_SUMMARY_KEYS = new Set([
+  'argon',
+  'gemini-argon',
+  'gemini-argon-wtu',
+  'argon:weekly',
+  'argon:5h',
+  'gemini-argon-5h',
+]);
+const RETIRED_ARGON_SUMMARY_PATTERN = /^gemini-argon-.*-(weekly|5h)$/i;
+
+export function isRetiredArgonSummaryGroup(rawKey) {
+  const key = String(rawKey || '').trim().toLowerCase();
+  if (!key) return false;
+  return RETIRED_ARGON_SUMMARY_KEYS.has(key) || RETIRED_ARGON_SUMMARY_PATTERN.test(key);
+}
+
+export function isRetiredArgonSummaryWindow(rawId, rawLabel = '') {
+  const id = String(rawId || '').trim().toLowerCase();
+  if (isRetiredArgonSummaryGroup(id)) return true;
+  const label = String(rawLabel || '').trim().toLowerCase();
+  if (!label) return false;
+  return isRetiredArgonSummaryGroup(label)
+    || /^gemini\s*4\s*argon\s*(?:\((?:weekly|5h)\)|·\s*(?:weekly|5h))$/i.test(label);
+}
+
 // Aligned with jlcodes99/cockpit-tools src/utils/antigravityQuotaWindows.json
 export const ANTIGRAVITY_SUMMARY_BUCKET_SPECS = Object.freeze([
   Object.freeze({ id: 'gemini-5h', label: 'Gemini · 5h', family: 'Gemini', weekly: false, aliases: ['gemini-5h', 'gemini:5h'] }),
   Object.freeze({ id: 'gemini-weekly', label: 'Gemini · Weekly', family: 'Gemini', weekly: true, aliases: ['gemini-weekly', 'gemini:weekly'] }),
   Object.freeze({ id: 'claude-5h', label: 'Claude · 5h', family: 'Claude', weekly: false, aliases: ['3p-5h', 'claude:5h'] }),
   Object.freeze({ id: 'claude-weekly', label: 'Claude · Weekly', family: 'Claude', weekly: true, aliases: ['3p-weekly', 'claude:weekly'] }),
-  Object.freeze({ id: 'gemini-argon-wtu-weekly', label: 'Gemini 4 Argon (Weekly)', family: 'Argon', weekly: true, aliases: ['gemini-argon-wtu-weekly', 'argon:weekly'] }),
   Object.freeze({ id: 'gemini-carbon-wtu-weekly', label: 'Gemini 4 Carbon (Weekly)', family: 'Carbon', weekly: true, aliases: ['gemini-carbon-wtu-weekly', 'carbon:weekly'] }),
 ]);
 
@@ -1783,7 +2218,79 @@ for (const spec of ANTIGRAVITY_SUMMARY_BUCKET_SPECS) {
   }
 }
 
-export function parseQuotaSummaryResponse(summaryJson) {
+const CORE_NON_ARGON_BUCKET_IDS = new Set([
+  'gemini-5h', 'gemini:5h', 'gemini-weekly', 'gemini:weekly',
+  '3p-5h', 'claude-5h', 'claude:5h', '3p-weekly', 'claude-weekly', 'claude:weekly',
+]);
+
+// Aligned with jlcodes99/cockpit-tools src/utils/antigravityModels.ts CANONICAL_MODELS authority order
+export const ANTIGRAVITY_CANONICAL_MODELS = Object.freeze([
+  Object.freeze({ id: 'gemini-4-neon', label: 'Gemini 4 Neon', order: 10, aliases: ['gemini-4-neon', 'gemini-4.0-neon'] }),
+  Object.freeze({ id: 'gemini-4-carbon', label: 'Gemini 4 Carbon', order: 20, aliases: ['gemini-4-carbon', 'gemini-4.0-carbon'] }),
+  Object.freeze({ id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', order: 30, aliases: ['gemini-4-hydrogen', 'gemini-4.0-hydrogen'] }),
+  Object.freeze({ id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', order: 40, aliases: ['gemini-3.8-flash', 'gemini-3-8-flash'] }),
+  Object.freeze({ id: 'gemini-3.1-pro-high', label: 'Gemini 3.1 Pro (High)', order: 50, aliases: ['gemini-3.1-pro-high', 'gemini-3-1-pro-high'] }),
+  Object.freeze({ id: 'gemini-3.1-pro-low', label: 'Gemini 3.1 Pro (Low)', order: 52, aliases: ['gemini-3.1-pro-low', 'gemini-3-1-pro-low'] }),
+  Object.freeze({ id: 'gemini-3.1-pro', label: 'Gemini 3.1 Pro', order: 54, aliases: ['gemini-3.1-pro', 'gemini-3-1-pro'] }),
+  Object.freeze({ id: 'gemini-3.1-flash-image', label: 'Gemini 3.1 Flash Image', order: 56, aliases: ['gemini-3.1-flash-image', 'gemini-3-1-flash-image'] }),
+  Object.freeze({ id: 'gemini-3-pro-high', label: 'Gemini 3 Pro (High)', order: 60, aliases: ['gemini-3-pro-high', 'gemini-3.0-pro-high'] }),
+  Object.freeze({ id: 'gemini-3-pro-low', label: 'Gemini 3 Pro (Low)', order: 62, aliases: ['gemini-3-pro-low', 'gemini-3.0-pro-low'] }),
+  Object.freeze({ id: 'gemini-3-pro', label: 'Gemini 3 Pro', order: 64, aliases: ['gemini-3-pro', 'gemini-3.0-pro'] }),
+  Object.freeze({ id: 'gemini-3-pro-image', label: 'Gemini 3 Pro Image', order: 66, aliases: ['gemini-3-pro-image', 'gemini-3.0-pro-image'] }),
+  Object.freeze({ id: 'gemini-3-flash', label: 'Gemini 3 Flash', order: 68, aliases: ['gemini-3-flash', 'gemini-3.0-flash'] }),
+  Object.freeze({ id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro', order: 72, aliases: ['gemini-2.5-pro', 'gemini-2-5-pro'] }),
+  Object.freeze({ id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', order: 74, aliases: ['gemini-2.5-flash', 'gemini-2-5-flash'] }),
+  Object.freeze({ id: 'claude-opus-4-6-thinking', label: 'Claude Opus 4.6 (Thinking)', order: 100, aliases: ['claude-opus-4-6-thinking', 'claude-opus-4.6-thinking'] }),
+  Object.freeze({ id: 'claude-opus-4-6', label: 'Claude Opus 4.6', order: 102, aliases: ['claude-opus-4-6', 'claude-opus-4.6'] }),
+  Object.freeze({ id: 'claude-opus-4-5-thinking', label: 'Claude Opus 4.5 (Thinking)', order: 105, aliases: ['claude-opus-4-5-thinking', 'claude-opus-4.5-thinking'] }),
+  Object.freeze({ id: 'claude-opus-4-5', label: 'Claude Opus 4.5', order: 107, aliases: ['claude-opus-4-5', 'claude-opus-4.5'] }),
+  Object.freeze({ id: 'claude-sonnet-4-6-thinking', label: 'Claude Sonnet 4.6 (Thinking)', order: 110, aliases: ['claude-sonnet-4-6-thinking', 'claude-sonnet-4.6-thinking'] }),
+  Object.freeze({ id: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6', order: 112, aliases: ['claude-sonnet-4-6', 'claude-sonnet-4.6'] }),
+  Object.freeze({ id: 'claude-sonnet-4-5-thinking', label: 'Claude Sonnet 4.5 (Thinking)', order: 115, aliases: ['claude-sonnet-4-5-thinking', 'claude-sonnet-4.5-thinking', 'claude-4-5-sonnet-thinking'] }),
+  Object.freeze({ id: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5', order: 117, aliases: ['claude-sonnet-4-5', 'claude-sonnet-4.5', 'claude-4-5-sonnet'] }),
+  Object.freeze({ id: 'claude-opus-4', label: 'Claude Opus 4', order: 120, aliases: ['claude-opus-4', 'claude-4-opus'] }),
+  Object.freeze({ id: 'claude-sonnet-4', label: 'Claude Sonnet 4', order: 122, aliases: ['claude-sonnet-4', 'claude-4-sonnet'] }),
+  Object.freeze({ id: 'gpt-oss-120b-medium', label: 'GPT-OSS 120B (Medium)', order: 140, aliases: ['gpt-oss-120b-medium', 'gpt-oss-120b'] }),
+]);
+
+const CANONICAL_MODEL_ALIAS_MAP = new Map();
+for (const entry of ANTIGRAVITY_CANONICAL_MODELS) {
+  CANONICAL_MODEL_ALIAS_MAP.set(entry.id.toLowerCase(), entry);
+  for (const alias of entry.aliases) {
+    CANONICAL_MODEL_ALIAS_MAP.set(alias.toLowerCase(), entry);
+  }
+}
+
+function canonicalizeAntigravityModel(rawModelId, displayName = '') {
+  const cleanedId = String(rawModelId || '').trim().toLowerCase().replace(/^models\//, '');
+  const exact = CANONICAL_MODEL_ALIAS_MAP.get(cleanedId);
+  if (exact) {
+    return { id: exact.id, label: String(displayName || '').trim() || exact.label, order: exact.order };
+  }
+  const fallbackLabel = String(displayName || rawModelId || '').trim().slice(0, 64);
+  const low = `${cleanedId} ${fallbackLabel}`.toLowerCase();
+  let order = 200;
+  if (low.includes('gemini-4') || low.includes('gemini 4')) {
+    if (low.includes('neon')) order = 15;
+    else if (low.includes('carbon')) order = 25;
+    else if (low.includes('hydrogen')) order = 32;
+    else order = 36;
+  } else if (low.includes('gemini')) {
+    if (low.includes('3.8')) order = 42;
+    else if (low.includes('3.1')) order = 58;
+    else if (low.includes('3')) order = 69;
+    else order = 78;
+  } else if (low.includes('claude')) {
+    if (low.includes('opus')) order = 124;
+    else if (low.includes('sonnet')) order = 126;
+    else order = 130;
+  } else if (/\bgpt\b|gpt-oss/.test(low)) {
+    order = 145;
+  }
+  return { id: cleanedId || fallbackLabel.toLowerCase(), label: fallbackLabel, order };
+}
+
+export function parseQuotaSummaryResponse(summaryJson, { isFree = false } = {}) {
   if (!summaryJson || typeof summaryJson !== 'object' || !Array.isArray(summaryJson.groups)) {
     return { valid: false, stale: true, buckets: [], families: new Set() };
   }
@@ -1794,8 +2301,14 @@ export function parseQuotaSummaryResponse(summaryJson) {
   const bucketMap = new Map();
   const families = new Set();
   let sawRawBucket = false;
+  let sawValidNumericBucket = false;
   for (const group of summaryJson.groups) {
     const rawBuckets = Array.isArray(group?.buckets) ? group.buckets : [];
+    const groupKey = group?.groupId || group?.id || group?.name || '';
+    const hasCoreNonArgonBucket = rawBuckets.some(b => CORE_NON_ARGON_BUCKET_IDS.has(String(b?.bucketId || '').trim().toLowerCase()));
+    if (isRetiredArgonSummaryGroup(groupKey) && !hasCoreNonArgonBucket) {
+      continue;
+    }
     for (const bucket of rawBuckets) {
       if (!bucket || typeof bucket !== 'object') continue;
       sawRawBucket = true;
@@ -1806,9 +2319,23 @@ export function parseQuotaSummaryResponse(summaryJson) {
       if (!rawId || fraction === null) continue;
       const pct = clampPct(fraction * 100);
       if (pct === null) continue;
+      sawValidNumericBucket = true;
+
+      if (isRetiredArgonSummaryWindow(rawId, bucket.displayName)) continue;
+
       const summaryExhausted = fraction <= 0;
       const resetAt = typeof bucket.resetTime === 'string' && bucket.resetTime.trim() ? bucket.resetTime.trim() : null;
-      const spec = SUMMARY_ALIAS_MAP.get(rawId.toLowerCase()) || null;
+      const rawLower = `${rawId} ${bucket.displayName || ''}`.toLowerCase();
+      if (/\bgpt\b|gpt-oss/i.test(rawLower)) continue;
+
+      let spec = SUMMARY_ALIAS_MAP.get(rawId.toLowerCase()) || null;
+      if (!spec && rawLower.includes('carbon') && !rawLower.includes('argon')) {
+        spec = SUMMARY_ALIAS_MAP.get('gemini-carbon-wtu-weekly') || null;
+      }
+
+      const isFiveHour = spec ? spec.weekly === false : /(?:^|[:_-])5h$/i.test(rawId);
+      if (isFree && isFiveHour) continue;
+
       const id = spec ? spec.id : rawId.toLowerCase();
       const label = spec
         ? spec.label
@@ -1836,26 +2363,365 @@ export function parseQuotaSummaryResponse(summaryJson) {
     }
   }
 
+  if (sawRawBucket && !sawValidNumericBucket) {
+    return { valid: false, stale: true, buckets: [], families: new Set() };
+  }
   if (sawRawBucket && bucketMap.size === 0) {
     return { valid: false, stale: true, buckets: [], families: new Set() };
   }
   return { valid: true, stale: false, buckets: [...bucketMap.values()], families };
 }
 
+const ALLOWED_VERIFICATION_HOSTS = new Set([
+  'accounts.google.com',
+  'accounts.youtube.com',
+  'myaccount.google.com',
+  'support.google.com',
+  'gds.google.com',
+  'payments.google.com',
+  'antigravity.google',
+  'antigravity.dev',
+  'g.co',
+  'goo.gle',
+]);
+
+export function sanitizeVerificationUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 2048 || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return null;
+  if (isNonPublicLocalUrl(trimmed, [])) return null;
+  const host = parsed.hostname.toLowerCase();
+  const allowed = ALLOWED_VERIFICATION_HOSTS.has(host)
+    || host.endsWith('.google.com')
+    || host.endsWith('.goo.gle')
+    || host.endsWith('.antigravity.google')
+    || host.endsWith('.antigravity.dev');
+  if (!allowed) return null;
+  return parsed.toString();
+}
+
+export function extractSafeHostname(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null;
+  try {
+    return new URL(rawUrl.trim()).hostname.toLowerCase() || null;
+  } catch {
+    return null;
+  }
+}
+
+export const VERIFY_PROFILE_STATE_FILE = '.dingtu-profile-state.json';
+export const VERIFY_PROFILE_KEY_PATTERN = /^[a-f0-9]{24}$/;
+
+/**
+ * Lock-free detection of an established Google Web session inside an isolated Chrome/Edge user-data-dir.
+ * Reads only Dingtu's non-sensitive state file and Chromium's unlocked `Default/Preferences` JSON;
+ * NEVER touches `Default/Network/Cookies` SQLite (exclusively locked by live Windows Chrome).
+ */
+export function detectProfileGoogleWebSession(
+  profileDir,
+  { existsSync = fsSync.existsSync, readFileSync = fsSync.readFileSync } = {},
+) {
+  if (typeof profileDir !== 'string' || !profileDir.trim()) return false;
+  const dir = profileDir.trim();
+  try {
+    if (!existsSync(dir)) return false;
+  } catch {
+    return false;
+  }
+
+  try {
+    const statePath = path.join(dir, VERIFY_PROFILE_STATE_FILE);
+    if (existsSync(statePath)) {
+      const stateObj = JSON.parse(readFileSync(statePath, 'utf8'));
+      const observedAt = stateObj?.googleWebSessionObservedAt;
+      if (typeof observedAt === 'string' && Number.isFinite(Date.parse(observedAt))) {
+        return true;
+      }
+    }
+  } catch {}
+
+  try {
+    const prefsPath = path.join(dir, 'Default', 'Preferences');
+    if (existsSync(prefsPath)) {
+      const prefs = JSON.parse(readFileSync(prefsPath, 'utf8'));
+      if (Array.isArray(prefs?.account_info) && prefs.account_info.length > 0) {
+        return true;
+      }
+      const startDict = prefs?.signin?.web_signin_accounts_start_time_dict;
+      if (startDict && typeof startDict === 'object' && !Array.isArray(startDict) && Object.keys(startDict).length > 0) {
+        return true;
+      }
+    }
+  } catch {}
+
+  return false;
+}
+
+/**
+ * Persists a strictly non-sensitive marker noting a Google Web session or verified login was observed
+ * in `profileDir`. Never stores cookies, tokens, emails, or URLs.
+ */
+export function writeProfileGoogleWebSessionState(
+  profileDir,
+  { nowIso = null, mkdirSync = fsSync.mkdirSync, writeFileSync = fsSync.writeFileSync } = {},
+) {
+  if (typeof profileDir !== 'string' || !profileDir.trim()) return false;
+  const dir = profileDir.trim();
+  const observedAt = typeof nowIso === 'string' && Number.isFinite(Date.parse(nowIso))
+    ? nowIso
+    : new Date().toISOString();
+  try {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      path.join(dir, VERIFY_PROFILE_STATE_FILE),
+      JSON.stringify({ version: 1, googleWebSessionObservedAt: observedAt }),
+      { encoding: 'utf8', mode: 0o600 },
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Wraps cold-profile `/v3/signin/continue` or `/signin/continue` verification URLs in `/ServiceLogin`
+ * so Google establishes SID/LSID before hitting `/signin/continue` (preventing 500 errors).
+ * Warm profiles (`hasGoogleWebSession: true`), `goo.gle`, and `/ServiceLogin` URLs open directly.
+ */
+export function buildVerificationLaunchUrl(targetUrl, { hasGoogleWebSession = false, email = null } = {}) {
+  const safeTarget = sanitizeVerificationUrl(targetUrl);
+  if (!safeTarget) return Object.freeze({ url: null, preAuthWrapped: false });
+  if (hasGoogleWebSession === true) {
+    return Object.freeze({ url: safeTarget, preAuthWrapped: false });
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(safeTarget);
+  } catch {
+    return Object.freeze({ url: safeTarget, preAuthWrapped: false });
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  const pathname = parsed.pathname.replace(/\/+$/, '');
+  if (host !== 'accounts.google.com' || (pathname !== '/v3/signin/continue' && pathname !== '/signin/continue')) {
+    return Object.freeze({ url: safeTarget, preAuthWrapped: false });
+  }
+
+  const baseWrapped = `https://accounts.google.com/ServiceLogin?continue=${encodeURIComponent(safeTarget)}`;
+  const rawEmail = typeof email === 'string' ? email.trim() : '';
+  const validEmail = rawEmail && rawEmail.length <= 160 && !/[\u0000-\u001f\u007f]/.test(rawEmail) && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)
+    ? rawEmail
+    : '';
+
+  if (validEmail) {
+    const withEmail = `${baseWrapped}&Email=${encodeURIComponent(validEmail)}`;
+    if (withEmail.length <= 2048) {
+      const safeWithEmail = sanitizeVerificationUrl(withEmail);
+      if (safeWithEmail) return Object.freeze({ url: safeWithEmail, preAuthWrapped: true });
+    }
+  }
+
+  if (baseWrapped.length <= 2048) {
+    const safeBase = sanitizeVerificationUrl(baseWrapped);
+    if (safeBase) return Object.freeze({ url: safeBase, preAuthWrapped: true });
+  }
+
+  return Object.freeze({ url: safeTarget, preAuthWrapped: false });
+}
+
+function extractUrlFromText(text) {
+  if (typeof text !== 'string' || !text) return null;
+  const matches = text.match(/https:\/\/[^\s"'<>)\]]+/gi);
+  if (!matches) return null;
+  for (const candidate of matches) {
+    const cleaned = candidate.replace(/[.,;:!?]+$/, '');
+    const safe = sanitizeVerificationUrl(cleaned);
+    if (safe) return safe;
+  }
+  return null;
+}
+
+const VALIDATION_URL_FIELD_KEYS = new Set([
+  'validationurl',
+  'validation_url',
+  'verificationurl',
+  'verification_url',
+  'verifyurl',
+  'verify_url',
+  'appealurl',
+  'appeal_url',
+  'actionurl',
+  'action_url',
+  'validationuri',
+  'validation_uri',
+]);
+const CONTEXTUAL_URL_CONTAINERS = new Set([
+  'links',
+  'help',
+  'ineligibletiers',
+  'allowedtiers',
+  'details',
+  'metadata',
+]);
+const VALIDATION_REASON_PATTERN = /verify your account|validation_required|account verification|complete verification/i;
+const MAX_VALIDATION_SCAN_DEPTH = 6;
+
+export function extractCloudCodeValidationInfo(loadRes = null, errorRes = null) {
+  let validationRequired = false;
+  let validationUrl = null;
+  let reasonMessage = null;
+  const visited = new WeakSet();
+
+  const recordUrl = candidate => {
+    if (validationUrl || typeof candidate !== 'string') return;
+    const safe = sanitizeVerificationUrl(candidate);
+    if (safe) validationUrl = safe;
+  };
+
+  const inspectText = (text, allowUrlExtraction = true) => {
+    if (typeof text !== 'string') return;
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    if (VALIDATION_REASON_PATTERN.test(trimmed)) {
+      validationRequired = true;
+      if (!reasonMessage) reasonMessage = trimmed;
+    }
+    if (allowUrlExtraction && !validationUrl) {
+      const fromText = extractUrlFromText(trimmed);
+      if (fromText) validationUrl = fromText;
+    }
+  };
+
+  const walk = (node, depth, containerHint = '') => {
+    if (depth > MAX_VALIDATION_SCAN_DEPTH || node === null || node === undefined) return;
+    if (typeof node === 'string') {
+      if (containerHint && CONTEXTUAL_URL_CONTAINERS.has(containerHint)) {
+        recordUrl(node);
+      }
+      return;
+    }
+    if (typeof node !== 'object') return;
+    if (visited.has(node)) return;
+    visited.add(node);
+
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        walk(item, depth + 1, containerHint);
+      }
+      return;
+    }
+
+    for (const [rawKey, val] of Object.entries(node)) {
+      const lowerKey = rawKey.toLowerCase();
+      if (typeof val === 'string') {
+        if (VALIDATION_URL_FIELD_KEYS.has(lowerKey)) {
+          recordUrl(val);
+        } else if ((lowerKey === 'url' || lowerKey === 'uri' || lowerKey === 'href') && CONTEXTUAL_URL_CONTAINERS.has(containerHint)) {
+          recordUrl(val);
+        } else if (lowerKey === 'reasoncode' || lowerKey === 'reason_code' || lowerKey === 'reason') {
+          if (val.trim().toUpperCase() === 'VALIDATION_REQUIRED') {
+            validationRequired = true;
+          }
+        } else if (lowerKey === 'reasonmessage' || lowerKey === 'reason_message' || lowerKey === 'message' || lowerKey === 'description') {
+          inspectText(val, true);
+        }
+      } else if (val && typeof val === 'object') {
+        const nextHint = CONTEXTUAL_URL_CONTAINERS.has(lowerKey) ? lowerKey : containerHint;
+        walk(val, depth + 1, nextHint);
+      }
+    }
+  };
+
+  walk(loadRes?.data, 0, '');
+  walk(errorRes?.data, 0, '');
+  if (typeof errorRes?.text === 'string') inspectText(errorRes.text, true);
+  if (typeof loadRes?.text === 'string') inspectText(loadRes.text, true);
+
+  return {
+    validationRequired,
+    validationUrl,
+    reasonMessage,
+  };
+}
+
 function classifyCloudCodeForbidden(res) {
   const message = String(res?.data?.error?.message || res?.text || '').trim();
   const lower = message.toLowerCase();
-  if (/verify your account|validation_required|account verification|complete verification/i.test(lower)) {
-    return { explicit: true, reason: 'VALIDATION_REQUIRED', message };
+  const validationInfo = extractCloudCodeValidationInfo(null, res);
+  if (validationInfo.validationRequired || /verify your account|validation_required|account verification|complete verification/i.test(lower)) {
+    return {
+      explicit: true,
+      reason: 'VALIDATION_REQUIRED',
+      message: validationInfo.reasonMessage || message,
+      validationUrl: validationInfo.validationUrl,
+    };
   }
   if (/subscription required|not eligible|account.*disabled|account.*suspended|account.*banned|account.*terminated|account.*deactivated|terms of service|tos/i.test(lower)) {
-    return { explicit: true, reason: 'SUBSCRIPTION_REQUIRED', message };
+    return { explicit: true, reason: 'SUBSCRIPTION_REQUIRED', message, validationUrl: null };
   }
-  return { explicit: false, reason: 'PERMISSION_DENIED', message };
+  return { explicit: false, reason: 'PERMISSION_DENIED', message, validationUrl: validationInfo.validationUrl };
 }
 
-export function normalizeCloudCodeQuotas(modelsObj = {}, nowMs = Date.now(), quotaSummary = null) {
-  const summaryParsed = quotaSummary ? parseQuotaSummaryResponse(quotaSummary) : { valid: false, stale: true, buckets: [], families: new Set() };
+export function normalizeCloudCodeModelQuotas(modelsObj = {}, nowMs = Date.now()) {
+  const dedupById = new Map();
+  for (const [rawKey, info] of Object.entries(modelsObj || {})) {
+    const modelId = rawKey.replace(/^ep\d+::/, '').trim();
+    if (!modelId) continue;
+    if (info?.isInternal === true) continue;
+    if (typeof info?._explicitWindow === 'string') continue;
+    if (/^(?:tab_|chat_|model_placeholder|rev\d+)/i.test(modelId)) continue;
+    const q = info?.quotaInfo;
+    if (!q) continue;
+    const hasFraction = typeof q.remainingFraction === 'number';
+    const resetAt = typeof q.resetTime === 'string' && q.resetTime.trim() ? q.resetTime.trim() : null;
+    if (!hasFraction && !resetAt) continue;
+    if (/-disabled$/i.test(modelId) && !resetAt && q.remainingFraction === 0) continue;
+
+    const rawLabel = String(info?.displayName || modelId).trim();
+    const lowerId = modelId.toLowerCase();
+    // Exclude summary bucket IDs and retired Argon summary windows; keep all real per-model entries
+    // (including GPT-OSS 120B (Medium), Gemini 4 Carbon/Hydrogen/Neon, Gemini 3.8/3.1, Claude Sonnet/Opus, etc.).
+    if (SUMMARY_ALIAS_MAP.has(lowerId) || /-wtu-(?:weekly|5h)$/i.test(lowerId)) continue;
+    if (isRetiredArgonSummaryWindow(lowerId, rawLabel)) continue;
+
+    const pct = clampPct((hasFraction ? q.remainingFraction : 0) * 100);
+    if (pct === null) continue;
+
+    const canon = canonicalizeAntigravityModel(modelId, rawLabel);
+    const entry = {
+      id: canon.id,
+      label: canon.label.slice(0, 64),
+      remainingPct: pct,
+      usedText: `${pct}%`,
+      resetAt,
+      tone: toneForPct(pct),
+      _order: canon.order,
+    };
+    const prev = dedupById.get(canon.id);
+    if (!prev || entry.remainingPct < prev.remainingPct) {
+      dedupById.set(canon.id, entry);
+    } else if (entry.remainingPct === prev.remainingPct && entry.resetAt && (!prev.resetAt || Date.parse(entry.resetAt) < Date.parse(prev.resetAt))) {
+      prev.resetAt = entry.resetAt;
+    }
+  }
+
+  return [...dedupById.values()]
+    .sort((a, b) => a._order - b._order || a.label.localeCompare(b.label))
+    .map(({ _order, ...rest }) => rest);
+}
+
+export function normalizeCloudCodeQuotas(modelsObj = {}, nowMs = Date.now(), quotaSummary = null, { isFree = false } = {}) {
+  const summaryParsed = quotaSummary
+    ? parseQuotaSummaryResponse(quotaSummary, { isFree })
+    : { valid: false, stale: true, buckets: [], families: new Set() };
   const rawEntries = [];
   for (const [rawKey, info] of Object.entries(modelsObj || {})) {
     const modelId = rawKey.replace(/^ep\d+::/, '');
@@ -1894,31 +2760,22 @@ export function normalizeCloudCodeQuotas(modelsObj = {}, nowMs = Date.now(), quo
     rawEntries.push({ modelId, label, pct, resetAt, family, windowKind });
   }
 
-  // Authoritative 5h/Weekly/Argon/Carbon buckets from retrieveUserQuotaSummary take precedence.
+  // Row 1-3 summary buckets from retrieveUserQuotaSummary take precedence
+  // (core Gemini/Claude 5h & Weekly + non-retired Gemini 4 Carbon (Weekly), incl. 0%).
   const buckets = new Map();
   for (const sb of summaryParsed.buckets) {
     buckets.set(sb.id, { ...sb });
   }
 
-  // Group remaining observed models from fetchAvailableModels without overwriting summary families.
-  const extrasByLabel = new Map();
-  const pushExtra = entry => {
-    const key = entry.label.toLowerCase();
-    const prev = extrasByLabel.get(key);
-    if (!prev) {
-      extrasByLabel.set(key, entry);
-      return;
-    }
-    if (entry.remainingPct < prev.remainingPct) {
-      extrasByLabel.set(key, entry);
-    } else if (entry.remainingPct === prev.remainingPct && entry.resetAt && (!prev.resetAt || Date.parse(entry.resetAt) > Date.parse(prev.resetAt))) {
-      extrasByLabel.set(key, entry);
-    }
+  // Fallback core Gemini / Claude 5h & Weekly windows when summary did not return that family.
+  const hasFallbackWeekly = {
+    Gemini: rawEntries.some(e => e.family === 'Gemini' && e.windowKind === 'Weekly'),
+    Claude: rawEntries.some(e => e.family === 'Claude' && e.windowKind === 'Weekly'),
   };
-
   for (const item of rawEntries) {
     if ((item.family === 'Gemini' || item.family === 'Claude') && item.windowKind) {
       if (summaryParsed.families.has(item.family)) continue;
+      if (isFree && item.windowKind === '5h' && hasFallbackWeekly[item.family]) continue;
       const bucketId = `${item.family.toLowerCase()}-${item.windowKind.toLowerCase()}`;
       const bucketLabel = `${item.family} · ${item.windowKind}`;
       const cur = buckets.get(bucketId);
@@ -1939,69 +2796,106 @@ export function normalizeCloudCodeQuotas(modelsObj = {}, nowMs = Date.now(), quo
           cur.resetAt = item.resetAt;
         }
       }
-    } else if (item.family === 'Argon' || item.family === 'Carbon') {
-      if (summaryParsed.families.has(item.family)) continue;
-      const label = item.label.toLowerCase().includes('weekly') ? item.label : `${item.label} (Weekly)`;
-      pushExtra({
-        id: item.modelId,
-        label: label.slice(0, 48),
-        remainingPct: item.pct,
-        usedText: `${item.pct}%`,
-        resetAt: item.resetAt,
-        tone: toneForPct(item.pct),
-      });
-    } else if (item.family === 'Gemini' || item.family === 'Claude') {
-      if (summaryParsed.families.has(item.family)) continue;
-      pushExtra({
-        id: item.modelId,
-        label: item.label.slice(0, 48),
-        remainingPct: item.pct,
-        usedText: `${item.pct}%`,
-        resetAt: item.resetAt,
-        tone: toneForPct(item.pct),
-      });
-    } else {
-      pushExtra({
-        id: item.modelId,
-        label: item.label.slice(0, 48),
-        remainingPct: item.pct,
-        usedText: `${item.pct}%`,
-        resetAt: item.resetAt,
-        tone: toneForPct(item.pct),
-      });
     }
   }
 
-  // Report only real observed quota windows returned by Cloud Code without fabricating
-  // unverified placeholder percentages.
+  // Row-3 legacy GPT-OSS support: keep canonical GPT-OSS 120B (Medium) for older accounts that
+  // lack Gemini 4 Carbon (Weekly), without scanning/emitting all other individual models.
+  const hasRow3SummaryBucket = [...buckets.values()].some(
+    b => b.id === 'gemini-carbon-wtu-weekly' || /-wtu-(?:weekly|5h)$/i.test(String(b.id || '')),
+  );
+  if (!hasRow3SummaryBucket) {
+    let bestGptOss = null;
+    for (const item of rawEntries) {
+      if (item.family !== 'GPT') continue;
+      const low = `${item.modelId} ${item.label}`.toLowerCase();
+      if (!/gpt-oss|\bgpt\b/.test(low)) continue;
+      const candidate = {
+        id: 'gpt-oss-120b-medium',
+        label: item.label && /gpt-oss/i.test(item.label) ? item.label.slice(0, 48) : 'GPT-OSS 120B (Medium)',
+        remainingPct: item.pct,
+        usedText: `${item.pct}%`,
+        resetAt: item.resetAt,
+        tone: toneForPct(item.pct),
+      };
+      if (!bestGptOss || candidate.remainingPct < bestGptOss.remainingPct
+        || (candidate.remainingPct === bestGptOss.remainingPct && candidate.resetAt && (!bestGptOss.resetAt || Date.parse(candidate.resetAt) < Date.parse(bestGptOss.resetAt)))) {
+        bestGptOss = candidate;
+      }
+    }
+    if (bestGptOss) {
+      buckets.set(bestGptOss.id, bestGptOss);
+    }
+  }
+
+  // Minimal fallback if neither summary nor timed windows yielded any bucket (e.g. window-less model payload)
+  if (buckets.size === 0) {
+    for (const item of rawEntries) {
+      if (item.family !== 'Gemini' && item.family !== 'Claude') continue;
+      const bucketId = item.family === 'Gemini' ? 'gemini-weekly' : 'claude-weekly';
+      const bucketLabel = item.family === 'Gemini' ? 'Gemini · Weekly' : 'Claude · Weekly';
+      const cur = buckets.get(bucketId);
+      if (!cur || item.pct < cur.remainingPct) {
+        buckets.set(bucketId, {
+          id: bucketId,
+          label: bucketLabel,
+          remainingPct: item.pct,
+          usedText: `${item.pct}%`,
+          resetAt: item.resetAt,
+          tone: toneForPct(item.pct),
+        });
+      }
+    }
+  }
+
+  // Strictly cap at 6 buckets (= 3 rows in the 2-column grid); filter retired Argon summary windows.
   const seenLabels = new Set();
   const combined = [];
-  for (const item of [...buckets.values(), ...extrasByLabel.values()]) {
+  for (const item of buckets.values()) {
+    if (isRetiredArgonSummaryWindow(item.id, item.label)) continue;
     const key = item.label.toLowerCase();
     if (seenLabels.has(key)) continue;
     seenLabels.add(key);
     combined.push({ ...item, weight: modelSortWeight(item.id, item.label) });
   }
   combined.sort((a, b) => a.weight - b.weight || a.label.localeCompare(b.label));
-  return combined.slice(0, 8).map(({ weight, ...rest }) => rest);
+  return combined.slice(0, 6).map(({ weight, ...rest }) => rest);
 }
 
-export async function fetchAntigravityQuota({
+function mergeCloudCodeValidation(target, { loadRes = null, response = null } = {}) {
+  const status = Number(response?.status ?? loadRes?.status) || 0;
+  const info = extractCloudCodeValidationInfo(loadRes, response);
+  if (info.validationRequired) target.validationRequired = true;
+  if (info.validationUrl && !target.validationUrl) target.validationUrl = info.validationUrl;
+  if (info.reasonMessage && !target.reasonMessage) target.reasonMessage = info.reasonMessage;
+  let denied = null;
+  if (status === 403 && response) {
+    denied = classifyCloudCodeForbidden(response);
+    if (denied.reason === 'VALIDATION_REQUIRED') target.validationRequired = true;
+    if (denied.validationUrl && !target.validationUrl) target.validationUrl = denied.validationUrl;
+    if (denied.message && !target.reasonMessage) target.reasonMessage = denied.message;
+  }
+  return { info, denied };
+}
+
+export async function probeAntigravityValidationUrl({
   accessToken,
   proxyUrl = null,
+  proxyAgent = null,
   fetchImpl = globalThis.fetch,
-  nowMs = Date.now(),
   endpoints = CLOUD_CODE_ENDPOINTS,
   requestTimeoutMs = 5_000,
-  retryDelaysMs = [250],
-  totalTimeoutMs = 14_000,
-}) {
+  totalTimeoutMs = 10_000,
+  healthNow = Date.now,
+  onAudit = null,
+} = {}) {
   if (!accessToken) throw fail('TOKEN_INVALID', '缺少 Antigravity Access Token。');
-
-  const startedAt = Date.now();
   const clampedReqTimeout = Math.max(200, Number(requestTimeoutMs) || 5_000);
-  const clampedTotalTimeout = Math.max(clampedReqTimeout, Number(totalTimeoutMs) || 14_000);
-  const effectiveRetryDelays = Array.isArray(retryDelaysMs) ? retryDelaysMs.slice(0, 1) : [];
+  const clampedTotalTimeout = Math.max(clampedReqTimeout, Number(totalTimeoutMs) || 10_000);
+  const startedAt = Date.now();
+  const audit = (event, details) => { try { onAudit?.(event, details); } catch {} };
+  const nowHealthMs = () => (typeof healthNow === 'function' ? healthNow() : Date.now());
+  const orderedEndpoints = orderCloudCodeEndpoints(endpoints, nowHealthMs());
   const remainingBudgetMs = () => Math.max(0, clampedTotalTimeout - (Date.now() - startedAt));
   const nextTimeoutMs = () => {
     const left = remainingBudgetMs();
@@ -2009,8 +2903,224 @@ export async function fetchAntigravityQuota({
     return Math.min(clampedReqTimeout, left);
   };
 
+  const ownsAgent = Boolean(!proxyAgent && proxyUrl && fetchImpl === globalThis.fetch);
+  const effectiveAgent = proxyAgent || (ownsAgent ? createProxyKeepAliveAgent(proxyUrl, { connectTimeoutMs: clampedReqTimeout }) : null);
+
+  const collected = {
+    validationRequired: false,
+    validationUrl: null,
+    reasonMessage: null,
+  };
+  let loadStatus = 0;
+  let summaryStatus = 0;
+
+  try {
+    for (let idx = 0; idx < orderedEndpoints.length; idx += 1) {
+      if (idx > 0 && remainingBudgetMs() < 200) break;
+      const base = orderedEndpoints[idx];
+      const loadTimeout = nextTimeoutMs();
+      if (!loadTimeout) break;
+
+      let loadRes;
+      try {
+        loadRes = await httpRequestWithProxy({
+          url: `${base}/v1internal:loadCodeAssist`,
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+            'User-Agent': LOAD_CODE_ASSIST_USER_AGENT,
+            'x-goog-api-client': LOAD_CODE_ASSIST_X_GOOG_API_CLIENT,
+          },
+          body: {
+            metadata: {
+              ideType: 'ANTIGRAVITY',
+              platform: 'PLATFORM_UNSPECIFIED',
+              pluginType: 'GEMINI',
+            },
+          },
+          proxyUrl,
+          proxyAgent: effectiveAgent,
+          timeoutMs: loadTimeout,
+          retryDelaysMs: [],
+          fetchImpl,
+        });
+      } catch (err) {
+        recordCloudCodeEndpointFailure(base, err, nowHealthMs());
+        audit('antigravity_quota_probe', {
+          stage: 'live_probe',
+          loadStatus: 0,
+          validationRequired: false,
+          hasVerificationUrl: false,
+          reason: classifyProbeNetworkReason(err),
+        });
+        continue;
+      }
+
+      recordCloudCodeEndpointSuccess(base);
+      loadStatus = Number(loadRes?.status) || 0;
+      if (loadStatus === 401) {
+        audit('antigravity_quota_probe', {
+          stage: 'live_probe',
+          loadStatus: 401,
+          validationRequired: false,
+          hasVerificationUrl: false,
+          reason: 'AUTH_REQUIRED',
+        });
+        return { validationRequired: false, validationUrl: null, reasonMessage: null, loadStatus: 401, summaryStatus: 0 };
+      }
+
+      mergeCloudCodeValidation(collected, {
+        loadRes,
+        response: loadStatus === 403 ? loadRes : null,
+      });
+
+      if (collected.validationUrl || CLOUD_CODE_FAST_FAIL_HTTP_STATUSES.has(loadStatus)) {
+        audit('antigravity_quota_probe', {
+          stage: 'live_probe',
+          loadStatus,
+          validationRequired: Boolean(collected.validationRequired),
+          hasVerificationUrl: Boolean(collected.validationUrl),
+          ...(collected.validationUrl ? { hostname: extractSafeHostname(collected.validationUrl) } : {}),
+          reason: collected.validationRequired ? 'VALIDATION_REQUIRED' : (loadRes?.ok ? 'OK' : 'PERMISSION_DENIED'),
+        });
+        break;
+      }
+
+      // loadCodeAssist succeeded (e.g. HTTP 200) without returning a validationUrl directly:
+      // Antigravity commonly returns the actual 403 VALIDATION_REQUIRED + fresh validation_url from
+      // retrieveUserQuotaSummary, so query it over the exact same Keep-Alive connection.
+      const proj = loadRes?.data?.cloudaicompanionProject;
+      const epProjectId = typeof proj === 'string' ? proj : (typeof proj?.id === 'string' ? proj.id : null);
+      const summaryTimeout = nextTimeoutMs();
+      if (loadRes?.ok && summaryTimeout) {
+        let summaryRes = null;
+        try {
+          summaryRes = await httpRequestWithProxy({
+            url: `${base}/v1internal:retrieveUserQuotaSummary`,
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              'Content-Type': 'application/json',
+              'User-Agent': CLOUD_CODE_USER_AGENT,
+            },
+            body: epProjectId ? { project: epProjectId } : {},
+            proxyUrl,
+            proxyAgent: effectiveAgent,
+            timeoutMs: summaryTimeout,
+            retryDelaysMs: [],
+            fetchImpl,
+          });
+        } catch (err) {
+          recordCloudCodeEndpointFailure(base, err, nowHealthMs());
+          audit('antigravity_quota_probe', {
+            stage: 'live_probe',
+            loadStatus,
+            summaryStatus: 0,
+            validationRequired: Boolean(collected.validationRequired),
+            hasVerificationUrl: Boolean(collected.validationUrl),
+            reason: classifyProbeNetworkReason(err),
+          });
+          continue;
+        }
+
+        summaryStatus = Number(summaryRes?.status) || 0;
+        if (summaryStatus === 401) {
+          audit('antigravity_quota_probe', {
+            stage: 'live_probe',
+            loadStatus,
+            summaryStatus: 401,
+            validationRequired: false,
+            hasVerificationUrl: false,
+            reason: 'AUTH_REQUIRED',
+          });
+          return { validationRequired: false, validationUrl: null, reasonMessage: null, loadStatus: 401, summaryStatus: 401 };
+        }
+
+        const { denied: summaryDenied } = mergeCloudCodeValidation(collected, { response: summaryRes });
+        audit('antigravity_quota_probe', {
+          stage: 'live_probe',
+          loadStatus,
+          summaryStatus,
+          validationRequired: Boolean(collected.validationRequired),
+          hasVerificationUrl: Boolean(collected.validationUrl),
+          ...(collected.validationUrl ? { hostname: extractSafeHostname(collected.validationUrl) } : {}),
+          reason: collected.validationRequired
+            ? 'VALIDATION_REQUIRED'
+            : (summaryDenied?.reason || (summaryRes?.ok ? 'OK' : 'PERMISSION_DENIED')),
+        });
+        // Definitive upstream business answer (2xx / 4xx) on this endpoint — stop scanning fallbacks.
+        if (collected.validationUrl || summaryRes?.ok || CLOUD_CODE_FAST_FAIL_HTTP_STATUSES.has(summaryStatus)) {
+          break;
+        }
+        continue;
+      }
+
+      audit('antigravity_quota_probe', {
+        stage: 'live_probe',
+        loadStatus,
+        validationRequired: Boolean(collected.validationRequired),
+        hasVerificationUrl: Boolean(collected.validationUrl),
+        ...(collected.validationUrl ? { hostname: extractSafeHostname(collected.validationUrl) } : {}),
+        reason: collected.validationRequired ? 'VALIDATION_REQUIRED' : (loadRes?.ok ? 'OK' : 'PERMISSION_DENIED'),
+      });
+      if (loadRes?.ok) break;
+    }
+  } finally {
+    if (ownsAgent && effectiveAgent) {
+      try { effectiveAgent.destroy(); } catch {}
+    }
+  }
+
+  return {
+    validationRequired: collected.validationRequired,
+    validationUrl: collected.validationUrl,
+    reasonMessage: collected.reasonMessage,
+    loadStatus,
+    summaryStatus,
+  };
+}
+
+export async function fetchAntigravityQuota({
+  accessToken,
+  proxyUrl = null,
+  proxyAgent = null,
+  fetchImpl = globalThis.fetch,
+  nowMs = Date.now(),
+  healthNow = Date.now,
+  endpoints = CLOUD_CODE_ENDPOINTS,
+  requestTimeoutMs = 9_000,
+  retryDelaysMs = [250],
+  summaryRetryDelaysMs = undefined,
+  totalTimeoutMs = 30_000,
+  onAudit = null,
+}) {
+  if (!accessToken) throw fail('TOKEN_INVALID', '缺少 Antigravity Access Token。');
+  const audit = (event, details) => { try { onAudit?.(event, details); } catch {} };
+  const nowHealthMs = () => (typeof healthNow === 'function' ? healthNow() : Date.now());
+  const orderedEndpoints = orderCloudCodeEndpoints(endpoints, nowHealthMs());
+
+  const startedAt = Date.now();
+  const clampedReqTimeout = Math.max(200, Number(requestTimeoutMs) || 9_000);
+  const clampedTotalTimeout = Math.max(clampedReqTimeout, Number(totalTimeoutMs) || 30_000);
+  const effectiveRetryDelays = Array.isArray(retryDelaysMs) ? retryDelaysMs.slice(0, 1) : [];
+  const effectiveSummaryRetryDelays = Array.isArray(summaryRetryDelaysMs)
+    ? summaryRetryDelaysMs.slice(0, 1)
+    : (effectiveRetryDelays.length > 0 ? [300] : []);
+  const remainingBudgetMs = () => Math.max(0, clampedTotalTimeout - (Date.now() - startedAt));
+  const nextTimeoutMs = () => {
+    const left = remainingBudgetMs();
+    if (left < 200) return 0;
+    return Math.min(clampedReqTimeout, left);
+  };
+
+  // Reuse warm HTTPS keep-alive socket across loadCodeAssist -> fetchAvailableModels -> retrieveUserQuotaSummary
+  // (cuts 3 proxied TLS handshakes down to 1, trimming per-account latency from ~7-14s to ~1.5-3s).
+  const ownsAgent = Boolean(!proxyAgent && proxyUrl && fetchImpl === globalThis.fetch);
+  const effectiveAgent = proxyAgent || (ownsAgent ? createProxyKeepAliveAgent(proxyUrl, { connectTimeoutMs: clampedReqTimeout }) : null);
+
   // Query primary daily-cloudcode-pa first (matching jlcodes99/cockpit-tools):
-  // loadCodeAssist -> fetchAvailableModels + retrieveUserQuotaSummary (real 5h & Weekly buckets).
+  // loadCodeAssist -> retrieveUserQuotaSummary -> optional fetchAvailableModels (real 5h & Weekly buckets).
   // Never merge legacy cloudcode-pa with primary because legacy holds untouched 100%/5h counters.
   const probeEndpoint = async (base, epIdx) => {
     let epProjectId = null;
@@ -2019,32 +3129,66 @@ export async function fetchAntigravityQuota({
 
     const loadTimeout = nextTimeoutMs();
     if (!loadTimeout) {
-      throw Object.assign(new Error('Antigravity 配额查询超时 (network)。'), { code: 'REQUEST_TIMEOUT', status: 0, isNetworkError: true });
+      throw Object.assign(new Error('Antigravity 配额查询超时 (network)。'), { code: 'REQUEST_TIMEOUT', status: 0, isNetworkError: true, _probeStage: 'load_code_assist' });
     }
-    const loadRes = await httpRequestWithProxy({
-      url: `${base}/v1internal:loadCodeAssist`,
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json',
-        'User-Agent': LOAD_CODE_ASSIST_USER_AGENT,
-        'x-goog-api-client': LOAD_CODE_ASSIST_X_GOOG_API_CLIENT,
-      },
-      body: {
-        metadata: {
-          ideType: 'ANTIGRAVITY',
-          platform: 'PLATFORM_UNSPECIFIED',
-          pluginType: 'GEMINI',
+    let loadRes;
+    try {
+      loadRes = await httpRequestWithProxy({
+        url: `${base}/v1internal:loadCodeAssist`,
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+          'User-Agent': LOAD_CODE_ASSIST_USER_AGENT,
+          'x-goog-api-client': LOAD_CODE_ASSIST_X_GOOG_API_CLIENT,
         },
-      },
-      proxyUrl,
-      timeoutMs: loadTimeout,
-      retryDelaysMs: effectiveRetryDelays,
-      fetchImpl,
-    });
+        body: {
+          metadata: {
+            ideType: 'ANTIGRAVITY',
+            platform: 'PLATFORM_UNSPECIFIED',
+            pluginType: 'GEMINI',
+          },
+        },
+        proxyUrl,
+        proxyAgent: effectiveAgent,
+        timeoutMs: loadTimeout,
+        retryDelaysMs: effectiveRetryDelays,
+        fetchImpl,
+      });
+    } catch (err) {
+      if (err && typeof err === 'object') err._probeStage = 'load_code_assist';
+      throw err;
+    }
 
-    if (loadRes?.status === 401) {
-      return { epIdx, epProjectId, epTier, epCredits, loadRes, modelsRes: loadRes, modelsDenied: null, summaryRes: null };
+    const loadStatus = Number(loadRes?.status) || 0;
+    if (loadStatus === 401) {
+      return { epIdx, epProjectId, epTier, epCredits, loadRes, loadValidation: null, modelsRes: loadRes, modelsDenied: null, summaryRes: null, fastFailStatus: 401 };
+    }
+
+    const loadValidation = extractCloudCodeValidationInfo(loadRes, loadStatus === 403 ? loadRes : null);
+    if (CLOUD_CODE_FAST_FAIL_HTTP_STATUSES.has(loadStatus)) {
+      const loadDenied = loadStatus === 403
+        ? (loadValidation.validationRequired
+          ? {
+            explicit: true,
+            reason: 'VALIDATION_REQUIRED',
+            message: loadValidation.reasonMessage || String(loadRes?.data?.error?.message || ''),
+            validationUrl: loadValidation.validationUrl,
+          }
+          : classifyCloudCodeForbidden(loadRes))
+        : null;
+      return {
+        epIdx,
+        epProjectId,
+        epTier,
+        epCredits,
+        loadRes,
+        loadValidation,
+        modelsRes: loadRes,
+        modelsDenied: loadDenied,
+        summaryRes: null,
+        fastFailStatus: loadStatus,
+      };
     }
 
     if (loadRes?.ok && loadRes.data) {
@@ -2067,40 +3211,77 @@ export async function fetchAntigravityQuota({
       'User-Agent': CLOUD_CODE_USER_AGENT,
     };
 
-    const modelsTimeout = nextTimeoutMs();
-    if (!modelsTimeout) {
-      throw Object.assign(new Error('Antigravity 配额查询超时 (network)。'), { code: 'REQUEST_TIMEOUT', status: 0, isNetworkError: true });
-    }
-    const modelsRes = await httpRequestWithProxy({
-      url: `${base}/v1internal:fetchAvailableModels`,
-      method: 'POST',
-      headers: cloudCodeHeaders,
-      body,
-      proxyUrl,
-      timeoutMs: modelsTimeout,
-      retryDelaysMs: effectiveRetryDelays,
-      fetchImpl,
-    });
-
-    const modelsDenied = modelsRes?.status === 403 ? classifyCloudCodeForbidden(modelsRes) : null;
-    const shouldQuerySummary = Boolean(modelsRes?.ok) || (modelsRes?.status === 403 && !modelsDenied?.explicit);
-
+    // Summary-first optimization: query retrieveUserQuotaSummary directly after loadCodeAssist.
+    // When summary already yields both core families (Gemini + Claude) AND Row-3 extra bucket
+    // (e.g. Gemini 4 Carbon (Weekly)), skip fetchAvailableModels completely (2 requests instead of 3,
+    // zero full-model scan). Otherwise query fetchAvailableModels only to extract legacy GPT-OSS
+    // for Row 3 or fallback core buckets when summary is missing/partial.
+    const summaryFloorMs = clampedReqTimeout >= 6_000 ? 6_000 : clampedReqTimeout;
+    const summaryTimeout = Math.max(summaryFloorMs, nextTimeoutMs());
     let summaryRes = null;
-    const summaryTimeout = shouldQuerySummary ? nextTimeoutMs() : 0;
-    if (shouldQuerySummary && summaryTimeout) {
+    if (summaryTimeout) {
       summaryRes = await httpRequestWithProxy({
         url: `${base}/v1internal:retrieveUserQuotaSummary`,
         method: 'POST',
         headers: cloudCodeHeaders,
         body,
         proxyUrl,
+        proxyAgent: effectiveAgent,
         timeoutMs: summaryTimeout,
-        retryDelaysMs: [],
+        retryDelaysMs: effectiveSummaryRetryDelays,
         fetchImpl,
       }).catch(() => null);
     }
 
-    return { epIdx, epProjectId, epTier, epCredits, loadRes, modelsRes, modelsDenied, summaryRes };
+    if (summaryRes?.status === 401) {
+      return { epIdx, epProjectId, epTier, epCredits, loadRes, loadValidation, modelsRes: null, modelsDenied: null, summaryRes };
+    }
+    const summaryDenied = summaryRes?.status === 403 ? classifyCloudCodeForbidden(summaryRes) : null;
+    const epIsFree = (epTier || 'FREE') === 'FREE';
+    const epSummaryParsed = summaryRes?.ok
+      ? parseQuotaSummaryResponse(summaryRes.data, { isFree: epIsFree })
+      : { valid: false, stale: true, buckets: [], families: new Set() };
+    const summaryHasCore = epSummaryParsed.valid
+      && epSummaryParsed.buckets.length > 0
+      && epSummaryParsed.families.has('Gemini')
+      && epSummaryParsed.families.has('Claude');
+    const summaryHasRow3 = epSummaryParsed.buckets.some(
+      b => b.id === 'gemini-carbon-wtu-weekly' || /-wtu-(?:weekly|5h)$/i.test(String(b.id || '')),
+    );
+
+    const needFetchModels = !(summaryHasCore && summaryHasRow3) && !summaryDenied?.explicit;
+    let modelsRes = null;
+    let modelsDenied = null;
+    if (needFetchModels) {
+      const modelsTimeout = nextTimeoutMs();
+      if (modelsTimeout) {
+        try {
+          modelsRes = await httpRequestWithProxy({
+            url: `${base}/v1internal:fetchAvailableModels`,
+            method: 'POST',
+            headers: cloudCodeHeaders,
+            body,
+            proxyUrl,
+            proxyAgent: effectiveAgent,
+            timeoutMs: modelsTimeout,
+            retryDelaysMs: effectiveRetryDelays,
+            fetchImpl,
+          });
+        } catch (err) {
+          // If retrieveUserQuotaSummary already returned valid buckets, keep them instead of failing!
+          if (!(epSummaryParsed.valid && epSummaryParsed.buckets.length > 0)) {
+            if (err && typeof err === 'object') err._probeStage = 'fetch_models';
+            throw err;
+          }
+          modelsRes = null;
+        }
+        modelsDenied = modelsRes?.status === 403 ? classifyCloudCodeForbidden(modelsRes) : null;
+      } else if (!(epSummaryParsed.valid && epSummaryParsed.buckets.length > 0)) {
+        throw Object.assign(new Error('Antigravity 配额查询超时 (network)。'), { code: 'REQUEST_TIMEOUT', status: 0, isNetworkError: true, _probeStage: 'fetch_models' });
+      }
+    }
+
+    return { epIdx, epProjectId, epTier, epCredits, loadRes, loadValidation, modelsRes, modelsDenied, summaryRes };
   };
 
   let projectId = null;
@@ -2110,93 +3291,170 @@ export async function fetchAntigravityQuota({
   let quotaSummaryStale = true;
   let summaryError = null;
   let isForbidden = false;
+  let validationRequired = false;
+  let validationUrl = null;
+  let validationMessage = null;
   let firstErrorRes = null;
 
-  for (let idx = 0; idx < endpoints.length; idx += 1) {
-    if (idx > 0 && remainingBudgetMs() < 400) break;
-    const base = endpoints[idx];
-    let res;
-    try {
-      res = await probeEndpoint(base, idx);
-    } catch (err) {
-      if (!firstErrorRes) firstErrorRes = err;
-      continue;
-    }
+  try {
+    for (let idx = 0; idx < orderedEndpoints.length; idx += 1) {
+      if (idx > 0 && remainingBudgetMs() < 400) break;
+      const base = orderedEndpoints[idx];
+      let res;
+      try {
+        res = await probeEndpoint(base, idx);
+      } catch (err) {
+        recordCloudCodeEndpointFailure(base, err, nowHealthMs());
+        const failedStage = err?._probeStage === 'fetch_models' ? 'fetch_models' : 'load_code_assist';
+        audit('antigravity_quota_probe', {
+          stage: failedStage,
+          loadStatus: failedStage === 'fetch_models' ? 200 : 0,
+          ...(failedStage === 'fetch_models' ? { modelsStatus: 0 } : {}),
+          validationRequired: false,
+          hasVerificationUrl: false,
+          reason: classifyProbeNetworkReason(err),
+        });
+        if (!firstErrorRes) firstErrorRes = err;
+        continue;
+      }
+      recordCloudCodeEndpointSuccess(base);
     if (!projectId && res.epProjectId) projectId = res.epProjectId;
     if (res.epTier && (tier === 'FREE' || idx === 0)) tier = res.epTier;
     if (!credits.length && res.epCredits.length) credits = res.epCredits;
+    if (res.loadValidation?.validationRequired) validationRequired = true;
+    if (res.loadValidation?.validationUrl && !validationUrl) validationUrl = res.loadValidation.validationUrl;
+    if (res.loadValidation?.reasonMessage && !validationMessage) validationMessage = res.loadValidation.reasonMessage;
 
-    if (res.modelsRes?.status === 401 || res.loadRes?.status === 401) {
-      firstErrorRes = res.modelsRes?.status === 401 ? res.modelsRes : res.loadRes;
+    if (res.modelsRes?.status === 401 || res.loadRes?.status === 401 || res.summaryRes?.status === 401) {
+      audit('antigravity_quota_probe', {
+        stage: 'load_code_assist',
+        loadStatus: Number(res.loadRes?.status) || 0,
+        modelsStatus: Number(res.modelsRes?.status) || 0,
+        validationRequired: false,
+        hasVerificationUrl: false,
+        reason: 'AUTH_REQUIRED',
+      });
+      firstErrorRes = res.modelsRes?.status === 401 ? res.modelsRes : (res.summaryRes?.status === 401 ? res.summaryRes : res.loadRes);
       break;
     }
 
+    const isFreeTier = tier === 'FREE';
     const summaryParsed = res.summaryRes?.ok
-      ? parseQuotaSummaryResponse(res.summaryRes.data)
+      ? parseQuotaSummaryResponse(res.summaryRes.data, { isFree: isFreeTier })
       : { valid: false, stale: true, buckets: [], families: new Set() };
+    const validationCollected = { validationRequired, validationUrl, reasonMessage: validationMessage };
+    mergeCloudCodeValidation(validationCollected, { response: res.modelsRes });
+    mergeCloudCodeValidation(validationCollected, { response: res.summaryRes });
     const summaryDenied = res.summaryRes?.status === 403 ? classifyCloudCodeForbidden(res.summaryRes) : null;
+    validationRequired = validationCollected.validationRequired;
+    validationUrl = validationCollected.validationUrl;
+    validationMessage = validationCollected.reasonMessage;
+
+    audit('antigravity_quota_probe', {
+      stage: res.summaryRes ? 'quota_summary' : (res.modelsRes ? 'fetch_models' : 'load_code_assist'),
+      loadStatus: Number(res.loadRes?.status) || 0,
+      modelsStatus: Number(res.modelsRes?.status) || 0,
+      ...(res.summaryRes ? { summaryStatus: Number(res.summaryRes?.status) || 0 } : {}),
+      validationRequired,
+      hasVerificationUrl: Boolean(validationUrl),
+      ...(validationUrl ? { hostname: extractSafeHostname(validationUrl) } : {}),
+      reason: validationRequired
+        ? 'VALIDATION_REQUIRED'
+        : (res.modelsDenied?.reason || summaryDenied?.reason || ((res.summaryRes?.ok || res.modelsRes?.ok) ? 'OK' : 'PERMISSION_DENIED')),
+    });
+
+    if (res.modelsDenied?.explicit) {
+      isForbidden = true;
+      if (res.modelsDenied.reason === 'VALIDATION_REQUIRED') validationRequired = true;
+      summaryError = { status: 403, reason: res.modelsDenied.reason, message: res.modelsDenied.message };
+      firstErrorRes = res.modelsRes;
+      break;
+    }
 
     if (res.modelsRes?.ok && res.modelsRes.data?.models && typeof res.modelsRes.data.models === 'object') {
       const normalized = normalizeCloudCodeQuotas(
         res.modelsRes.data.models,
         nowMs,
         res.summaryRes?.ok ? res.summaryRes.data : null,
+        { isFree: isFreeTier },
       );
-      if (normalized.length > 0 || idx === endpoints.length - 1) {
+      if (normalized.length > 0 || idx === orderedEndpoints.length - 1) {
         chosenQuotas = normalized;
         quotaSummaryStale = summaryParsed.stale || Boolean(summaryDenied?.explicit);
         if (summaryDenied?.explicit) {
           summaryError = { status: 403, reason: summaryDenied.reason, message: summaryDenied.message };
+          if (summaryDenied.reason === 'VALIDATION_REQUIRED') validationRequired = true;
         }
-        isForbidden = false;
+        isForbidden = validationRequired;
         break;
       }
-    } else if (res.modelsRes?.status === 403) {
-      if (res.modelsDenied?.explicit) {
-        isForbidden = true;
-        firstErrorRes = res.modelsRes;
+    } else if (res.summaryRes?.ok && summaryParsed.buckets.length > 0) {
+      chosenQuotas = normalizeCloudCodeQuotas({}, nowMs, res.summaryRes.data, { isFree: isFreeTier });
+      quotaSummaryStale = false;
+      isForbidden = validationRequired;
+      break;
+    } else if (summaryDenied?.explicit) {
+      isForbidden = true;
+      if (summaryDenied.reason === 'VALIDATION_REQUIRED') validationRequired = true;
+      summaryError = { status: 403, reason: summaryDenied.reason, message: summaryDenied.message };
+      firstErrorRes = res.summaryRes;
+      break;
+    } else {
+      const candidateErr = res.modelsRes?.status ? res.modelsRes : (res.summaryRes?.status ? res.summaryRes : res.loadRes);
+      if (!firstErrorRes) firstErrorRes = candidateErr;
+      const errStatus = Number(res.fastFailStatus || candidateErr?.status || 0);
+      // C7 fast-fail: definitive business HTTP statuses (400/401/403/404) must return immediately
+      // instead of falling back to secondary cloudcode-pa.googleapis.com (saves ~8s TLS Reset wait).
+      if (CLOUD_CODE_FAST_FAIL_HTTP_STATUSES.has(errStatus)) {
         break;
       }
-      if (res.summaryRes?.ok && summaryParsed.buckets.length > 0) {
-        chosenQuotas = normalizeCloudCodeQuotas({}, nowMs, res.summaryRes.data);
-        quotaSummaryStale = false;
-        isForbidden = false;
-        break;
-      }
-      if (summaryDenied?.explicit) {
-        isForbidden = true;
-        summaryError = { status: 403, reason: summaryDenied.reason, message: summaryDenied.message };
-        firstErrorRes = res.summaryRes;
-        break;
-      }
-      if (!firstErrorRes) {
-        firstErrorRes = res.summaryRes?.status ? res.summaryRes : res.modelsRes;
-      }
-    } else if (!firstErrorRes) {
-      firstErrorRes = res.modelsRes?.status ? res.modelsRes : res.loadRes;
+    }
+    }
+  } finally {
+    if (ownsAgent && effectiveAgent) {
+      try { effectiveAgent.destroy(); } catch {}
     }
   }
 
-  if (!chosenQuotas) {
+  const hasQuotaResult = Array.isArray(chosenQuotas);
+  const emptyWithValidation = validationRequired && (!chosenQuotas || chosenQuotas.length === 0);
+  if (!hasQuotaResult || emptyWithValidation) {
+    const isValidationErr = validationRequired || summaryError?.reason === 'VALIDATION_REQUIRED';
     const err = failHttp(
       'QUOTA_FETCH_FAILED',
-      `Antigravity 配额查询失败 (${firstErrorRes?.status || 'network'})。`,
+      isValidationErr
+        ? 'Antigravity 账号需要完成验证（Verify）后才能继续使用。'
+        : `Antigravity 配额查询失败 (${firstErrorRes?.status || 'network'})。`,
       firstErrorRes,
     );
-    err.isForbidden = isForbidden;
-    err.isNetworkError = !err.status;
-    if (summaryError?.reason) err.reason = summaryError.reason;
+    err.isForbidden = isForbidden || isValidationErr;
+    err.isNetworkError = !err.status && !isValidationErr;
+    if (isValidationErr) {
+      err.reason = 'VALIDATION_REQUIRED';
+      err.validationRequired = true;
+      err.validationUrl = validationUrl || null;
+      err.validationMessage = validationMessage || null;
+      if (!err.status) err.status = 403;
+    } else if (summaryError?.reason) {
+      err.reason = summaryError.reason;
+    }
     throw err;
   }
 
+  // Never swallow blocking VALIDATION_REQUIRED even when fetchAvailableModels returned non-empty models
+  // (e.g., loadCodeAssist HTTP 200 with ineligibleTiers[reasonCode=VALIDATION_REQUIRED]).
   return {
     projectId,
     plan: tier,
     credits,
-    quotas: chosenQuotas,
+    quotas: chosenQuotas || [],
+    modelQuotas: [],
     quotaSummaryStale,
     summaryError,
-    isForbidden,
+    isForbidden: isForbidden || validationRequired,
+    validationRequired: Boolean(validationRequired),
+    validationUrl: validationRequired ? (validationUrl || null) : null,
+    validationMessage: validationRequired ? (validationMessage || null) : null,
   };
 }
 
@@ -2206,18 +3464,50 @@ export function createOAuthAccountFlowManager({
   openWebLoginWindow = null,
   proxyUrlProvider = () => null,
   environmentModeProvider = () => 'safe_tunnel',
+  resolveOAuthProfile = null,
+  verifyProfileRootDir = null,
   onAccountAuthorized = async () => null,
+  onAudit = null,
   fetchImpl = globalThis.fetch,
 } = {}) {
   const flows = new Map();
+
+  function isOwnedTempVerifyDir(dir) {
+    if (typeof dir !== 'string' || !dir.trim()) return false;
+    const resolved = path.resolve(dir.trim());
+    if (!VERIFY_PROFILE_KEY_PATTERN.test(path.basename(resolved))) return false;
+    if (typeof verifyProfileRootDir === 'string' && verifyProfileRootDir.trim()) {
+      const rootResolved = path.resolve(verifyProfileRootDir.trim());
+      if (!resolved.startsWith(rootResolved + path.sep)) return false;
+    }
+    return true;
+  }
+
+  function cleanupTempVerifyProfile(flow) {
+    if (!flow || !flow.ownsTempVerifyProfile || flow.profileBound || flow.tempProfileCleaned) return;
+    const targetDir = flow.verifyProfileDir;
+    flow.tempProfileCleaned = true;
+    if (!isOwnedTempVerifyDir(targetDir)) return;
+    try {
+      fsSync.rmSync(targetDir, { recursive: true, force: true });
+    } catch {
+      const retry = setTimeout(() => {
+        try { fsSync.rmSync(targetDir, { recursive: true, force: true }); } catch {}
+      }, 800);
+      retry.unref?.();
+    }
+  }
 
   async function launchOAuthBrowser(flow, { url, title, allowedLoopbackOrigins = [] }) {
     if (typeof openOAuthWindow === 'function') {
       const handle = await openOAuthWindow({
         appId: flow.appId,
+        alias: flow.alias,
         url,
         title,
         allowedLoopbackOrigins,
+        allowSystemFallback: false,
+        ...(flow.verifyProfileDir ? { persistentUserDataDir: flow.verifyProfileDir } : {}),
         onClosed: () => {
           if (flow.status === 'pending' && !flow.completing) {
             flow.status = 'cancelled';
@@ -2230,6 +3520,9 @@ export function createOAuthAccountFlowManager({
       flow.browserFallback = Boolean(handle?.fallback);
       flow.disposeWindow = handle?.close || null;
       return;
+    }
+    if (isTunnelEnvironmentMode(environmentModeProvider())) {
+      throw fail('AUTH_BROWSER_OPEN_FAILED', '隔离授权浏览器尚未就绪，已阻止降级系统默认浏览器。');
     }
     flow.browserName = 'system';
     flow.browserFallback = true;
@@ -2278,6 +3571,7 @@ export function createOAuthAccountFlowManager({
     }
     flow.focusWindowHandle = null;
     flow.captureNowHandle = null;
+    cleanupTempVerifyProfile(flow);
   }
 
   async function completeGoogleAuthorization(flow, code) {
@@ -2302,9 +3596,31 @@ export function createOAuthAccountFlowManager({
         });
       const userInfo = await fetchGoogleUserInfo({ accessToken: tokens.accessToken, proxyUrl, fetchImpl }).catch(() => null);
       let quotaMeta = null;
+      let quotaErr = null;
       try {
-        quotaMeta = await fetchAntigravityQuota({ accessToken: tokens.accessToken, proxyUrl, fetchImpl });
-      } catch {}
+        quotaMeta = await fetchAntigravityQuota({ accessToken: tokens.accessToken, proxyUrl, fetchImpl, onAudit });
+      } catch (err) {
+        quotaErr = err;
+      }
+      const needsVerify = Boolean(
+        quotaMeta?.validationRequired
+        || quotaErr?.validationRequired
+        || quotaErr?.reason === 'VALIDATION_REQUIRED',
+      );
+      const verifyUrl = needsVerify
+        ? sanitizeVerificationUrl(quotaMeta?.validationUrl || quotaErr?.validationUrl)
+        : null;
+      if (needsVerify) {
+        try {
+          onAudit?.('account_verification_detected', {
+            stage: 'oauth_complete',
+            reason: 'VALIDATION_REQUIRED',
+            validationRequired: true,
+            hasVerificationUrl: Boolean(verifyUrl),
+            ...(verifyUrl ? { hostname: extractSafeHostname(verifyUrl) } : {}),
+          });
+        } catch {}
+      }
 
       const account = await onAccountAuthorized({
         appId: flow.appId,
@@ -2319,12 +3635,23 @@ export function createOAuthAccountFlowManager({
         projectId: quotaMeta?.projectId || null,
         credits: quotaMeta?.credits || [],
         quotas: quotaMeta?.quotas || [],
-        quotaState: quotaMeta?.quotas?.length ? 'synced' : 'local_detected',
+        modelQuotas: quotaMeta?.modelQuotas || [],
+        quotaState: needsVerify ? 'refresh_failed' : ((quotaMeta?.quotas?.length || quotaMeta?.modelQuotas?.length) ? 'synced' : 'local_detected'),
+        ...(needsVerify ? {
+          status: 'verification_required',
+          verificationUrl: verifyUrl,
+          lastError: `${isGeminiCli ? 'Gemini CLI' : 'Antigravity'} 账号需要完成验证（Verify）后才能继续使用，请在定途隔离浏览器中完成核验`,
+        } : {}),
+        ...(flow.verifyProfileKey ? { verifyProfileKey: flow.verifyProfileKey } : {}),
         source: 'oauth',
         extraMeta: isGeminiCli
           ? { clientId: GEMINI_CLI_OAUTH_CLIENT_ID, clientSecret: GEMINI_CLI_OAUTH_CLIENT_SECRET }
           : undefined,
       });
+      flow.profileBound = true;
+      if (flow.verifyProfileDir) {
+        writeProfileGoogleWebSessionState(flow.verifyProfileDir);
+      }
       flow.status = 'completed';
       flow.account = account;
       flow.error = null;
@@ -2389,6 +3716,28 @@ export function createOAuthAccountFlowManager({
       const stateToken = crypto.randomBytes(16).toString('hex');
       const codeVerifier = appId === 'gemini-cli' ? crypto.randomBytes(32).toString('base64url') : null;
       const codeChallenge = codeVerifier ? crypto.createHash('sha256').update(codeVerifier).digest('base64url') : null;
+      let resolvedProfile = null;
+      if (typeof resolveOAuthProfile === 'function') {
+        try {
+          resolvedProfile = resolveOAuthProfile({ appId, alias }) || null;
+        } catch {
+          resolvedProfile = null;
+        }
+      }
+      if (!resolvedProfile && typeof verifyProfileRootDir === 'string' && verifyProfileRootDir.trim()) {
+        const key = crypto.randomBytes(12).toString('hex');
+        resolvedProfile = {
+          key,
+          dir: path.join(verifyProfileRootDir.trim(), key),
+          isExistingAccount: false,
+        };
+      }
+      const verifyProfileKey = typeof resolvedProfile?.key === 'string' && VERIFY_PROFILE_KEY_PATTERN.test(resolvedProfile.key)
+        ? resolvedProfile.key
+        : null;
+      const verifyProfileDir = typeof resolvedProfile?.dir === 'string' && resolvedProfile.dir.trim()
+        ? resolvedProfile.dir.trim()
+        : null;
       const flow = {
         flowId,
         appId,
@@ -2406,6 +3755,11 @@ export function createOAuthAccountFlowManager({
         expiryTimer: null,
         pollTimer: null,
         completing: false,
+        verifyProfileKey,
+        verifyProfileDir,
+        ownsTempVerifyProfile: Boolean(verifyProfileDir && !resolvedProfile?.isExistingAccount),
+        profileBound: false,
+        tempProfileCleaned: false,
       };
 
       const callbackPath = appId === 'gemini-cli' ? '/oauth2callback' : '/oauth-callback';

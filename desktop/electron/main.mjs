@@ -15,10 +15,12 @@ import { matchesDesktopUrl, registerDesktopIpc } from './desktop-ipc.mjs';
 import { createAppLauncher } from './app-launcher.mjs';
 import { createAppProcessRestarter } from './app-process-restarter.mjs';
 import { createAgentInstanceHost } from './agent-instance-host.mjs';
+import { createAntigravityComposerCapsuleController } from './app-composer-capsule.mjs';
 import { createLocalProxySupervisor } from './local-proxy.mjs';
 import { createAuthAuditLogger } from './auth-audit.mjs';
 import { createIsolatedBrowserHost } from './isolated-browser.mjs';
 import { createStableAccountScopeStore } from './safe-environment.mjs';
+import { createHostNetworkTopologyDetector } from './host-network-topology.mjs';
 import { createEnvironmentModeController, isTunnelEnvironmentMode } from './environment-mode.mjs';
 import { createRelayDirectoryCache } from './relay-directory.mjs';
 import { createConcurrencyPolicy } from './concurrency-policy.mjs';
@@ -57,6 +59,9 @@ let externalOAuthBrowser = null;
 let localUsageScanner = null;
 let wakeupScheduler = null;
 let telemetrySyncer = null;
+let hostNetworkTopology = null;
+let composerCapsule = null;
+let autoRefreshWatchdogTimer = null;
 let authAudit;
 
 const userDataDir = app.getPath('userData');
@@ -157,6 +162,7 @@ async function createWindow() {
       filePath: path.join(app.getPath('userData'), 'noya-device-session-v1.bin') });
     const store = createDeviceSessionStore({ platform: process.platform, backend, key: 'Noya/DeviceSession/v1' });
     authAudit = createAuthAuditLogger({ directory: app.getPath('logs') });
+    hostNetworkTopology = createHostNetworkTopologyDetector();
     relayDirectoryCache = createRelayDirectoryCache();
     environmentController = createEnvironmentModeController({
       initialMode: 'safe_tunnel',
@@ -200,7 +206,7 @@ async function createWindow() {
           url,
           title: '定途账号授权登录',
           allowedLoopbackOrigins,
-          useSafeTunnelProxy: false,
+          proxyPolicy: 'direct',
           onClosed: () => { void authHost?.cancelLogin?.(); },
         });
       },
@@ -240,6 +246,9 @@ async function createWindow() {
     proxyController = createProductionProxyController({
       auth: authHost, proxy: localProxy, binary: runtimeBinary, configPath: runtimeConfig,
       hasBinary: candidate => Boolean(candidate) && existsSync(candidate),
+      probeNetworkTopology: opts => hostNetworkTopology.probe(opts),
+      controlOrigin: baseUrl,
+      productionOrigin: releaseTrust.origin,
       closeBrowsers: () => {
         if (isTunnelEnvironmentMode(environmentController?.getMode())) return isolatedBrowser?.closeAll();
         return undefined;
@@ -287,6 +296,11 @@ async function createWindow() {
       environmentModeProvider: () => environmentController.getMode(),
       relayResolver: relayId => relayDirectoryCache.resolveActiveRelay(relayId),
       scopeProvider: () => accountScopeStore.resolveScope(),
+      onInstanceExit: info => {
+        if (info?.id && composerCapsule) {
+          try { void composerCapsule.detach?.(info.id, { disposeRemote: false }); } catch {}
+        }
+      },
       profileRootDir: app.getPath('userData'),
     });
     isolatedBrowser = createIsolatedBrowserHost({
@@ -333,6 +347,15 @@ async function createWindow() {
       },
     });
 
+    externalOAuthBrowser = createExternalOAuthBrowser({
+      environmentModeProvider: () => environmentController.getMode(),
+      proxyReadyProvider: () => localProxy.status().state === 'running',
+      exitGeoProvider: () => environmentController.getExitGeo(),
+      systemProxyConflictProvider: () => Boolean(hostNetworkTopology?.getCached?.()?.systemProxy?.detected),
+      onAudit: authAudit.write,
+      openExternalFallback: url => shell.openExternal(url),
+    });
+    const verifyProfileRootDir = path.join(app.getPath('userData'), 'verify-profiles');
     workbenchAccounts = createWorkbenchAccountManager({
       platform: ({ win32: 'windows', darwin: 'macos', linux: 'linux' }[process.platform]),
       filePath: path.join(app.getPath('userData'), 'dingtu-workbench-accounts-v1.bin'),
@@ -341,19 +364,68 @@ async function createWindow() {
       environmentModeProvider: () => environmentController.getMode(),
       proxyUrlProvider: () => localProxy.status().state === 'running' ? 'http://127.0.0.1:17899' : null,
       webSessionProber: opts => isolatedBrowser.probeAccountSession(opts),
+      openVerificationBrowser: opts => externalOAuthBrowser.openOAuthWindow(opts),
+      verifyProfileRootDir,
+      onAudit: authAudit.write,
     });
     externalOAuthBrowser = createExternalOAuthBrowser({
       environmentModeProvider: () => environmentController.getMode(),
       proxyReadyProvider: () => localProxy.status().state === 'running',
       openExternalFallback: url => shell.openExternal(url),
     });
+    composerCapsule = createAntigravityComposerCapsuleController({
+      isEnabledProvider: () => Boolean(workbenchAccounts?.settingsGet?.()?.antigravityComposerCapsule),
+      onAudit: authAudit.write,
+    });
     oauthFlowManager = createOAuthAccountFlowManager({
-      openOAuthWindow: opts => externalOAuthBrowser.openOAuthWindow(opts),
+      openOAuthWindow: opts => {
+        const verifyDir = opts?.persistentUserDataDir
+          || workbenchAccounts?.getVerifyProfileDir?.({ appId: opts?.appId, alias: opts?.alias })
+          || null;
+        return externalOAuthBrowser.openOAuthWindow({
+          ...opts,
+          allowSystemFallback: false,
+          ...(verifyDir ? { persistentUserDataDir: verifyDir } : {}),
+        });
+      },
       openWebLoginWindow: opts => inAppAuthBrowser.openWebLoginWindow(opts),
       environmentModeProvider: () => environmentController.getMode(),
       proxyUrlProvider: () => localProxy.status().state === 'running' ? 'http://127.0.0.1:17899' : null,
+      resolveOAuthProfile: opts => workbenchAccounts?.resolveOAuthProfile?.(opts) || null,
+      verifyProfileRootDir,
       onAccountAuthorized: payload => workbenchAccounts.upsertAuthorizedAccount(payload),
+      onAudit: authAudit.write,
     });
+    if (autoRefreshWatchdogTimer) {
+      clearInterval(autoRefreshWatchdogTimer);
+      autoRefreshWatchdogTimer = null;
+    }
+    autoRefreshWatchdogTimer = setInterval(async () => {
+      try {
+        if (!workbenchAccounts || !authHost) return;
+        if (authHost.snapshot?.().status !== 'authenticated') return;
+        const settings = workbenchAccounts.settingsGet?.();
+        const mins = Number(settings?.autoRefreshMinutes) || 0;
+        if (mins <= 0) return;
+        const mode = environmentController?.getMode?.() === 'own_network' ? 'own_network' : 'safe_tunnel';
+        const safeReady = mode === 'own_network' || localProxy?.status?.().state === 'running';
+        if (!safeReady) return;
+        if (workbenchAccounts.isQuotaRefreshInFlight?.()) return;
+        const intervalMs = mins * 60_000;
+        const winRef = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+        const isBackground = !winRef || winRef.isMinimized?.() || !winRef.isVisible?.() || !winRef.isFocused?.();
+        const dueThresholdMs = isBackground ? intervalMs : (intervalMs + 15_000);
+        const lastAt = Number(workbenchAccounts.getLastQuotaRefreshAt?.()) || 0;
+        if (lastAt > 0 && (Date.now() - lastAt) < dueThresholdMs) return;
+        const target = workbenchAccounts.getAutoRefreshTarget?.();
+        if (!target?.appId || !target?.accountId) return;
+        await workbenchAccounts.refreshQuota({ appId: target.appId, accountId: target.accountId });
+        if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
+          mainWindow.webContents.send('noya:accounts-updated', { appId: target.appId, accountId: target.accountId });
+        }
+      } catch {}
+    }, 30_000);
+    autoRefreshWatchdogTimer.unref?.();
     localUsageScanner = createLocalUsageScanner();
     wakeupScheduler = createWakeupScheduler({
       filePath: path.join(app.getPath('userData'), 'dingtu-wakeup-tasks-v1.bin'),
@@ -407,6 +479,8 @@ async function createWindow() {
       pickDirectory,
       telemetry: telemetrySyncer,
       processRestarter,
+      hostNetworkTopology,
+      composerCapsule,
       portalBaseUrl: baseUrl,
       production: app.isPackaged || process.env.NODE_ENV === 'production',
       openExternalUrl: url => shell.openExternal(url),
@@ -495,8 +569,10 @@ app.on('before-quit', event => {
   }
   const finishQuitCleanup = () => {
     releaseInstanceFileLock();
+    if (autoRefreshWatchdogTimer) { clearInterval(autoRefreshWatchdogTimer); autoRefreshWatchdogTimer = null; }
     try { telemetrySyncer?.dispose?.(); } catch {}
     try { wakeupScheduler?.dispose?.(); } catch {}
+    try { void composerCapsule?.dispose?.(); } catch {}
     try { oauthFlowManager?.dispose?.(); } catch {}
     try { externalOAuthBrowser?.dispose?.(); } catch {}
     try { proxyController?.stop(); } catch {}
@@ -518,8 +594,10 @@ app.on('before-quit', event => {
   quitCleanupInProgress = true;
   // Stop background timers/browsers immediately and send a bounded <=800ms stopped heartbeat
   // without revoking the persisted device login session.
+  if (autoRefreshWatchdogTimer) { clearInterval(autoRefreshWatchdogTimer); autoRefreshWatchdogTimer = null; }
   try { telemetrySyncer?.dispose?.(); } catch {}
   try { wakeupScheduler?.dispose?.(); } catch {}
+  try { void composerCapsule?.dispose?.(); } catch {}
   try { oauthFlowManager?.dispose?.(); } catch {}
   try { externalOAuthBrowser?.dispose?.(); } catch {}
   try { isolatedBrowser?.closeAll(); } catch {}

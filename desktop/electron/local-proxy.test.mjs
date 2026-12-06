@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  computeUpstreamFingerprint,
   createLocalProxySupervisor,
   validateLaunchOptions,
   validateTunnelConfig,
@@ -367,4 +368,18 @@ test('v1.30 reloadConfig reuses running single-process upstream in-place when id
   assert.equal(rotated.reused, false);
   assert.equal(spawned.length, 2);
   supervisor.stop();
+});
+
+test('R1 computeUpstreamFingerprint changes when route.default_interface changes so renewal swaps backend to new physical NIC', () => {
+  const base = {
+    outbounds: [{ type: 'vless', tag: 'noya-device', server: '203.0.113.10', server_port: 28443, uuid: '11111111-1111-4111-8111-111111111111' }],
+    route: { default_interface: '以太网', final: 'noya-device' },
+  };
+  const fpEth = computeUpstreamFingerprint(base);
+  const fpEthSame = computeUpstreamFingerprint(structuredClone(base));
+  const fpWlan = computeUpstreamFingerprint({ ...base, route: { default_interface: 'WLAN', final: 'noya-device' } });
+  const fpUnbound = computeUpstreamFingerprint({ ...base, route: { final: 'noya-device' } });
+  assert.equal(fpEth, fpEthSame);
+  assert.notEqual(fpEth, fpWlan);
+  assert.notEqual(fpEth, fpUnbound);
 });

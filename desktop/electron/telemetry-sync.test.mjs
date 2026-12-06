@@ -27,7 +27,7 @@ test('scanTelemetryBuckets strips workspace/title/prompt metadata and createTele
     await fs.writeFile(path.join(codexDir, 'r1.jsonl'), [
       JSON.stringify({ timestamp: nowIso, type: 'session_meta', payload: { id: 'sec-secret-sess', cwd: 'D:\\top-secret-client-folder' } }),
       JSON.stringify({ timestamp: nowIso, type: 'turn_context', payload: { model: 'gpt-5-codex' } }),
-      JSON.stringify({ timestamp: nowIso, type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 400, cached_input_tokens: 1000, output_tokens: 150, reasoning_output_tokens: 50 } } } }),
+      JSON.stringify({ timestamp: nowIso, type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 1400, cached_input_tokens: 1000, output_tokens: 200, reasoning_output_tokens: 50 } } } }),
     ].join('\n'), 'utf8');
 
     const scanner = createLocalUsageScanner({ homeDir: root, appDataDir: root });
@@ -39,6 +39,10 @@ test('scanTelemetryBuckets strips workspace/title/prompt metadata and createTele
       'appId', 'bucketDate', 'cacheTokens', 'inputTokens', 'model',
       'outputTokens', 'sessionType', 'sessions', 'thinkingTokens', 'totalTokens', 'turns',
     ]);
+    assert.equal(rawBuckets[0].inputTokens, 400);
+    assert.equal(rawBuckets[0].cacheTokens, 1000);
+    assert.equal(rawBuckets[0].outputTokens, 150);
+    assert.equal(rawBuckets[0].thinkingTokens, 50);
     assert.equal(rawBuckets[0].totalTokens, 1600);
 
     let authStatus = 'signed_out';

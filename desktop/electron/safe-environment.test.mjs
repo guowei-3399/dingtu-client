@@ -152,3 +152,22 @@ test('createStableAccountScopeStore keeps stable customerId:userId across device
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('buildSafeLaunchAugmentation injects lowercase http_proxy/https_proxy and strips ALL_PROXY for antigravity-cli only', () => {
+  const agCliAug = buildSafeLaunchAugmentation({ mode: 'safe_tunnel', adapter: 'env-launch', appId: 'antigravity-cli' });
+  assert.equal(agCliAug.envPatch.HTTP_PROXY, 'http://127.0.0.1:17899');
+  assert.equal(agCliAug.envPatch.http_proxy, 'http://127.0.0.1:17899');
+  assert.equal(agCliAug.envPatch.HTTPS_PROXY, 'http://127.0.0.1:17899');
+  assert.equal(agCliAug.envPatch.https_proxy, 'http://127.0.0.1:17899');
+  assert.equal(agCliAug.envPatch.ALL_PROXY, undefined);
+  assert.ok(agCliAug.stripEnvKeys.includes('ALL_PROXY'));
+
+  const codexAug = buildSafeLaunchAugmentation({ mode: 'safe_tunnel', adapter: 'env-launch', appId: 'codex-cli' });
+  assert.equal(codexAug.envPatch.http_proxy, 'http://127.0.0.1:17899');
+  assert.equal(codexAug.envPatch.ALL_PROXY, 'socks5h://127.0.0.1:17899');
+
+  const ownNetAug = buildSafeLaunchAugmentation({ mode: 'own_network', adapter: 'env-launch', appId: 'antigravity-cli' });
+  assert.ok(ownNetAug.stripEnvKeys.includes('http_proxy'));
+  assert.ok(ownNetAug.stripEnvKeys.includes('https_proxy'));
+  assert.ok(ownNetAug.stripEnvKeys.includes('ALL_PROXY'));
+});

@@ -1,3 +1,4 @@
+import { execFileSync as defaultExecFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -8,7 +9,136 @@ import {
   readAntigravityActiveHints,
   readAntigravityCredential,
 } from './antigravity-credential-helper.mjs';
-import { normalizeCloudCodeQuotas } from './oauth-account-flow.mjs';
+import { normalizeCloudCodeModelQuotas, normalizeCloudCodeQuotas } from './oauth-account-flow.mjs';
+
+export const CLAUDE_CODE_KEYCHAIN_SERVICE = 'Claude Code-credentials';
+const MAC_SECURITY_BINARY = '/usr/bin/security';
+
+const isMacPlatform = value => value === 'darwin' || value === 'macos';
+
+function sanitizeKeychainIdentifier(value, maxLen = 128) {
+  if (typeof value !== 'string') return '';
+  const clean = value.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, maxLen);
+  return clean;
+}
+
+function defaultMacKeychainAccount() {
+  try {
+    const info = os.userInfo();
+    if (info && typeof info.username === 'string' && info.username.trim()) {
+      return sanitizeKeychainIdentifier(info.username, 128) || 'claude-code';
+    }
+  } catch {}
+  return sanitizeKeychainIdentifier(process.env.USER || '', 128) || 'claude-code';
+}
+
+/**
+ * Decodes macOS `security find-generic-password -w` output, handling both plain UTF-8
+ * strings and hex-encoded blobs (emitted by Apple's `security` when values contain newlines).
+ */
+export function parseMacKeychainSecret(rawStdout) {
+  if (typeof rawStdout !== 'string') return null;
+  const trimmed = rawStdout.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) return trimmed;
+  if (trimmed.length >= 4 && trimmed.length % 2 === 0 && /^[0-9a-fA-F]+$/.test(trimmed)) {
+    try {
+      const decoded = Buffer.from(trimmed, 'hex').toString('utf8').trim();
+      if (decoded.startsWith('{') || decoded.startsWith('[')) return decoded;
+    } catch {}
+  }
+  return trimmed;
+}
+
+export function readMacKeychainPassword({
+  service,
+  account = null,
+  execMacKeychain = null,
+} = {}) {
+  const safeService = sanitizeKeychainIdentifier(service, 128);
+  const safeAccount = account ? sanitizeKeychainIdentifier(account, 128) : '';
+  if (!safeService) return null;
+  const runner = typeof execMacKeychain === 'function' ? execMacKeychain : defaultExecFileSync;
+  const args = ['find-generic-password', '-s', safeService];
+  if (safeAccount) args.push('-a', safeAccount);
+  args.push('-w');
+  try {
+    const out = runner(MAC_SECURITY_BINARY, args, {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 3000,
+      shell: false,
+    });
+    return parseMacKeychainSecret(typeof out === 'string' ? out : Buffer.from(out || '').toString('utf8'));
+  } catch {
+    return null;
+  }
+}
+
+export function writeMacKeychainPassword({
+  service,
+  account = null,
+  secret,
+  execMacKeychain = null,
+} = {}) {
+  const safeService = sanitizeKeychainIdentifier(service, 128);
+  const safeAccount = sanitizeKeychainIdentifier(account || defaultMacKeychainAccount(), 128);
+  if (!safeService || !safeAccount || typeof secret !== 'string' || !secret.trim()) {
+    return false;
+  }
+  const runner = typeof execMacKeychain === 'function' ? execMacKeychain : defaultExecFileSync;
+  // Use single-line compact payload and strict argv array (shell: false) to prevent injection and hex wrapping.
+  const args = ['add-generic-password', '-U', '-s', safeService, '-a', safeAccount, '-w', secret];
+  try {
+    runner(MAC_SECURITY_BINARY, args, {
+      encoding: 'utf8',
+      stdio: ['ignore', 'ignore', 'ignore'],
+      timeout: 3000,
+      shell: false,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function readClaudeCodeKeychainCredentials({
+  platform = process.platform,
+  account = null,
+  execMacKeychain = null,
+} = {}) {
+  if (!isMacPlatform(platform)) return null;
+  const raw = readMacKeychainPassword({
+    service: CLAUDE_CODE_KEYCHAIN_SERVICE,
+    account,
+    execMacKeychain,
+  });
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    return { parsed, raw };
+  } catch {
+    return null;
+  }
+}
+
+export function writeClaudeCodeKeychainCredentials({
+  platform = process.platform,
+  payloadObj,
+  account = null,
+  execMacKeychain = null,
+} = {}) {
+  if (!isMacPlatform(platform)) return false;
+  if (!payloadObj || typeof payloadObj !== 'object' || Array.isArray(payloadObj)) return false;
+  const serialized = JSON.stringify(payloadObj);
+  return writeMacKeychainPassword({
+    service: CLAUDE_CODE_KEYCHAIN_SERVICE,
+    account,
+    secret: serialized,
+    execMacKeychain,
+  });
+}
 
 const requireFromHere = createRequire(import.meta.url);
 
@@ -186,6 +316,26 @@ export function normalizeCockpitQuotas(quotaObj, nowMs = Date.now()) {
   return normalizeCloudCodeQuotas(modelsMap, refNowMs).slice(0, 6);
 }
 
+export function normalizeCockpitModelQuotas(quotaObj, nowMs = Date.now()) {
+  if (!quotaObj || typeof quotaObj !== 'object' || !Array.isArray(quotaObj.models)) return [];
+  const lastUpdatedIso = epochToIso(quotaObj.quota_summary_updated_at || quotaObj.last_updated);
+  const lastUpdatedMs = lastUpdatedIso ? Date.parse(lastUpdatedIso) : NaN;
+  const refNowMs = Number.isFinite(lastUpdatedMs) ? Math.min(nowMs, lastUpdatedMs) : nowMs;
+  const modelsMap = buildModelsMapForCloudCode(quotaObj.models, refNowMs);
+  return normalizeCloudCodeModelQuotas(modelsMap, refNowMs);
+}
+
+export function normalizeStudioModelQuotas(snapObj, nowMs = Date.now()) {
+  if (!snapObj || typeof snapObj !== 'object') return [];
+  const fetchedIso = epochToIso(snapObj.fetchedAt);
+  const fetchedMs = fetchedIso ? Date.parse(fetchedIso) : NaN;
+  if (Number.isFinite(fetchedMs) && nowMs - fetchedMs > 7 * 86400_000) return [];
+  if (!Array.isArray(snapObj.models) || snapObj.models.length === 0) return [];
+  const refNowMs = Number.isFinite(fetchedMs) ? Math.min(nowMs, fetchedMs) : nowMs;
+  const modelsMap = buildModelsMapForCloudCode(snapObj.models, refNowMs);
+  return normalizeCloudCodeModelQuotas(modelsMap, refNowMs);
+}
+
 /**
  * Normalizes Antigravity Studio cached snapshot quotas (including authoritative groups[].buckets[] 5h + weekly windows).
  */
@@ -204,7 +354,7 @@ export function normalizeStudioQuotas(snapObj, nowMs = Date.now()) {
     // When authoritative groups[].buckets[] exist, remove Gemini/Claude model guesses so exact 5h + Weekly group buckets win cleanly.
     for (const key of Object.keys(modelsMap)) {
       const low = `${key} ${modelsMap[key]?.displayName || ''}`.toLowerCase();
-      if ((low.includes('gemini') || low.includes('claude')) && !low.includes('argon')) {
+      if ((low.includes('gemini') || low.includes('claude')) && !low.includes('argon') && !low.includes('carbon')) {
         delete modelsMap[key];
       }
     }
@@ -521,6 +671,7 @@ function scanAntigravityStudio({ platform, homeDir, appDataDir, nowMs }) {
         idToken,
         tokenExpiry,
         quotas,
+        modelQuotas: [],
         credits: [],
         tags: sanitizeTags(acc.tags),
         note: cleanText(acc.custom_note || '', 240),
@@ -583,6 +734,7 @@ function scanAntigravityTools({ homeDir, nowMs }) {
       tokenExpiry,
       projectId: typeof obj.token?.project_id === 'string' ? obj.token.project_id : (typeof obj.quota?.project_id === 'string' ? obj.quota.project_id : null),
       quotas,
+      modelQuotas: [],
       credits: Array.isArray(obj.quota?.credits)
         ? obj.quota.credits.filter(c => c?.creditType || c?.type).map(c => ({ type: String(c.creditType || c.type), amount: String(c.creditAmount ?? c.amount ?? '') }))
         : [],
@@ -722,6 +874,7 @@ function scanCockpitDirs({ homeDir, nowMs }) {
             tokenExpiry,
             projectId: typeof obj.quota?.project_id === 'string' ? obj.quota.project_id : null,
             quotas,
+            modelQuotas: [],
             credits,
             tags: sanitizeTags(obj.tags),
             note: cleanText(obj.note || obj.notes || '', 240),
@@ -1050,6 +1203,9 @@ function mergeTwoCandidates(a, b) {
   const mergedQuotas = Array.isArray(primary.quotas) && primary.quotas.length
     ? primary.quotas
     : (Array.isArray(secondary.quotas) ? secondary.quotas : []);
+  const mergedModelQuotas = Array.isArray(primary.modelQuotas) && primary.modelQuotas.length
+    ? primary.modelQuotas
+    : (Array.isArray(secondary.modelQuotas) ? secondary.modelQuotas : []);
 
   const mergedRefresh = primary.refreshToken || secondary.refreshToken || null;
   const mergedAccess = (primary.priority >= secondary.priority && primary.oauthToken)
@@ -1070,8 +1226,9 @@ function mergeTwoCandidates(a, b) {
     tokenExpiry: mergedExpiry,
     projectId: primary.projectId || secondary.projectId || null,
     quotas: mergedQuotas,
+    modelQuotas: mergedModelQuotas,
     credits: Array.isArray(primary.credits) && primary.credits.length ? primary.credits : (secondary.credits || []),
-    quotaState: mergedQuotas.length ? 'synced' : (primary.quotaState || secondary.quotaState || 'local_detected'),
+    quotaState: (mergedQuotas.length || mergedModelQuotas.length) ? 'synced' : (primary.quotaState || secondary.quotaState || 'local_detected'),
     tags: [...new Set([...(primary.tags || []), ...(secondary.tags || [])])].slice(0, 10),
     note: primary.note || secondary.note || '',
     snapshot: primary.snapshot || secondary.snapshot || null,
@@ -1123,6 +1280,90 @@ function deduplicateCandidates(candidates) {
   return deduped.map(({ _activeRank, ...rest }) => rest);
 }
 
+function scanClaudeCodeNative({ platform, homeDir, execMacKeychain = null }) {
+  const cfgPath = path.join(homeDir, '.claude.json');
+  const credsPath = path.join(homeDir, '.claude', '.credentials.json');
+  let oauthAccount = null;
+  let email = null;
+  let plan = null;
+
+  const cfg = readJsonSafe(cfgPath);
+  if (cfg?.oauthAccount && typeof cfg.oauthAccount === 'object') {
+    oauthAccount = cfg.oauthAccount;
+    email = cleanEmail(cfg.oauthAccount.emailAddress);
+    plan = cleanText(cfg.oauthAccount.organizationRole || cfg.oauthAccount.billingType || '', 48) || null;
+  }
+
+  let credsObj = null;
+  let credsRawBuf = null;
+  let fromKeychain = false;
+  if (isMacPlatform(platform)) {
+    const kc = readClaudeCodeKeychainCredentials({ platform, execMacKeychain });
+    if (kc?.parsed) {
+      credsObj = kc.parsed;
+      credsRawBuf = Buffer.from(kc.raw, 'utf8');
+      fromKeychain = true;
+    }
+  }
+  if (!credsObj && existsSync(credsPath)) {
+    try {
+      const rawBuf = readFileSync(credsPath);
+      const parsed = JSON.parse(rawBuf.toString('utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        credsObj = parsed;
+        credsRawBuf = rawBuf;
+      }
+    } catch {}
+  }
+
+  const claudeAiOauth = credsObj?.claudeAiOauth && typeof credsObj.claudeAiOauth === 'object'
+    ? credsObj.claudeAiOauth
+    : null;
+  const oauthToken = typeof claudeAiOauth?.accessToken === 'string' && claudeAiOauth.accessToken.trim()
+    ? claudeAiOauth.accessToken.trim()
+    : null;
+  const refreshToken = typeof claudeAiOauth?.refreshToken === 'string' && claudeAiOauth.refreshToken.trim()
+    ? claudeAiOauth.refreshToken.trim()
+    : null;
+  const tokenExpiry = epochToIso(claudeAiOauth?.expiresAt);
+  if (!email && claudeAiOauth?.email) email = cleanEmail(claudeAiOauth.email);
+  if (!plan && claudeAiOauth?.subscriptionType) {
+    plan = cleanText(claudeAiOauth.subscriptionType, 48) || null;
+  }
+  if (!email && !oauthToken && !refreshToken) return [];
+
+  return [{
+    appId: 'claude-code',
+    email,
+    label: email || 'Claude Code 本机账号',
+    plan,
+    source: 'local-import',
+    quotaState: (oauthToken || refreshToken) ? 'local_detected' : 'session_only',
+    oauthToken,
+    refreshToken,
+    idToken: null,
+    tokenExpiry,
+    quotas: [],
+    credits: [],
+    tags: [],
+    note: '',
+    extraMeta: {
+      ...(oauthAccount ? { claudeOauthAccount: oauthAccount } : {}),
+      ...(fromKeychain ? { credentialStorage: 'macos-keychain' } : {}),
+    },
+    snapshot: {
+      kind: 'claude-code-dual',
+      targetPath: credsPath,
+      payloadBase64: credsRawBuf ? credsRawBuf.toString('base64') : null,
+      claudeAiOauth,
+      oauthAccount,
+      ...(fromKeychain ? { keychainBacked: true } : {}),
+    },
+    isActiveHint: true,
+    priority: 95,
+  }];
+}
+
 /**
  * Discovers and deduplicates saved local accounts across native apps, Antigravity Studio,
  * Antigravity Tools, Cockpit Tools, Codex Switcher, and CC-Switch (OAuth/official only).
@@ -1136,6 +1377,7 @@ export async function discoverLocalAccounts({
   extraCcSwitchDirs = [],
   scanPortableDrives = true,
   execWindowsCred = null,
+  execMacKeychain = null,
   now = Date.now,
 } = {}) {
   const nowMs = typeof now === 'function' ? now() : (Number(now) || Date.now());
@@ -1161,6 +1403,10 @@ export async function discoverLocalAccounts({
 
   if (want('codex') || want('codex-desktop')) {
     rawCandidates.push(...scanCodexNativeAndSwitcher({ homeDir }));
+  }
+
+  if (want('claude-code')) {
+    rawCandidates.push(...scanClaudeCodeNative({ platform, homeDir, execMacKeychain }));
   }
 
   const ccDirs = discoverCcSwitchDirs({

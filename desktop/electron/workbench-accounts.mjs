@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,20 +9,33 @@ import {
   readAntigravityCredential,
   writeAntigravityCredential,
 } from './antigravity-credential-helper.mjs';
-import { discoverLocalAccounts } from './local-account-importers.mjs';
 import {
+  discoverLocalAccounts,
+  readClaudeCodeKeychainCredentials,
+  writeClaudeCodeKeychainCredentials,
+} from './local-account-importers.mjs';
+import {
+  VERIFY_PROFILE_KEY_PATTERN,
+  buildVerificationLaunchUrl,
+  createProxyKeepAliveAgent,
+  detectProfileGoogleWebSession,
+  extractCloudCodeValidationInfo,
   extractMetaMuseQuotas,
+  extractSafeHostname,
   fetchAntigravityQuota,
   fetchCopilotQuota,
   fetchGoogleUserInfo,
   httpRequestWithProxy,
   normalizeMetaMuseViewerId,
+  probeAntigravityValidationUrl,
   probeMetaMuseWithFetch,
   refreshAntigravityToken,
   refreshClaudeCodeToken,
   refreshCodexToken,
   refreshGeminiCliToken,
   refreshKiroToken,
+  sanitizeVerificationUrl,
+  writeProfileGoogleWebSessionState,
 } from './oauth-account-flow.mjs';
 
 const requireFromHere = createRequire(import.meta.url);
@@ -208,6 +221,104 @@ function targetEmailConflicts(candidateEmail, record) {
   return Boolean(targetEmail && cand && cand !== targetEmail);
 }
 
+function pickFiniteNumber(obj, ...keys) {
+  if (!obj || typeof obj !== 'object') return null;
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === 'number' && Number.isFinite(val)) return val;
+    if (typeof val === 'string' && val.trim()) {
+      const n = Number(val.trim());
+      if (Number.isFinite(n)) return n;
+    }
+  }
+  return null;
+}
+
+function pickBooleanValue(obj, ...keys) {
+  if (!obj || typeof obj !== 'object') return null;
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === 'boolean') return val;
+    if (typeof val === 'string') {
+      const norm = val.trim().toLowerCase();
+      if (norm === 'true') return true;
+      if (norm === 'false') return false;
+    }
+  }
+  return null;
+}
+
+function normalizeFlexibleResetIso(rawVal, resetAfterSeconds = null, nowMs = Date.now()) {
+  if (typeof rawVal === 'number' && Number.isFinite(rawVal) && rawVal > 0) {
+    const ms = rawVal > 10_000_000_000 ? rawVal : rawVal * 1000;
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  }
+  if (typeof rawVal === 'string' && rawVal.trim()) {
+    const trimmed = rawVal.trim();
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      return normalizeFlexibleResetIso(Number(trimmed), null, nowMs);
+    }
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) ? new Date(parsed).toISOString() : trimmed;
+  }
+  if (typeof resetAfterSeconds === 'number' && Number.isFinite(resetAfterSeconds) && resetAfterSeconds >= 0) {
+    return new Date(nowMs + resetAfterSeconds * 1000).toISOString();
+  }
+  return null;
+}
+
+function formatCompactCreditNumber(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '0';
+  const rounded = Math.round(value * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
+function extractCodexAccountIdFallback(record, accessToken = null) {
+  if (record?.extraMeta?.accountId) return record.extraMeta.accountId;
+  for (const tok of [accessToken, record?.oauthToken, record?.idToken]) {
+    const payload = decodeJwtPayload(tok);
+    const authMeta = payload?.['https://api.openai.com/auth'];
+    const candidate = cleanText(
+      authMeta?.chatgpt_account_id
+      || authMeta?.account_id
+      || payload?.chatgpt_account_id
+      || '',
+      96,
+    );
+    if (candidate) return candidate;
+  }
+  return null;
+}
+
+function normalizeCodexAdditionalLimitLabel(limitName, meteredFeature) {
+  const fallback = String(limitName || meteredFeature || '').trim();
+  if (!fallback) return '';
+  return fallback
+    .replace(/^gpt[-\s]*/i, 'GPT ')
+    .replace(/[-_]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/\bcodex\b/gi, 'Codex')
+    .replace(/\bspark\b/gi, 'Spark')
+    .trim();
+}
+
+function normalizeCodexCreditsRecord(data) {
+  const credits = data?.credits && typeof data.credits === 'object' ? data.credits : null;
+  if (!credits) return null;
+  if (pickBooleanValue(credits, 'unlimited') === true) {
+    return [{ type: 'CODEX_CREDITS', amount: 'UNLIMITED' }];
+  }
+  const balanceNum = pickFiniteNumber(credits, 'balance', 'remaining');
+  if (balanceNum !== null) {
+    return [{ type: 'CODEX_CREDITS', amount: String(balanceNum) }];
+  }
+  if (typeof credits.balance === 'string' && credits.balance.trim()) {
+    return [{ type: 'CODEX_CREDITS', amount: cleanText(credits.balance, 32) }];
+  }
+  return null;
+}
+
 function extractWhamWindowQuotas(data, nowMs) {
   if (!data || typeof data !== 'object') return [];
   const rateLimit = data.rate_limit || {};
@@ -216,14 +327,14 @@ function extractWhamWindowQuotas(data, nowMs) {
 
   for (const [slotKey, defaultKind] of [['primary_window', '5h'], ['secondary_window', 'weekly']]) {
     const win = rateLimit[slotKey];
-    if (!win || typeof win.used_percent !== 'number') continue;
-    const kind = Number.isFinite(win.limit_window_seconds)
-      ? (win.limit_window_seconds >= 86400 ? 'weekly' : '5h')
+    const usedPercent = pickFiniteNumber(win, 'used_percent');
+    if (!win || usedPercent === null) continue;
+    const limitSecs = pickFiniteNumber(win, 'limit_window_seconds');
+    const kind = limitSecs !== null
+      ? (limitSecs >= 86400 ? 'weekly' : '5h')
       : defaultKind;
-    const pct = clampPct(100 - win.used_percent);
-    let resetAt = null;
-    if (Number.isFinite(win.reset_at)) resetAt = new Date(win.reset_at * 1000).toISOString();
-    else if (Number.isFinite(win.reset_after_seconds)) resetAt = new Date(nowMs + win.reset_after_seconds * 1000).toISOString();
+    const pct = clampPct(100 - usedPercent);
+    const resetAt = normalizeFlexibleResetIso(win.reset_at, pickFiniteNumber(win, 'reset_after_seconds'), nowMs);
     if (kind === '5h' && !fiveHourEntry) {
       fiveHourEntry = {
         id: 'primary_window',
@@ -267,10 +378,12 @@ function extractWhamWindowQuotas(data, nowMs) {
     });
   }
 
-  const reviewWin = data.code_review_rate_limit?.primary_window;
-  if (reviewWin && typeof reviewWin.used_percent === 'number') {
-    const pct = clampPct(100 - reviewWin.used_percent);
-    const resetAt = Number.isFinite(reviewWin.reset_at) ? new Date(reviewWin.reset_at * 1000).toISOString() : null;
+  // Cockpit parity: code_review_rate_limit falls back to secondary_window and supports reset_after_seconds.
+  const reviewWin = data.code_review_rate_limit?.primary_window || data.code_review_rate_limit?.secondary_window || null;
+  const reviewUsed = pickFiniteNumber(reviewWin, 'used_percent');
+  if (reviewWin && reviewUsed !== null) {
+    const pct = clampPct(100 - reviewUsed);
+    const resetAt = normalizeFlexibleResetIso(reviewWin.reset_at, pickFiniteNumber(reviewWin, 'reset_after_seconds'), nowMs);
     quotas.push({
       id: 'code_review',
       label: '代码审查',
@@ -280,27 +393,153 @@ function extractWhamWindowQuotas(data, nowMs) {
       tone: toneForPct(pct),
     });
   }
+
+  // Cockpit parity: additional_rate_limits[] (e.g. GPT-5.3-Codex-Spark model-specific 5h/weekly windows).
+  if (Array.isArray(data.additional_rate_limits)) {
+    const seenAdditional = new Set();
+    let additionalCount = 0;
+    for (let idx = 0; idx < data.additional_rate_limits.length && additionalCount < 4; idx += 1) {
+      const entry = data.additional_rate_limits[idx];
+      const rl = entry?.rate_limit && typeof entry.rate_limit === 'object' ? entry.rate_limit : null;
+      if (!entry || !rl) continue;
+      const baseLabel = normalizeCodexAdditionalLimitLabel(entry.limit_name, entry.metered_feature) || '附加限额';
+      for (const [slotKey, windowKind, fallbackTag] of [['primary_window', 'primary', '5h'], ['secondary_window', 'secondary', '周']]) {
+        if (additionalCount >= 4) break;
+        const win = rl[slotKey];
+        const usedPercent = pickFiniteNumber(win, 'used_percent');
+        if (!win || usedPercent === null) continue;
+        const limitSecs = pickFiniteNumber(win, 'limit_window_seconds');
+        const winTag = limitSecs !== null ? (limitSecs >= 86400 ? '周' : '5h') : fallbackTag;
+        const dedupKey = `${baseLabel.toLowerCase()}::${winTag}`;
+        if (seenAdditional.has(dedupKey)) continue;
+        seenAdditional.add(dedupKey);
+        const pct = clampPct(100 - usedPercent);
+        const resetAt = normalizeFlexibleResetIso(win.reset_at, pickFiniteNumber(win, 'reset_after_seconds'), nowMs);
+        quotas.push({
+          id: `additional:${idx}:${windowKind}`,
+          label: cleanText(`${baseLabel} · ${winTag}`, 36),
+          remainingPct: pct,
+          usedText: `${pct}% 剩余`,
+          resetAt,
+          tone: toneForPct(pct),
+        });
+        additionalCount += 1;
+      }
+    }
+  }
+
+  // Cockpit parity: spend_control.individual_limit monthly credit budget.
+  const indivLimit = data.spend_control?.individual_limit;
+  if (indivLimit && typeof indivLimit === 'object') {
+    const total = pickFiniteNumber(indivLimit, 'limit');
+    const used = pickFiniteNumber(indivLimit, 'used');
+    const remaining = pickFiniteNumber(indivLimit, 'remaining')
+      ?? (total !== null && used !== null ? Math.max(0, total - used) : null);
+    const remPctRaw = pickFiniteNumber(indivLimit, 'remaining_percent')
+      ?? (total !== null && total > 0 && remaining !== null ? (remaining / total) * 100 : null);
+    if (remPctRaw !== null) {
+      const pct = clampPct(remPctRaw);
+      const resetAt = normalizeFlexibleResetIso(indivLimit.reset_at, pickFiniteNumber(indivLimit, 'reset_after_seconds'), nowMs);
+      quotas.push({
+        id: 'codex-spend-limit',
+        label: '月度额度',
+        remainingPct: pct,
+        usedText: remaining !== null && total !== null && total > 0
+          ? `${formatCompactCreditNumber(remaining)}/${formatCompactCreditNumber(total)}`
+          : `${pct}% 剩余`,
+        resetAt,
+        tone: toneForPct(pct),
+      });
+    }
+  }
+
   return quotas;
 }
 
-function extractAnthropicWindowQuotas(data, { includeModels = true } = {}) {
+function normalizeClaudePlanLabel(rawStr) {
+  const key = String(rawStr || '').trim().toLowerCase().replace(/[-_]+/g, ' ').replace(/\s+/g, ' ');
+  if (!key) return null;
+  if (key.includes('max')) return 'MAX';
+  if (key.includes('enterprise')) return 'ENTERPRISE';
+  if (key.includes('team')) return 'TEAM';
+  if (key.includes('pro')) return 'PRO';
+  if (key.includes('free')) return 'FREE';
+  return null;
+}
+
+function extractAnthropicWindowQuotas(data, { includeModels = true, nowMs = Date.now() } = {}) {
   if (!data || typeof data !== 'object') return [];
-  const makeEntry = (key, label) => {
-    const bucket = data[key];
-    if (!bucket || typeof bucket.utilization !== 'number') return null;
-    const remainingPct = clampPct(100 - bucket.utilization);
+
+  // Cockpit parity: parse newer Anthropic `limits[]` array (skipping surface-scoped sub-limits)
+  // and merge with top-level `five_hour` / `seven_day` / `seven_day_sonnet` / `seven_day_opus`.
+  const fromLimits = { five_hour: null, seven_day: null, seven_day_opus: null, seven_day_sonnet: null };
+  if (Array.isArray(data.limits)) {
+    for (const item of data.limits) {
+      if (!item || typeof item !== 'object') continue;
+      const scope = item.scope && typeof item.scope === 'object' ? item.scope : null;
+      if (scope && scope.surface !== null && scope.surface !== undefined) continue;
+      const percent = pickFiniteNumber(item, 'percent');
+      if (percent === null || percent < 0) continue;
+      const remainingPct = clampPct(100 - percent);
+      const resetAt = normalizeFlexibleResetIso(item.resets_at, null, nowMs);
+      const kind = String(item.kind || '').trim().toLowerCase();
+      const group = String(item.group || '').trim().toLowerCase();
+      const modelObj = scope && scope.model && typeof scope.model === 'object' ? scope.model : null;
+      const hasModelScope = Boolean(modelObj || (scope && scope.model !== null && scope.model !== undefined));
+      const modelName = String(modelObj?.display_name || modelObj?.id || (typeof scope?.model === 'string' ? scope.model : '')).toLowerCase();
+      const build = (id, label) => ({
+        id,
+        label,
+        remainingPct,
+        usedText: `${remainingPct}% 剩余`,
+        resetAt,
+        tone: toneForPct(remainingPct),
+      });
+      if ((kind === 'session' || group === 'session') && !hasModelScope) {
+        if (!fromLimits.five_hour) fromLimits.five_hour = build('five_hour', '5h 限额');
+      } else if (group === 'weekly' || kind === 'weekly' || kind === 'weekly_scoped') {
+        if (modelName.includes('sonnet')) {
+          if (!fromLimits.seven_day_sonnet) fromLimits.seven_day_sonnet = build('seven_day_sonnet', 'Sonnet · 7d');
+        } else if (modelName.includes('opus')) {
+          if (!fromLimits.seven_day_opus) fromLimits.seven_day_opus = build('seven_day_opus', 'Opus · 7d');
+        } else if (!hasModelScope && kind !== 'weekly_scoped') {
+          if (!fromLimits.seven_day) fromLimits.seven_day = build('seven_day', '7d 限额');
+        }
+      }
+    }
+  }
+
+  const makeEntry = (keys, id, label) => {
+    const keyList = Array.isArray(keys) ? keys : [keys];
+    let bucket = null;
+    for (const k of keyList) {
+      if (data[k] && typeof data[k] === 'object') {
+        bucket = data[k];
+        break;
+      }
+    }
+    const util = pickFiniteNumber(bucket, 'utilization');
+    if (!bucket || util === null) return null;
+    const remainingPct = clampPct(100 - util);
     return {
-      id: key,
+      id,
       label,
       remainingPct,
       usedText: `${remainingPct}% 剩余`,
-      resetAt: typeof bucket.resets_at === 'string' ? bucket.resets_at : null,
+      resetAt: normalizeFlexibleResetIso(bucket.resets_at, null, nowMs),
       tone: toneForPct(remainingPct),
     };
   };
 
-  const fiveHour = makeEntry('five_hour', '5h 限额');
-  const sevenDay = makeEntry('seven_day', '7d 限额');
+  const topFiveHour = makeEntry('five_hour', 'five_hour', '5h 限额');
+  const topSevenDay = makeEntry('seven_day', 'seven_day', '7d 限额');
+  const fiveHour = fromLimits.five_hour
+    ? { ...fromLimits.five_hour, resetAt: fromLimits.five_hour.resetAt || topFiveHour?.resetAt || null }
+    : topFiveHour;
+  const sevenDay = fromLimits.seven_day
+    ? { ...fromLimits.seven_day, resetAt: fromLimits.seven_day.resetAt || topSevenDay?.resetAt || null }
+    : topSevenDay;
+
   const quotas = [];
   if (fiveHour || sevenDay) {
     quotas.push(fiveHour || {
@@ -341,15 +580,428 @@ function extractAnthropicWindowQuotas(data, { includeModels = true } = {}) {
     });
   }
   if (includeModels) {
-    for (const [key, label] of [['seven_day_opus', 'Opus · 7d'], ['seven_day_sonnet', 'Sonnet · 7d']]) {
-      const m = makeEntry(key, label);
-      if (m) quotas.push(m);
-    }
+    const opus = fromLimits.seven_day_opus || makeEntry('seven_day_opus', 'seven_day_opus', 'Opus · 7d');
+    const sonnet = fromLimits.seven_day_sonnet
+      || makeEntry(['seven_day_sonnet', 'seven_day_sonnet_4', 'seven_day_model'], 'seven_day_sonnet', 'Sonnet · 7d');
+    if (opus) quotas.push(opus);
+    if (sonnet) quotas.push(sonnet);
+  }
+
+  // Cockpit parity: Anthropic extra_usage (overage spend limit) when explicitly enabled.
+  const extra = data.extra_usage && typeof data.extra_usage === 'object' ? data.extra_usage : null;
+  if (extra && pickBooleanValue(extra, 'is_enabled') === true) {
+    const usedCents = pickFiniteNumber(extra, 'used_credits', 'used_cents');
+    const limitCents = pickFiniteNumber(extra, 'monthly_limit', 'limit_cents');
+    const util = pickFiniteNumber(extra, 'utilization');
+    const remainingPct = util !== null
+      ? clampPct(100 - util)
+      : (limitCents !== null && limitCents > 0 && usedCents !== null
+        ? clampPct(((limitCents - usedCents) / limitCents) * 100)
+        : null);
+    const resetAt = normalizeFlexibleResetIso(extra.resets_at, null, nowMs);
+    const usedText = usedCents !== null && limitCents !== null && limitCents > 0
+      ? `$${(usedCents / 100).toFixed(2)}/$${(limitCents / 100).toFixed(2)}`
+      : (usedCents !== null
+        ? `$${(usedCents / 100).toFixed(2)}`
+        : (remainingPct !== null ? `${remainingPct}% 剩余` : '已开启'));
+    quotas.push({
+      id: 'extra_usage',
+      label: 'Extra Usage',
+      remainingPct,
+      usedText,
+      ...(remainingPct === null ? { statusHint: '按量计费已开启' } : {}),
+      resetAt,
+      tone: toneForPct(remainingPct),
+    });
   }
   return quotas;
 }
 
-function applyQuotaFailureToRecord(record, { appLabel = '账号', status = 0, data = null, refreshErr = null, defaultMessage = '' } = {}) {
+function normalizeCursorMembershipLabel(rawType) {
+  const clean = cleanText(String(rawType || ''), 48);
+  if (!clean) return null;
+  const lower = clean.toLowerCase();
+  if (lower === 'pro_student') return 'PRO';
+  if (lower === 'pro_plus') return 'PRO+';
+  if (lower === 'unified_ultra') return 'X ULTRA';
+  if (lower === 'business' || lower === 'team') return 'TEAM';
+  return clean.toUpperCase();
+}
+
+function extractCursorQuotas(data, nowMs = Date.now()) {
+  if (!data || typeof data !== 'object') return [];
+  const quotas = [];
+  const planInfo = data.planInfo || data.plan_info || null;
+  const includedPeriodRaw = planInfo?.includedUsagePeriod ?? planInfo?.included_usage_period
+    ?? data.includedUsagePeriod ?? data.included_usage_period;
+  const periodStr = typeof includedPeriodRaw === 'string' ? includedPeriodRaw.toLowerCase() : includedPeriodRaw;
+  const isWeekly = periodStr === 'weekly' || periodStr === 'included_usage_period_weekly' || periodStr === 2 || periodStr === '2';
+  const resetAt = normalizeFlexibleResetIso(
+    isWeekly
+      ? (planInfo?.includedUsageResetsAt ?? planInfo?.included_usage_resets_at ?? data.includedUsageResetsAt ?? data.included_usage_resets_at)
+      : (data.billingCycleEnd ?? data.billing_cycle_end ?? planInfo?.billingCycleEnd ?? planInfo?.billing_cycle_end),
+    null,
+    nowMs,
+  );
+  const planObj = data.planUsage || data.plan_usage || data.individualUsage?.plan || data.individual_usage?.plan || data.plan || null;
+  if (planObj && typeof planObj === 'object') {
+    const planUsed = pickFiniteNumber(planObj, 'includedSpend', 'included_spend', 'used', 'totalSpend', 'total_spend');
+    const planLimit = pickFiniteNumber(planObj, 'limit');
+    const totalPct = pickFiniteNumber(planObj, 'totalPercentUsed', 'total_percent_used');
+    const autoPct = pickFiniteNumber(planObj, 'autoPercentUsed', 'auto_percent_used');
+    const apiPct = pickFiniteNumber(planObj, 'apiPercentUsed', 'api_percent_used');
+    const totalLabel = isWeekly ? 'Weekly Usage' : 'Total Usage';
+    if (planUsed !== null && planLimit !== null && planLimit > 0) {
+      const remainingPct = clampPct(((planLimit - planUsed) / planLimit) * 100);
+      quotas.push({
+        id: 'cursor-total',
+        label: totalLabel,
+        remainingPct,
+        usedText: `${planUsed}/${planLimit}`,
+        resetAt,
+        tone: toneForPct(remainingPct),
+      });
+    } else if (totalPct !== null) {
+      const remainingPct = clampPct(100 - totalPct);
+      quotas.push({
+        id: 'cursor-total',
+        label: totalLabel,
+        remainingPct,
+        usedText: `${remainingPct}%`,
+        resetAt,
+        tone: toneForPct(remainingPct),
+      });
+    }
+    if (autoPct !== null) {
+      const remainingPct = clampPct(100 - autoPct);
+      quotas.push({
+        id: 'cursor-auto',
+        label: 'Auto + Composer',
+        remainingPct,
+        usedText: `${remainingPct}%`,
+        resetAt,
+        tone: toneForPct(remainingPct),
+      });
+    }
+    if (apiPct !== null) {
+      const remainingPct = clampPct(100 - apiPct);
+      quotas.push({
+        id: 'cursor-api',
+        label: 'API Usage',
+        remainingPct,
+        usedText: `${remainingPct}%`,
+        resetAt,
+        tone: toneForPct(remainingPct),
+      });
+    }
+  }
+
+  // Cockpit parity: distinguish personal vs team On-Demand scope (`limitType === 'team'`),
+  // support `teamUsage.onDemand` / `spendLimitUsage`, and surface `isUnlimited` / uncapped On-Demand.
+  const indivOnDemand = data.individualUsage?.onDemand || data.individual_usage?.onDemand || null;
+  const teamOnDemand = data.teamUsage?.onDemand || data.team_usage?.onDemand || null;
+  const spendLimit = data.spendLimitUsage || data.spend_limit_usage || null;
+  const limitType = String(
+    data.limitType ?? data.limit_type ?? spendLimit?.limitType ?? spendLimit?.limit_type ?? '',
+  ).trim().toLowerCase();
+  const isTeamLimit = limitType === 'team';
+  const odUsed = isTeamLimit
+    ? (pickFiniteNumber(teamOnDemand, 'used') ?? pickFiniteNumber(spendLimit, 'pooledUsed', 'pooled_used', 'overallUsed', 'overall_used') ?? pickFiniteNumber(indivOnDemand, 'used'))
+    : (pickFiniteNumber(indivOnDemand, 'used') ?? pickFiniteNumber(spendLimit, 'individualUsed', 'individual_used', 'used', 'totalSpend', 'total_spend'));
+  const odLimit = isTeamLimit
+    ? (pickFiniteNumber(teamOnDemand, 'limit') ?? pickFiniteNumber(spendLimit, 'pooledLimit', 'pooled_limit', 'overallLimit', 'overall_limit') ?? pickFiniteNumber(indivOnDemand, 'limit'))
+    : (pickFiniteNumber(indivOnDemand, 'limit') ?? pickFiniteNumber(spendLimit, 'individualLimit', 'individual_limit', 'limit', 'pooledLimit', 'pooled_limit'));
+  const odEnabled = pickBooleanValue(data, 'onDemandEnabled', 'on_demand_enabled')
+    ?? pickBooleanValue(indivOnDemand, 'enabled');
+  const isUnlimited = pickBooleanValue(data, 'isUnlimited', 'is_unlimited') === true
+    || (odEnabled === true && !isTeamLimit && (odLimit === null || odLimit <= 0));
+  const odLabel = isTeamLimit ? 'Team On-Demand' : 'On-Demand';
+
+  if (odLimit !== null && odLimit > 0 && odUsed !== null) {
+    const remainingPct = clampPct(((odLimit - odUsed) / odLimit) * 100);
+    quotas.push({
+      id: 'cursor-ondemand',
+      label: odLabel,
+      remainingPct,
+      usedText: `$${(odUsed / 100).toFixed(2)}/$${(odLimit / 100).toFixed(2)}`,
+      resetAt,
+      tone: toneForPct(remainingPct),
+    });
+  } else if (isUnlimited) {
+    quotas.push({
+      id: 'cursor-ondemand',
+      label: odLabel,
+      remainingPct: 100,
+      usedText: '无限',
+      statusHint: odUsed !== null && odUsed > 0 ? `已用 $${(odUsed / 100).toFixed(2)} · 无上限` : '按量计费 · 无上限',
+      resetAt: null,
+      tone: 'high',
+    });
+  }
+  return quotas;
+}
+
+const WINDSURF_TEAMS_TIER_MAP = Object.freeze({
+  1: 'Teams',
+  2: 'Pro',
+  3: 'Enterprise',
+  4: 'Enterprise',
+  5: 'Enterprise',
+  7: 'Teams Ultimate',
+  8: 'Pro Ultimate',
+  9: 'Trial',
+  10: 'Enterprise',
+  11: 'Enterprise',
+  12: 'Enterprise',
+  14: 'Pro',
+});
+
+function normalizeWindsurfCredits(value) {
+  if (value === null || value === undefined || !Number.isFinite(value)) return null;
+  if (value >= 1000) return value / 100;
+  if (value >= 100 && value % 100 === 0) return value / 100;
+  return value;
+}
+
+function resolveWindsurfPlanLabel(planStatus) {
+  const planInfo = planStatus?.planInfo || planStatus?.plan_info || null;
+  const direct = planInfo?.planName || planInfo?.plan_name || planInfo?.name || planStatus?.planName || planStatus?.plan_name;
+  if (typeof direct === 'string' && direct.trim()) return cleanText(direct, 48);
+  const tierRaw = planInfo?.teamsTier ?? planInfo?.teams_tier ?? planStatus?.teamsTier ?? planStatus?.teams_tier;
+  if (typeof tierRaw === 'string' && tierRaw.trim()) return cleanText(tierRaw, 48);
+  const tierNum = typeof tierRaw === 'number' && Number.isFinite(tierRaw) ? Math.trunc(tierRaw) : null;
+  return tierNum !== null && WINDSURF_TEAMS_TIER_MAP[tierNum] ? WINDSURF_TEAMS_TIER_MAP[tierNum] : null;
+}
+
+function extractWindsurfQuotas(planStatus, nowMs = Date.now()) {
+  if (!planStatus || typeof planStatus !== 'object') return [];
+  const planInfo = planStatus.planInfo || planStatus.plan_info || {};
+  const quotas = [];
+
+  // Cockpit parity: detect Windsurf Quota billing strategy (`dailyQuotaRemainingPercent` / `weeklyQuotaRemainingPercent`).
+  const rawStrategy = planStatus.billingStrategy ?? planStatus.billing_strategy ?? planInfo.billingStrategy ?? planInfo.billing_strategy;
+  const strategyStr = typeof rawStrategy === 'string'
+    ? rawStrategy.replace(/^billing[_-]?strategy[_-]?/i, '').trim().toLowerCase()
+    : (rawStrategy === 2 ? 'quota' : rawStrategy === 1 ? 'credits' : '');
+  const dailyRemPct = pickFiniteNumber(planStatus, 'dailyQuotaRemainingPercent', 'daily_quota_remaining_percent');
+  const weeklyRemPct = pickFiniteNumber(planStatus, 'weeklyQuotaRemainingPercent', 'weekly_quota_remaining_percent');
+  const isQuotaMode = strategyStr === 'quota' || dailyRemPct !== null || weeklyRemPct !== null;
+
+  if (isQuotaMode) {
+    const hideDaily = pickBooleanValue(planInfo, 'hideDailyQuota', 'hide_daily_quota') === true;
+    const hideWeekly = pickBooleanValue(planInfo, 'hideWeeklyQuota', 'hide_weekly_quota') === true;
+    if (!hideDaily && (dailyRemPct !== null || strategyStr === 'quota')) {
+      const pct = clampPct(dailyRemPct ?? 0);
+      quotas.push({
+        id: 'windsurf-daily',
+        label: 'Daily Quota',
+        remainingPct: pct,
+        usedText: `${pct}%`,
+        resetAt: normalizeFlexibleResetIso(planStatus.dailyQuotaResetAtUnix ?? planStatus.daily_quota_reset_at_unix, null, nowMs),
+        tone: toneForPct(pct),
+      });
+    }
+    if (!hideWeekly && (weeklyRemPct !== null || strategyStr === 'quota')) {
+      const pct = clampPct(weeklyRemPct ?? 0);
+      quotas.push({
+        id: 'windsurf-weekly',
+        label: 'Weekly Quota',
+        remainingPct: pct,
+        usedText: `${pct}%`,
+        resetAt: normalizeFlexibleResetIso(planStatus.weeklyQuotaResetAtUnix ?? planStatus.weekly_quota_reset_at_unix, null, nowMs),
+        tone: toneForPct(pct),
+      });
+    }
+    const overageMicros = pickFiniteNumber(planStatus, 'overageBalanceMicros', 'overage_balance_micros');
+    if (overageMicros !== null && overageMicros > 0) {
+      quotas.push({
+        id: 'windsurf-overage',
+        label: 'Overage Balance',
+        remainingPct: 100,
+        usedText: `$${(overageMicros / 1_000_000).toFixed(2)}`,
+        statusHint: '可用超额余额',
+        resetAt: null,
+        tone: 'high',
+      });
+    }
+    if (quotas.length) return quotas;
+  }
+
+  // Credits mode with Cockpit centi-credit scaling (`normalizeWindsurfCredits`) and snake_case support.
+  const resetAt = normalizeFlexibleResetIso(
+    planStatus.planEnd ?? planStatus.plan_end ?? planStatus.currentPeriodEnd ?? planStatus.current_period_end,
+    null,
+    nowMs,
+  );
+  const monthlyPrompt = normalizeWindsurfCredits(pickFiniteNumber(planInfo, 'monthlyPromptCredits', 'monthly_prompt_credits'));
+  const availPrompt = normalizeWindsurfCredits(pickFiniteNumber(planStatus, 'availablePromptCredits', 'available_prompt_credits'));
+  const usedPrompt = normalizeWindsurfCredits(pickFiniteNumber(planStatus, 'usedPromptCredits', 'used_prompt_credits'));
+  const promptTotal = monthlyPrompt ?? availPrompt;
+  if (promptTotal !== null && promptTotal > 0) {
+    const rem = usedPrompt !== null
+      ? Math.max(0, promptTotal - usedPrompt)
+      : (availPrompt !== null && monthlyPrompt !== null && availPrompt <= monthlyPrompt ? Math.max(0, availPrompt) : Math.max(0, promptTotal));
+    const pct = clampPct((rem / promptTotal) * 100);
+    quotas.push({
+      id: 'windsurf-prompt',
+      label: 'Prompt Credits',
+      remainingPct: pct,
+      usedText: `${formatCompactCreditNumber(rem)}/${formatCompactCreditNumber(promptTotal)}`,
+      resetAt,
+      tone: toneForPct(pct),
+    });
+  }
+
+  const monthlyFlex = normalizeWindsurfCredits(pickFiniteNumber(
+    planInfo,
+    'monthlyFlexCreditPurchaseAmount',
+    'monthly_flex_credit_purchase_amount',
+    'monthlyFlowCredit',
+    'monthly_flow_credit',
+    'monthlyAddOnCredits',
+    'monthly_add_on_credits',
+  ));
+  const availFlex = normalizeWindsurfCredits(pickFiniteNumber(
+    planStatus,
+    'availableFlexCredits',
+    'available_flex_credits',
+    'flexCreditsAvailable',
+    'flex_credits_available',
+    'availableFlowCredits',
+    'available_flow_credits',
+    'availableAddOnCredits',
+    'available_add_on_credits',
+    'availableTopUpCredits',
+    'available_top_up_credits',
+  ));
+  const usedFlex = normalizeWindsurfCredits(pickFiniteNumber(
+    planStatus,
+    'usedFlexCredits',
+    'used_flex_credits',
+    'usedFlowCredits',
+    'used_flow_credits',
+    'usedAddOnCredits',
+    'used_add_on_credits',
+    'usedTopUpCredits',
+    'used_top_up_credits',
+  ));
+  let flexTotal = monthlyFlex ?? availFlex;
+  if (flexTotal !== null && availFlex !== null && flexTotal < availFlex) flexTotal = availFlex;
+  if (flexTotal !== null && flexTotal > 0 && (availFlex !== null || usedFlex !== null)) {
+    const rem = usedFlex !== null
+      ? Math.max(0, flexTotal - usedFlex)
+      : (availFlex !== null && monthlyFlex !== null && availFlex <= monthlyFlex ? Math.max(0, availFlex) : Math.max(0, availFlex ?? flexTotal));
+    const pct = clampPct((rem / flexTotal) * 100);
+    quotas.push({
+      id: 'windsurf-flex',
+      label: 'Add-on Credits',
+      remainingPct: pct,
+      usedText: `${formatCompactCreditNumber(rem)}/${formatCompactCreditNumber(flexTotal)}`,
+      resetAt,
+      tone: toneForPct(pct),
+    });
+  }
+  return quotas;
+}
+
+function extractKiroQuotas(data, nowMs = Date.now()) {
+  if (!data || typeof data !== 'object') return [];
+  const quotas = [];
+  const resetAt = normalizeFlexibleResetIso(
+    data.nextDateReset ?? data.billingCycle?.resetDate ?? data.resetAt ?? data.resetTime,
+    null,
+    nowMs,
+  );
+  const list = Array.isArray(data.usageBreakdownList)
+    ? data.usageBreakdownList
+    : (Array.isArray(data.usageBreakdowns) ? data.usageBreakdowns : []);
+
+  let bonusTotal = 0;
+  let bonusUsed = 0;
+  let bonusEarliestExpiryMs = null;
+  let overageCapTotal = 0;
+  let overageUsedTotal = 0;
+  let hasActiveOverage = false;
+
+  const accumulateBonus = rawBonus => {
+    if (!rawBonus || typeof rawBonus !== 'object') return;
+    if (String(rawBonus.status || '').toUpperCase() === 'EXPIRED') return;
+    const daysRem = pickFiniteNumber(rawBonus, 'daysRemaining', 'expiryDays', 'expireDays');
+    if (daysRem !== null && daysRem <= 0) return;
+    const expiryIso = normalizeFlexibleResetIso(rawBonus.expiresAt ?? rawBonus.freeTrialExpiry ?? rawBonus.expiryDate, null, nowMs);
+    const expiryMs = expiryIso ? Date.parse(expiryIso) : NaN;
+    if (Number.isFinite(expiryMs) && expiryMs <= nowMs) return;
+    const cap = pickFiniteNumber(rawBonus, 'usageLimitWithPrecision', 'usageLimit', 'limit', 'total', 'totalCredits');
+    const used = pickFiniteNumber(rawBonus, 'currentUsageWithPrecision', 'currentUsage', 'used', 'usedCredits') ?? 0;
+    if (cap === null || cap <= 0) return;
+    bonusTotal += cap;
+    bonusUsed += Math.max(0, Math.min(used, cap));
+    if (Number.isFinite(expiryMs) && (bonusEarliestExpiryMs === null || expiryMs < bonusEarliestExpiryMs)) {
+      bonusEarliestExpiryMs = expiryMs;
+    }
+  };
+
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const cap = pickFiniteNumber(item, 'usageLimitWithPrecision', 'usageLimit', 'limit', 'total', 'totalCredits') ?? 0;
+    const used = pickFiniteNumber(item, 'currentUsageWithPrecision', 'currentUsage', 'used', 'usedCredits') ?? 0;
+    if (cap > 0) {
+      const rem = Math.max(0, cap - used);
+      const pct = clampPct((rem / cap) * 100);
+      quotas.push({
+        id: `kiro-${String(item.resourceType || quotas.length).toLowerCase()}`,
+        label: cleanText(item.displayName || item.displayNamePlural || 'Prompt Credits', 36),
+        remainingPct: pct,
+        usedText: `${formatCompactCreditNumber(rem)}/${formatCompactCreditNumber(cap)}`,
+        resetAt,
+        tone: toneForPct(pct),
+      });
+    }
+    // Cockpit parity: aggregate active bonuses from BOTH `freeTrialInfo`/`freeTrialUsage` AND `bonuses[]`.
+    accumulateBonus(item.freeTrialUsage || item.freeTrialInfo);
+    if (Array.isArray(item.bonuses)) {
+      for (const bonus of item.bonuses) accumulateBonus(bonus);
+    }
+    const overageCap = pickFiniteNumber(item.overageInfo, 'overageCap', 'limit') ?? pickFiniteNumber(item, 'overageCap');
+    const overageUsed = pickFiniteNumber(item.overageInfo, 'currentOverages', 'currentOveragesWithPrecision', 'used')
+      ?? pickFiniteNumber(item, 'currentOveragesWithPrecision', 'currentOverages')
+      ?? 0;
+    const overageStatus = String(item.overageStatus || item.overageInfo?.overageStatus || '').toUpperCase();
+    if (overageCap !== null && overageCap > 0 && (overageStatus === 'ENABLED' || overageUsed > 0)) {
+      hasActiveOverage = true;
+      overageCapTotal += overageCap;
+      overageUsedTotal += Math.max(0, Math.min(overageUsed, overageCap));
+    }
+  }
+
+  if (bonusTotal > 0) {
+    const bonusRem = Math.max(0, bonusTotal - bonusUsed);
+    const pct = clampPct((bonusRem / bonusTotal) * 100);
+    quotas.push({
+      id: 'kiro-bonus',
+      label: 'Bonus Credits',
+      remainingPct: pct,
+      usedText: `${formatCompactCreditNumber(bonusRem)}/${formatCompactCreditNumber(bonusTotal)}`,
+      resetAt: bonusEarliestExpiryMs !== null ? new Date(bonusEarliestExpiryMs).toISOString() : resetAt,
+      tone: toneForPct(pct),
+    });
+  }
+  if (hasActiveOverage && overageCapTotal > 0) {
+    const overageRem = Math.max(0, overageCapTotal - overageUsedTotal);
+    const pct = clampPct((overageRem / overageCapTotal) * 100);
+    quotas.push({
+      id: 'kiro-overage',
+      label: 'Overage Credits',
+      remainingPct: pct,
+      usedText: `${formatCompactCreditNumber(overageRem)}/${formatCompactCreditNumber(overageCapTotal)}`,
+      resetAt,
+      tone: toneForPct(pct),
+    });
+  }
+  return quotas;
+}
+
+function applyQuotaFailureToRecord(record, { appLabel = '账号', status = 0, data = null, refreshErr = null, defaultMessage = '', onAudit = null, onFreshVerificationUrl = null } = {}) {
   const codeStatus = Number(status) || Number(refreshErr?.status) || 0;
   let errBlob = '';
   try {
@@ -363,12 +1015,48 @@ function applyQuotaFailureToRecord(record, { appLabel = '账号', status = 0, da
   }
 
   const isExplicitForbidden = refreshErr?.isForbidden !== false;
+  const validationInfo = extractCloudCodeValidationInfo(
+    data ? { data } : null,
+    refreshErr?.upstreamData ? { data: refreshErr.upstreamData, text: refreshErr?.message } : (data ? { data } : null),
+  );
+  const isValidationRequired = refreshErr?.reason === 'VALIDATION_REQUIRED'
+    || refreshErr?.validationRequired === true
+    || validationInfo.validationRequired
+    || (codeStatus === 403 && /verify your account|validation_required|account verification|complete verification/.test(errBlob));
+  if (isValidationRequired) {
+    const freshUrl = sanitizeVerificationUrl(refreshErr?.validationUrl || validationInfo.validationUrl) || null;
+    const resolvedUrl = freshUrl || sanitizeVerificationUrl(record.verificationUrl) || null;
+    record.status = 'verification_required';
+    record.quotaState = 'refresh_failed';
+    record.quotas = [];
+    record.modelQuotas = [];
+    record.verificationUrl = resolvedUrl;
+    record.lastError = `${appLabel} 账号需要完成验证（Verify）后才能继续使用，请在定途隔离浏览器中完成核验`;
+    if (freshUrl) {
+      try { onFreshVerificationUrl?.(freshUrl); } catch {}
+    }
+    try {
+      onAudit?.('account_verification_detected', {
+        stage: 'refresh_quota',
+        status: codeStatus || 403,
+        reason: 'VALIDATION_REQUIRED',
+        validationRequired: true,
+        hasVerificationUrl: Boolean(resolvedUrl),
+        ...(resolvedUrl ? { hostname: extractSafeHostname(resolvedUrl) } : {}),
+      });
+    } catch {}
+    return false;
+  }
+
   const isBannedOrDeactivated = isExplicitForbidden && (/account_deactivated|deactivated_workspace|user_not_found|account_not_found|account_suspended|account_banned|organization_disabled|user_banned|access_terminated|account_disabled|account has been disabled|account is deactivated|account.*suspended|account.*banned|account.*terminated|account.*deleted/.test(errBlob)
-    || (codeStatus === 403 && /deactivat|suspend|ban|disable|terminat|not_found|verify your account|validation_required/.test(errBlob)));
+    || (codeStatus === 403 && /deactivat|suspend|ban|disable|terminat|not_found/.test(errBlob)));
   if (isBannedOrDeactivated) {
     record.status = 'banned';
     record.quotaState = 'refresh_failed';
     record.quotas = [];
+    record.modelQuotas = [];
+    record.verificationUrl = null;
+    try { onFreshVerificationUrl?.(null); } catch {}
     record.lastError = `${appLabel} 账号已被封禁、停用或已注销（上游拒绝访问）`;
     return false;
   }
@@ -379,6 +1067,9 @@ function applyQuotaFailureToRecord(record, { appLabel = '账号', status = 0, da
     record.status = 'invalid';
     record.quotaState = 'refresh_failed';
     record.quotas = [];
+    record.modelQuotas = [];
+    record.verificationUrl = null;
+    try { onFreshVerificationUrl?.(null); } catch {}
     record.lastError = `${appLabel} 登录凭据已失效或账号已封号/注销（${codeStatus || 401}），请重新验证或移除`;
     return false;
   }
@@ -576,6 +1267,7 @@ function projectAccount(record, activeId, groups = []) {
     status: record.status || 'ready',
     quotaState: record.quotaState || 'session_only',
     credentialHint: credentialHintForRecord(record),
+    verificationUrl: record.status === 'verification_required' ? sanitizeVerificationUrl(record.verificationUrl) : null,
     lastError: record.lastError ? cleanText(String(record.lastError), 140) : null,
     quotas: Array.isArray(record.quotas) ? record.quotas.map(item => ({
       id: item.id,
@@ -586,6 +1278,14 @@ function projectAccount(record, activeId, groups = []) {
       resetAt: item.resetAt || null,
       tone: item.tone || toneForPct(clampPct(item.remainingPct)),
       ...(typeof item.summaryExhausted === 'boolean' ? { summaryExhausted: item.summaryExhausted } : {}),
+    })) : [],
+    modelQuotas: Array.isArray(record.modelQuotas) ? record.modelQuotas.map(item => ({
+      id: item.id,
+      label: item.label,
+      remainingPct: clampPct(item.remainingPct),
+      usedText: cleanText(item.usedText || '', 64),
+      resetAt: item.resetAt || null,
+      tone: item.tone || toneForPct(clampPct(item.remainingPct)),
     })) : [],
     credits: Array.isArray(record.credits) ? record.credits.map(c => ({
       type: cleanText(String(c.type || ''), 32),
@@ -656,18 +1356,50 @@ export function createWorkbenchAccountManager({
   scanPortableDrives = homeDir === os.homedir(),
   launcher = null,
   proxyUrlProvider = () => null,
+  createProxyAgentImpl = createProxyKeepAliveAgent,
   environmentModeProvider = () => 'safe_tunnel',
   webSessionProber = null,
+  openVerificationBrowser = null,
+  verifyProfileRootDir = null,
+  onAudit = null,
   execWindowsCred = null,
+  execMacKeychain = null,
   fetchImpl = globalThis.fetch,
   now = Date.now,
+  verificationUrlFreshWindowMs = 45_000,
 } = {}) {
   if (typeof filePath !== 'string' || !filePath) throw fail('ACCOUNTS_CONFIG_INVALID', '账号保险库路径无效。');
   if (!safeStorage || typeof safeStorage.encryptString !== 'function' || typeof safeStorage.decryptString !== 'function') {
     throw fail('ACCOUNTS_CONFIG_INVALID', '系统加密组件不可用。');
   }
+  const audit = (event, details) => { try { onAudit?.(event, details); } catch {} };
+
+  // In-memory freshness timestamps keyed by `${appId}:${accountId}` so freshly extracted
+  // verification URLs open immediately (0ms) without repeating cross-border network probes.
+  const verificationUrlFetchedAt = new Map();
+  const verifyFreshKey = (appId, accountId) => `${appId}:${accountId}`;
+  const markVerificationUrlFresh = (appId, accountId, url) => {
+    if (!appId || !accountId) return;
+    if (!sanitizeVerificationUrl(url)) return;
+    verificationUrlFetchedAt.set(verifyFreshKey(appId, accountId), currentMs());
+  };
+  const clearVerificationUrlFresh = (appId, accountId) => {
+    if (!appId || !accountId) return;
+    verificationUrlFetchedAt.delete(verifyFreshKey(appId, accountId));
+  };
+  const isVerificationUrlFresh = (appId, accountId, url) => {
+    const windowMs = Number(verificationUrlFreshWindowMs);
+    if (!Number.isFinite(windowMs) || windowMs <= 0) return false;
+    if (!sanitizeVerificationUrl(url)) return false;
+    const fetchedAt = verificationUrlFetchedAt.get(verifyFreshKey(appId, accountId));
+    if (!Number.isFinite(fetchedAt)) return false;
+    const ageMs = currentMs() - fetchedAt;
+    return ageMs >= 0 && ageMs < windowMs;
+  };
 
   let loaded = false;
+  let lastQuotaRefreshAt = 0;
+  let quotaRefreshInFlight = false;
   let state = {
     version: 1,
     accounts: [],
@@ -678,6 +1410,7 @@ export function createWorkbenchAccountManager({
     autoRefreshMinutes: 0,
     customDataDirs: {},
     webContainerEngine: 'electron',
+    antigravityComposerCapsule: false,
   };
 
   const currentMs = () => (typeof now === 'function' ? now() : Number(now) || Date.now());
@@ -708,6 +1441,14 @@ export function createWorkbenchAccountManager({
     state.autoRefreshMinutes = [0, 2, 5, 10, 15, 30, 60].includes(state.autoRefreshMinutes) ? state.autoRefreshMinutes : 0;
     state.customDataDirs = state.customDataDirs && typeof state.customDataDirs === 'object' ? state.customDataDirs : {};
     state.webContainerEngine = ['electron', 'chrome_app'].includes(state.webContainerEngine) ? state.webContainerEngine : 'electron';
+    state.antigravityComposerCapsule = state.antigravityComposerCapsule === true;
+  }
+
+  function sha256Trimmed(val) {
+    if (typeof val !== 'string') return null;
+    const trimmed = val.trim();
+    if (!trimmed) return null;
+    return crypto.createHash('sha256').update(trimmed).digest('hex');
   }
 
   function decodeIdTokenEmailSync(idToken) {
@@ -723,6 +1464,433 @@ export function createWorkbenchAccountManager({
     } catch {
       return null;
     }
+  }
+
+  function normalizeEmailKey(value) {
+    if (typeof value !== 'string') return null;
+    const cleaned = cleanText(value, 160).toLowerCase();
+    return cleaned && cleaned.includes('@') ? cleaned : null;
+  }
+
+  function extractDisplayEmail(record) {
+    if (!record || typeof record !== 'object') return null;
+    const direct = cleanText(record.email || '', 160);
+    if (direct && direct.includes('@')) return direct;
+    const fromJwt = decodeIdTokenEmailSync(record.idToken) || decodeIdTokenEmailSync(record.snapshot?.idToken);
+    if (fromJwt && fromJwt.includes('@')) return fromJwt;
+    return null;
+  }
+
+  function extractRecordEmail(record) {
+    return normalizeEmailKey(extractDisplayEmail(record));
+  }
+
+  function hasContradictoryIdentity(record) {
+    if (!record || typeof record !== 'object') return false;
+    const fieldEmail = normalizeEmailKey(record.email);
+    const jwtEmail = normalizeEmailKey(decodeIdTokenEmailSync(record.idToken));
+    return Boolean(fieldEmail && jwtEmail && fieldEmail !== jwtEmail);
+  }
+
+  function extractRecordViewerId(record, fallbackAppId = null) {
+    if (!record || typeof record !== 'object') return null;
+    const appId = canonicalAppId(record.appId || fallbackAppId || '');
+    if (appId !== 'metamuse') return null;
+    return normalizeMetaMuseViewerId(record.extraMeta?.viewerId ?? record.extraMeta?.viewer_id);
+  }
+
+  function extractRefreshTokenHash(record) {
+    if (!record || typeof record !== 'object') return null;
+    return sha256Trimmed(record.refreshToken || record.snapshot?.refreshToken);
+  }
+
+  function extractOAuthTokenHash(record) {
+    if (!record || typeof record !== 'object') return null;
+    return sha256Trimmed(record.oauthToken || record.snapshot?.accessToken);
+  }
+
+  function isPlaceholderAccountLabel(lbl, id = null) {
+    if (!lbl || typeof lbl !== 'string') return true;
+    const trimmed = lbl.trim();
+    if (!trimmed) return true;
+    if (id && trimmed === id) return true;
+    return trimmed === '本机已登录会话'
+      || trimmed.includes('尚未登录')
+      || trimmed.endsWith('本机账号')
+      || /已授权会话|默认安全容器|^Claude(?:\s+Web)?\s*\(|^ChatGPT\s*\(|^Meta\s*Muse\s*\(/i.test(trimmed);
+  }
+
+  function mergeTagsUnique(existingTags, incomingTags) {
+    return sanitizeTags([
+      ...(Array.isArray(existingTags) ? existingTags : []),
+      ...(Array.isArray(incomingTags) ? incomingTags : []),
+    ]);
+  }
+
+  function mergeSwitchHistory(primaryHistory, secondaryHistory) {
+    const combined = [
+      ...(Array.isArray(primaryHistory) ? primaryHistory : []),
+      ...(Array.isArray(secondaryHistory) ? secondaryHistory : []),
+    ]
+      .map(normalizeSwitchHistoryEntry)
+      .filter(Boolean);
+    const seen = new Set();
+    const unique = [];
+    for (const entry of combined) {
+      const key = `${entry.at}|${entry.action || 'switch'}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      unique.push(entry);
+    }
+    unique.sort((a, b) => (Date.parse(b.at) || 0) - (Date.parse(a.at) || 0));
+    return unique.slice(0, MAX_SWITCH_HISTORY);
+  }
+
+  function pickRicherPlan(incomingPlan, existingPlan, { hasFreshQuotas = false } = {}) {
+    const inc = cleanText(incomingPlan || '', 48) || null;
+    const cur = cleanText(existingPlan || '', 48) || null;
+    if (!inc) return cur;
+    if (!cur) return inc;
+    if (inc.toUpperCase() === 'FREE' && cur.toUpperCase() !== 'FREE' && !hasFreshQuotas) return cur;
+    return inc;
+  }
+
+  function pickLaterIso(a, b) {
+    if (!a) return b || null;
+    if (!b) return a || null;
+    const ta = Date.parse(a) || 0;
+    const tb = Date.parse(b) || 0;
+    return tb > ta ? b : a;
+  }
+
+  function pickEarlierIso(a, b) {
+    if (!a) return b || null;
+    if (!b) return a || null;
+    const ta = Date.parse(a) || 0;
+    const tb = Date.parse(b) || 0;
+    if (ta && tb) return tb < ta ? b : a;
+    return a || b;
+  }
+
+  // Unified same-app canonical identity matcher used across OAuth, importToken, importJson,
+  // manual add, and importLocal. Never matches across different appIds.
+  function findCanonicalAccountMatch(appId, candidate, { explicitAlias = null, allowExplicitOverwrite = false } = {}) {
+    const normalizedApp = canonicalAppId(appId);
+    const candEmail = extractRecordEmail(candidate);
+    const candViewerId = extractRecordViewerId(candidate, normalizedApp);
+    const candRtHash = extractRefreshTokenHash(candidate);
+    const candAtHash = extractOAuthTokenHash(candidate);
+
+    const sameAppIndices = [];
+    for (let i = 0; i < state.accounts.length; i += 1) {
+      if (state.accounts[i]?.appId === normalizedApp) sameAppIndices.push(i);
+    }
+    if (!sameAppIndices.length) return null;
+
+    // (a) Same normalized email within the same appId (never match poisoned/contradictory slots by identity)
+    if (candEmail) {
+      for (const idx of sameAppIndices) {
+        const item = state.accounts[idx];
+        if (hasContradictoryIdentity(item)) continue;
+        const itemEmail = extractRecordEmail(item);
+        if (itemEmail && itemEmail === candEmail) {
+          return { index: idx, record: item, matchedBy: 'email' };
+        }
+      }
+    }
+
+    // (b) Same normalized Meta Muse viewerId within metamuse
+    if (candViewerId) {
+      for (const idx of sameAppIndices) {
+        const item = state.accounts[idx];
+        if (hasContradictoryIdentity(item)) continue;
+        const itemViewerId = extractRecordViewerId(item, normalizedApp);
+        if (itemViewerId && itemViewerId === candViewerId) {
+          return { index: idx, record: item, matchedBy: 'viewer_id' };
+        }
+      }
+    }
+
+    // (c) Same refreshToken SHA-256 or oauthToken SHA-256 within same appId (only when no email conflict)
+    if (candRtHash) {
+      for (const idx of sameAppIndices) {
+        const item = state.accounts[idx];
+        if (hasContradictoryIdentity(item)) continue;
+        const itemRtHash = extractRefreshTokenHash(item);
+        if (!itemRtHash || itemRtHash !== candRtHash) continue;
+        const itemEmail = extractRecordEmail(item);
+        if (candEmail && itemEmail && itemEmail !== candEmail) continue;
+        return { index: idx, record: item, matchedBy: 'refresh_token' };
+      }
+    }
+    if (candAtHash) {
+      for (const idx of sameAppIndices) {
+        const item = state.accounts[idx];
+        if (hasContradictoryIdentity(item)) continue;
+        const itemAtHash = extractOAuthTokenHash(item);
+        if (!itemAtHash || itemAtHash !== candAtHash) continue;
+        const itemEmail = extractRecordEmail(item);
+        if (candEmail && itemEmail && itemEmail !== candEmail) continue;
+        return { index: idx, record: item, matchedBy: 'oauth_token' };
+      }
+    }
+
+    // (d) Exact same (appId, id / explicitAlias)
+    const targetId = explicitAlias || candidate?.id || null;
+    if (targetId) {
+      for (const idx of sameAppIndices) {
+        const item = state.accounts[idx];
+        if (item.id !== targetId) continue;
+        const itemEmail = extractRecordEmail(item);
+        if (allowExplicitOverwrite || !candEmail || !itemEmail || itemEmail === candEmail) {
+          return { index: idx, record: item, matchedBy: 'id' };
+        }
+      }
+    }
+    return null;
+  }
+
+  function statusPriorityRank(status) {
+    if (status === 'ready') return 3;
+    if (status === 'verification_required') return 2;
+    if (status === 'invalid') return 1;
+    if (status === 'banned') return 0;
+    return 1;
+  }
+
+  function accountRichnessScore(rec) {
+    let score = 0;
+    if (extractRefreshTokenHash(rec)) score += 4;
+    if (extractOAuthTokenHash(rec)) score += 2;
+    if (Array.isArray(rec?.quotas) && rec.quotas.length > 0) score += 1;
+    return score;
+  }
+
+  function compareDuplicateCandidates(a, b, activeId, originalIndex) {
+    const aActive = a.id === activeId ? 1 : 0;
+    const bActive = b.id === activeId ? 1 : 0;
+    if (aActive !== bActive) return bActive - aActive;
+
+    const aStatus = statusPriorityRank(a.status);
+    const bStatus = statusPriorityRank(b.status);
+    if (aStatus !== bStatus) return bStatus - aStatus;
+
+    const aUpdated = Date.parse(a.updatedAt || a.lastCheckedAt || a.createdAt || '') || 0;
+    const bUpdated = Date.parse(b.updatedAt || b.lastCheckedAt || b.createdAt || '') || 0;
+    if (aUpdated !== bUpdated) return bUpdated - aUpdated;
+
+    const aRich = accountRichnessScore(a);
+    const bRich = accountRichnessScore(b);
+    if (aRich !== bRich) return bRich - aRich;
+
+    return (originalIndex.get(a) ?? 0) - (originalIndex.get(b) ?? 0);
+  }
+
+  function mergeDuplicateIntoWinner(winner, loser) {
+    const winnerEmail = extractDisplayEmail(winner);
+    const loserEmail = extractDisplayEmail(loser);
+    const resolvedEmail = winnerEmail || loserEmail || null;
+    if (resolvedEmail && winner.email !== resolvedEmail) winner.email = resolvedEmail;
+
+    const winnerViewerId = extractRecordViewerId(winner);
+    const loserViewerId = extractRecordViewerId(loser);
+    const resolvedViewerId = winnerViewerId || loserViewerId || null;
+
+    if (isPlaceholderAccountLabel(winner.label, winner.id)) {
+      if (resolvedEmail) {
+        winner.label = resolvedEmail;
+      } else if (winner.appId === 'metamuse' && resolvedViewerId) {
+        winner.label = `Meta Muse · ID ${resolvedViewerId}`;
+      } else if (loser.label && !isPlaceholderAccountLabel(loser.label, loser.id)) {
+        winner.label = loser.label;
+      }
+    }
+
+    winner.tags = mergeTagsUnique(winner.tags, loser.tags);
+    const winnerNote = cleanText(winner.note || '', 240);
+    const loserNote = cleanText(loser.note || '', 240);
+    winner.note = winnerNote || loserNote || '';
+    winner.switchHistory = mergeSwitchHistory(winner.switchHistory, loser.switchHistory);
+
+    if (!winner.refreshToken && loser.refreshToken) winner.refreshToken = loser.refreshToken;
+    if (!winner.oauthToken && loser.oauthToken) winner.oauthToken = loser.oauthToken;
+    if (!winner.idToken && loser.idToken) winner.idToken = loser.idToken;
+    if (!winner.tokenExpiry && loser.tokenExpiry) winner.tokenExpiry = loser.tokenExpiry;
+    if (!winner.projectId && loser.projectId) winner.projectId = loser.projectId;
+    if (!winner.snapshot && loser.snapshot) winner.snapshot = loser.snapshot;
+
+    winner.plan = pickRicherPlan(winner.plan, loser.plan, {
+      hasFreshQuotas: Array.isArray(winner.quotas) && winner.quotas.length > 0,
+    });
+    if ((!Array.isArray(winner.quotas) || !winner.quotas.length) && Array.isArray(loser.quotas) && loser.quotas.length) {
+      winner.quotas = loser.quotas;
+      if (winner.status === 'ready') winner.quotaState = 'synced';
+    }
+    if ((!Array.isArray(winner.modelQuotas) || !winner.modelQuotas.length) && Array.isArray(loser.modelQuotas) && loser.modelQuotas.length) {
+      winner.modelQuotas = loser.modelQuotas;
+      if (winner.status === 'ready') winner.quotaState = 'synced';
+    }
+    if ((!Array.isArray(winner.credits) || !winner.credits.length) && Array.isArray(loser.credits) && loser.credits.length) {
+      winner.credits = loser.credits;
+    }
+
+    winner.extraMeta = {
+      ...(loser.extraMeta && typeof loser.extraMeta === 'object' ? loser.extraMeta : {}),
+      ...(winner.extraMeta && typeof winner.extraMeta === 'object' ? winner.extraMeta : {}),
+      ...(resolvedViewerId ? { viewerId: resolvedViewerId } : {}),
+    };
+
+    if (winner.status === 'ready') {
+      winner.verificationUrl = null;
+    } else if (!winner.verificationUrl && loser.verificationUrl) {
+      winner.verificationUrl = sanitizeVerificationUrl(loser.verificationUrl);
+    }
+    if (!VERIFY_PROFILE_KEY_PATTERN.test(String(winner.verifyProfileKey || '')) && VERIFY_PROFILE_KEY_PATTERN.test(String(loser.verifyProfileKey || ''))) {
+      winner.verifyProfileKey = loser.verifyProfileKey;
+    }
+
+    winner.createdAt = pickEarlierIso(winner.createdAt, loser.createdAt);
+    winner.updatedAt = pickLaterIso(winner.updatedAt, loser.updatedAt);
+    winner.lastCheckedAt = pickLaterIso(winner.lastCheckedAt, loser.lastCheckedAt);
+    winner.lastSwitchedAt = pickLaterIso(winner.lastSwitchedAt, loser.lastSwitchedAt);
+  }
+
+  // Deterministically compacts historical duplicate accounts strictly within each appId.
+  // Rewrites state.groups[].accountKeys and state.activeByApp[appId] when losers are merged into winners.
+  function deduplicateAccounts({ skipSave = false } = {}) {
+    if (!Array.isArray(state.accounts) || state.accounts.length < 2) return false;
+
+    const originalIndex = new Map();
+    const byApp = new Map();
+    for (let i = 0; i < state.accounts.length; i += 1) {
+      const rec = state.accounts[i];
+      if (!rec || typeof rec !== 'object') continue;
+      originalIndex.set(rec, i);
+      const appId = canonicalAppId(rec.appId);
+      if (!byApp.has(appId)) byApp.set(appId, []);
+      byApp.get(appId).push(rec);
+    }
+
+    const removedSet = new Set();
+    const keyRedirects = new Map();
+    let changed = false;
+
+    for (const [appId, records] of byApp.entries()) {
+      if (records.length < 2) continue;
+
+      // Safe union-find within this single appId; never merges two clusters with conflicting emails.
+      const n = records.length;
+      const parent = Array.from({ length: n }, (_, idx) => idx);
+      const clusterEmail = records.map(rec => extractRecordEmail(rec));
+
+      const findRoot = x => {
+        let cur = x;
+        while (parent[cur] !== cur) {
+          parent[cur] = parent[parent[cur]];
+          cur = parent[cur];
+        }
+        return cur;
+      };
+      const tryUnion = (a, b) => {
+        const ra = findRoot(a);
+        const rb = findRoot(b);
+        if (ra === rb) return;
+        const ea = clusterEmail[ra];
+        const eb = clusterEmail[rb];
+        if (ea && eb && ea !== eb) return;
+        parent[rb] = ra;
+        clusterEmail[ra] = ea || eb || null;
+      };
+
+      const emailFirst = new Map();
+      const viewerFirst = new Map();
+      const rtFirst = new Map();
+      const atFirst = new Map();
+      const idFirst = new Map();
+
+      for (let i = 0; i < n; i += 1) {
+        const rec = records[i];
+        // Never cluster/merge a record whose email contradicts its own idToken (poisoned/ambiguous slot),
+        // preventing cross-account contamination of healthy accounts.
+        if (hasContradictoryIdentity(rec)) continue;
+        const em = clusterEmail[i];
+        if (em) {
+          if (emailFirst.has(em)) tryUnion(emailFirst.get(em), i);
+          else emailFirst.set(em, i);
+        }
+        const vid = extractRecordViewerId(rec, appId);
+        if (vid) {
+          if (viewerFirst.has(vid)) tryUnion(viewerFirst.get(vid), i);
+          else viewerFirst.set(vid, i);
+        }
+        if (rec.id) {
+          if (idFirst.has(rec.id)) tryUnion(idFirst.get(rec.id), i);
+          else idFirst.set(rec.id, i);
+        }
+      }
+      for (let i = 0; i < n; i += 1) {
+        const rec = records[i];
+        if (hasContradictoryIdentity(rec)) continue;
+        const rt = extractRefreshTokenHash(rec);
+        if (rt) {
+          if (rtFirst.has(rt)) tryUnion(rtFirst.get(rt), i);
+          else rtFirst.set(rt, i);
+        }
+        const at = extractOAuthTokenHash(rec);
+        if (at) {
+          if (atFirst.has(at)) tryUnion(atFirst.get(at), i);
+          else atFirst.set(at, i);
+        }
+      }
+
+      const clusters = new Map();
+      for (let i = 0; i < n; i += 1) {
+        const r = findRoot(i);
+        if (!clusters.has(r)) clusters.set(r, []);
+        clusters.get(r).push(records[i]);
+      }
+
+      const activeId = state.activeByApp[appId] || null;
+      for (const members of clusters.values()) {
+        if (members.length < 2) continue;
+        members.sort((a, b) => compareDuplicateCandidates(a, b, activeId, originalIndex));
+        const [winner, ...losers] = members;
+        for (const loser of losers) {
+          mergeDuplicateIntoWinner(winner, loser);
+          removedSet.add(loser);
+          if (loser.id && loser.id !== winner.id) {
+            keyRedirects.set(`${appId}:${loser.id}`, `${appId}:${winner.id}`);
+          }
+          if (state.activeByApp[appId] === loser.id) {
+            state.activeByApp[appId] = winner.id;
+          }
+        }
+        changed = true;
+      }
+    }
+
+    if (!changed) return false;
+
+    state.accounts = state.accounts.filter(rec => !removedSet.has(rec));
+    if (keyRedirects.size > 0 && Array.isArray(state.groups)) {
+      for (const group of state.groups) {
+        if (!Array.isArray(group?.accountKeys)) continue;
+        const rewritten = [];
+        const seen = new Set();
+        for (const rawKey of group.accountKeys) {
+          const nextKey = keyRedirects.get(rawKey) || rawKey;
+          if (!nextKey || seen.has(nextKey)) continue;
+          seen.add(nextKey);
+          rewritten.push(nextKey);
+        }
+        group.accountKeys = rewritten;
+      }
+    }
+
+    if (!skipSave) {
+      try { saveVault(); } catch {}
+    }
+    return true;
   }
 
   function resolveLocalEmailSync(appId, record) {
@@ -770,7 +1938,7 @@ export function createWorkbenchAccountManager({
     return null;
   }
 
-  function hydratePlaceholderIdentities() {
+  function hydratePlaceholderIdentities({ skipSave = false } = {}) {
     let changed = false;
     for (const rec of state.accounts) {
       if (!rec) continue;
@@ -785,9 +1953,11 @@ export function createWorkbenchAccountManager({
         changed = true;
       }
     }
-    if (changed) {
+    const compacted = changed ? deduplicateAccounts({ skipSave: true }) : false;
+    if ((changed || compacted) && !skipSave) {
       try { saveVault(); } catch {}
     }
+    return changed || compacted;
   }
 
   function ensureLoaded() {
@@ -812,9 +1982,14 @@ export function createWorkbenchAccountManager({
           autoRefreshMinutes: Number.isInteger(parsed.autoRefreshMinutes) ? parsed.autoRefreshMinutes : 0,
           customDataDirs: parsed.customDataDirs && typeof parsed.customDataDirs === 'object' ? parsed.customDataDirs : {},
           webContainerEngine: ['electron', 'chrome_app'].includes(parsed.webContainerEngine) ? parsed.webContainerEngine : 'electron',
+          antigravityComposerCapsule: parsed.antigravityComposerCapsule === true,
         };
         pruneDroppedApps();
-        hydratePlaceholderIdentities();
+        const hydrated = hydratePlaceholderIdentities({ skipSave: true });
+        const compacted = deduplicateAccounts({ skipSave: true });
+        if (hydrated || compacted) {
+          try { saveVault(); } catch {}
+        }
       }
       loaded = true;
     } catch {
@@ -828,6 +2003,7 @@ export function createWorkbenchAccountManager({
         autoRefreshMinutes: 0,
         customDataDirs: {},
         webContainerEngine: 'electron',
+        antigravityComposerCapsule: false,
       };
       loaded = true;
     }
@@ -870,61 +2046,112 @@ export function createWorkbenchAccountManager({
 
   function upsertRecord(record) {
     ensureLoaded();
-    let idx = state.accounts.findIndex(item => item.appId === record.appId && item.id === record.id);
-    const incomingViewerId = record.appId === 'metamuse'
-      ? normalizeMetaMuseViewerId(record.extraMeta?.viewerId ?? record.extraMeta?.viewer_id)
-      : null;
-    if (idx < 0 && incomingViewerId) {
-      idx = state.accounts.findIndex(item => (
-        item.appId === 'metamuse'
-        && normalizeMetaMuseViewerId(item.extraMeta?.viewerId ?? item.extraMeta?.viewer_id) === incomingViewerId
-      ));
-    }
+    const resolvedIncomingEmail = extractDisplayEmail(record);
+    const incomingViewerId = extractRecordViewerId(record);
+    const match = findCanonicalAccountMatch(record.appId, {
+      ...record,
+      ...(resolvedIncomingEmail ? { email: resolvedIncomingEmail } : {}),
+    }, { allowExplicitOverwrite: true });
     let resolvedId = record.id;
-    if (idx >= 0) {
-      const existing = state.accounts[idx];
+    if (match) {
+      const idx = match.index;
+      const existing = match.record;
       resolvedId = existing.id;
-      const nextEmail = record.email || existing.email || null;
-      const nextViewerId = incomingViewerId
-        || (record.appId === 'metamuse' ? normalizeMetaMuseViewerId(existing.extraMeta?.viewerId ?? existing.extraMeta?.viewer_id) : null);
+      const nextEmail = resolvedIncomingEmail || extractDisplayEmail(existing) || existing.email || null;
+      const nextViewerId = incomingViewerId || extractRecordViewerId(existing);
       const rawIncomingLabel = record.label || existing.label;
-      const isPlaceholderLabel = lbl => !lbl || /已授权会话|默认安全容器|^Claude(?:\s+Web)?\s*\(|^ChatGPT\s*\(|^Meta\s*Muse\s*\(/i.test(lbl);
-      const shouldPromoteEmailToLabel = Boolean(nextEmail && isPlaceholderLabel(rawIncomingLabel));
-      const shouldPromoteViewerLabel = Boolean(!nextEmail && record.appId === 'metamuse' && nextViewerId && isPlaceholderLabel(rawIncomingLabel));
+      const incomingIsPlaceholder = isPlaceholderAccountLabel(record.label, record.id);
+      const existingIsPlaceholder = isPlaceholderAccountLabel(existing.label, existing.id);
+      const shouldPromoteEmailToLabel = Boolean(nextEmail && isPlaceholderAccountLabel(rawIncomingLabel, record.id));
+      const shouldPromoteViewerLabel = Boolean(!nextEmail && record.appId === 'metamuse' && nextViewerId && isPlaceholderAccountLabel(rawIncomingLabel, record.id));
       const finalLabel = shouldPromoteEmailToLabel
         ? nextEmail
         : shouldPromoteViewerLabel
           ? `Meta Muse · ID ${nextViewerId}`
-          : (isPlaceholderLabel(record.label) && !isPlaceholderLabel(existing.label) ? existing.label : rawIncomingLabel);
+          : (incomingIsPlaceholder && !existingIsPlaceholder ? existing.label : rawIncomingLabel);
       const mergedExtraMeta = {
         ...(existing.extraMeta || {}),
         ...(record.extraMeta || {}),
         ...(nextViewerId ? { viewerId: nextViewerId } : {}),
       };
+      const incomingHasQuotas = Array.isArray(record.quotas) && record.quotas.length > 0;
+      const incomingHasModelQuotas = Array.isArray(record.modelQuotas) && record.modelQuotas.length > 0;
+      const incomingIsManualOnly = record.source === 'manual'
+        && !record.oauthToken
+        && !record.refreshToken
+        && !record.idToken
+        && !record.snapshot;
+      const nextStatus = incomingIsManualOnly && existing.status
+        ? existing.status
+        : (record.status || existing.status || 'ready');
+      const nextQuotas = incomingHasQuotas
+        ? record.quotas
+        : (nextStatus !== 'ready' && Array.isArray(record.quotas)
+          ? record.quotas
+          : (Array.isArray(existing.quotas) && existing.quotas.length
+            ? existing.quotas
+            : (Array.isArray(record.quotas) ? record.quotas : [])));
+      const nextModelQuotas = incomingHasModelQuotas
+        ? record.modelQuotas
+        : (nextStatus !== 'ready' && Array.isArray(record.modelQuotas)
+          ? record.modelQuotas
+          : (Array.isArray(existing.modelQuotas) && existing.modelQuotas.length
+            ? existing.modelQuotas
+            : (Array.isArray(record.modelQuotas) ? record.modelQuotas : [])));
+      const nextCredits = Array.isArray(record.credits) && record.credits.length
+        ? record.credits
+        : (Array.isArray(existing.credits) && existing.credits.length
+          ? existing.credits
+          : (Array.isArray(record.credits) ? record.credits : []));
+      const nextQuotaState = (nextQuotas.length || nextModelQuotas.length) && nextStatus === 'ready'
+        ? 'synced'
+        : (nextStatus !== 'ready'
+          ? (record.quotaState || 'refresh_failed')
+          : (existing.quotaState === 'synced' && ((Array.isArray(existing.quotas) && existing.quotas.length) || (Array.isArray(existing.modelQuotas) && existing.modelQuotas.length))
+            && (record.quotaState === 'container_ready' || record.quotaState === 'local_detected' || record.quotaState === 'session_only')
+            ? 'synced'
+            : (record.quotaState || existing.quotaState)));
+      const nextNote = cleanText(record.note || '', 240) || cleanText(existing.note || '', 240) || '';
       state.accounts[idx] = {
         ...existing,
         ...record,
         id: resolvedId,
         email: nextEmail,
         label: finalLabel,
-        plan: record.plan || existing.plan || null,
-        quotas: Array.isArray(record.quotas) && record.quotas.length
-          ? record.quotas
-          : (record.quotas !== undefined && (!Array.isArray(existing.quotas) || !existing.quotas.length) ? record.quotas : existing.quotas),
-        credits: record.credits !== undefined ? record.credits : existing.credits,
-        quotaState: (Array.isArray(record.quotas) && record.quotas.length)
-          ? 'synced'
-          : (existing.quotaState === 'synced' && Array.isArray(existing.quotas) && existing.quotas.length && (record.quotaState === 'container_ready' || record.quotaState === 'local_detected')
-            ? 'synced'
-            : (record.quotaState || existing.quotaState)),
-        tags: record.tags !== undefined ? record.tags : (existing.tags || []),
-        note: record.note !== undefined ? record.note : (existing.note || ''),
-        switchHistory: record.switchHistory !== undefined ? record.switchHistory : (existing.switchHistory || []),
-        lastError: record.lastError !== undefined ? record.lastError : existing.lastError ?? null,
+        source: incomingIsManualOnly && existing.source ? existing.source : (record.source || existing.source),
+        status: nextStatus,
+        plan: pickRicherPlan(record.plan, existing.plan, { hasFreshQuotas: incomingHasQuotas || incomingHasModelQuotas }),
+        oauthToken: record.oauthToken || existing.oauthToken || null,
+        refreshToken: record.refreshToken || existing.refreshToken || null,
+        idToken: record.idToken || existing.idToken || null,
+        tokenExpiry: record.tokenExpiry || existing.tokenExpiry || null,
+        projectId: record.projectId || existing.projectId || null,
+        snapshot: record.snapshot || existing.snapshot || null,
+        quotas: nextQuotas,
+        modelQuotas: nextModelQuotas,
+        credits: nextCredits,
+        quotaState: nextQuotaState,
+        tags: mergeTagsUnique(existing.tags, record.tags),
+        note: nextNote,
+        switchHistory: mergeSwitchHistory(existing.switchHistory, record.switchHistory),
+        lastError: nextStatus === 'ready'
+          ? null
+          : (record.lastError !== undefined ? record.lastError : existing.lastError ?? null),
+        verificationUrl: nextStatus === 'ready'
+          ? null
+          : (record.verificationUrl !== undefined ? sanitizeVerificationUrl(record.verificationUrl) : (existing.verificationUrl ?? null)),
+        verifyProfileKey: VERIFY_PROFILE_KEY_PATTERN.test(String(record.verifyProfileKey || ''))
+          ? record.verifyProfileKey
+          : (VERIFY_PROFILE_KEY_PATTERN.test(String(existing.verifyProfileKey || '')) ? existing.verifyProfileKey : null),
         extraMeta: mergedExtraMeta,
-        lastCheckedAt: record.lastCheckedAt || existing.lastCheckedAt,
-        lastSwitchedAt: record.lastSwitchedAt || existing.lastSwitchedAt,
+        createdAt: existing.createdAt || record.createdAt || currentIso(),
+        updatedAt: record.updatedAt || currentIso(),
+        lastCheckedAt: pickLaterIso(record.lastCheckedAt, existing.lastCheckedAt),
+        lastSwitchedAt: pickLaterIso(record.lastSwitchedAt, existing.lastSwitchedAt),
       };
+      if (nextStatus === 'ready' || nextStatus === 'banned' || nextStatus === 'invalid') {
+        clearVerificationUrlFresh(record.appId, resolvedId);
+      }
     } else {
       const countForApp = state.accounts.filter(item => item.appId === record.appId).length;
       if (countForApp >= MAX_ACCOUNTS_PER_APP) {
@@ -934,10 +2161,11 @@ export function createWorkbenchAccountManager({
         ...(record.extraMeta || {}),
         ...(incomingViewerId ? { viewerId: incomingViewerId } : {}),
       };
-      const isPlaceholderLabel = lbl => !lbl || /已授权会话|默认安全容器|^Meta\s*Muse\s*\(/i.test(lbl);
-      const finalLabel = (!record.email && record.appId === 'metamuse' && incomingViewerId && isPlaceholderLabel(record.label))
-        ? `Meta Muse · ID ${incomingViewerId}`
-        : record.label;
+      const finalLabel = resolvedIncomingEmail && isPlaceholderAccountLabel(record.label, record.id)
+        ? resolvedIncomingEmail
+        : (!resolvedIncomingEmail && record.appId === 'metamuse' && incomingViewerId && isPlaceholderAccountLabel(record.label, record.id))
+          ? `Meta Muse · ID ${incomingViewerId}`
+          : record.label;
       state.accounts.push({
         tags: [],
         note: '',
@@ -945,11 +2173,17 @@ export function createWorkbenchAccountManager({
         switchHistory: [],
         lastError: null,
         ...record,
+        ...(VERIFY_PROFILE_KEY_PATTERN.test(String(record.verifyProfileKey || ''))
+          ? { verifyProfileKey: record.verifyProfileKey }
+          : { verifyProfileKey: null }),
+        email: resolvedIncomingEmail || record.email || null,
         label: finalLabel,
         extraMeta: nextExtraMeta,
       });
     }
-    if (!state.activeByApp[record.appId]) {
+    const curActiveId = state.activeByApp[record.appId];
+    const hasValidActive = Boolean(curActiveId && state.accounts.some(item => item.appId === record.appId && item.id === curActiveId));
+    if (!hasValidActive) {
       state.activeByApp[record.appId] = resolvedId;
     }
     saveVault();
@@ -979,14 +2213,19 @@ export function createWorkbenchAccountManager({
     ];
     const resolvedSource = allowedSources.includes(source) ? source : 'manual';
     const ts = currentIso();
-    const existing = state.accounts.find(item => item.appId === normalizedApp && item.id === id);
     const cleanEmail = cleanText(email, 160);
     const cleanLabel = cleanText(label, 80) || cleanEmail || id;
     const cleanPlan = cleanText(plan, 48);
-    if (existing) {
+    const matched = findCanonicalAccountMatch(
+      normalizedApp,
+      { id, appId: normalizedApp, email: cleanEmail || null },
+      { explicitAlias: id, allowExplicitOverwrite: true },
+    );
+    if (matched) {
+      const existing = matched.record;
       return upsertRecord({
         ...existing,
-        label: cleanLabel,
+        label: cleanText(label, 80) || existing.label || cleanEmail || existing.id,
         email: cleanEmail || existing.email,
         plan: cleanPlan || existing.plan,
         updatedAt: ts,
@@ -1035,7 +2274,12 @@ export function createWorkbenchAccountManager({
     projectId = null,
     credits = [],
     quotas = [],
+    modelQuotas = [],
     quotaState = 'local_detected',
+    status = 'ready',
+    verificationUrl = null,
+    verifyProfileKey = null,
+    lastError = null,
     source = 'oauth',
     tags = [],
     note = '',
@@ -1045,7 +2289,7 @@ export function createWorkbenchAccountManager({
     const normalizedApp = assertAppId(appId);
     const id = assertAlias(alias);
     const ts = currentIso();
-    const cleanEmail = email ? cleanText(email, 160) : null;
+    const cleanEmail = (email ? cleanText(email, 160) : null) || decodeIdTokenEmailSync(idToken) || null;
     const cleanViewerId = normalizedApp === 'metamuse'
       ? normalizeMetaMuseViewerId(extraMeta?.viewerId ?? extraMeta?.viewer_id)
       : null;
@@ -1056,6 +2300,7 @@ export function createWorkbenchAccountManager({
         ? `Meta Muse · ID ${cleanViewerId}`
         : (rawLabel || cleanEmail || id);
     let resolvedQuotas = Array.isArray(quotas) ? quotas : [];
+    const resolvedModelQuotas = Array.isArray(modelQuotas) ? modelQuotas : [];
     let resolvedPlan = plan ? cleanText(plan, 48) : null;
     if (!resolvedQuotas.length && usageData && typeof usageData === 'object') {
       if (normalizedApp === 'claude' || normalizedApp === 'claude-desktop' || normalizedApp === 'claude-code') {
@@ -1068,11 +2313,13 @@ export function createWorkbenchAccountManager({
         if (!resolvedPlan && parsedMuse.plan) resolvedPlan = cleanText(parsedMuse.plan, 48);
       }
     }
-    const resolvedQuotaState = resolvedQuotas.length
+    const resolvedQuotaState = (resolvedQuotas.length || resolvedModelQuotas.length)
       ? 'synced'
       : (normalizedApp === 'metamuse' && quotaState === 'synced' ? 'container_ready' : quotaState);
     const mergedExtra = extraMeta && typeof extraMeta === 'object' ? { ...extraMeta } : {};
     if (cleanViewerId) mergedExtra.viewerId = cleanViewerId;
+    const safeStatus = ['ready', 'verification_required', 'invalid', 'banned'].includes(status) ? status : 'ready';
+    const safeVerifyUrl = safeStatus === 'verification_required' ? sanitizeVerificationUrl(verificationUrl) : null;
     return upsertRecord({
       id,
       appId: normalizedApp,
@@ -1080,9 +2327,10 @@ export function createWorkbenchAccountManager({
       email: cleanEmail,
       plan: resolvedPlan,
       source,
-      status: 'ready',
+      status: safeStatus,
       quotaState: resolvedQuotaState,
       quotas: resolvedQuotas,
+      modelQuotas: resolvedModelQuotas,
       credits: Array.isArray(credits) ? credits : [],
       tags: sanitizeTags(tags),
       note: cleanText(note, 240),
@@ -1093,8 +2341,10 @@ export function createWorkbenchAccountManager({
       projectId: projectId || null,
       snapshot: null,
       extraMeta: mergedExtra,
-      lastError: null,
-      lastCheckedAt: resolvedQuotas.length ? ts : null,
+      verificationUrl: safeVerifyUrl,
+      verifyProfileKey: VERIFY_PROFILE_KEY_PATTERN.test(String(verifyProfileKey || '')) ? verifyProfileKey : null,
+      lastError: safeStatus === 'ready' ? null : (lastError ? cleanText(String(lastError), 140) : null),
+      lastCheckedAt: (resolvedQuotas.length || resolvedModelQuotas.length || safeStatus === 'verification_required') ? ts : null,
       createdAt: ts,
       updatedAt: ts,
     });
@@ -1188,6 +2438,7 @@ export function createWorkbenchAccountManager({
         let projectId = null;
         let credits = [];
         let quotas = [];
+        let modelQuotas = [];
         let quotaState = 'local_detected';
 
         const mode = environmentModeProvider() === 'own_network' ? 'own_network' : 'safe_tunnel';
@@ -1203,19 +2454,49 @@ export function createWorkbenchAccountManager({
             tokenExpiry = refreshed.expiry || tokenExpiry;
           } catch {}
         }
+        let verificationRequired = false;
+        let verificationUrl = null;
         if (canNetwork && accessToken) {
           if (!email) {
             const uinfo = await fetchGoogleUserInfo({ accessToken, proxyUrl, fetchImpl }).catch(() => null);
             email = uinfo?.email || email;
           }
           try {
-            const qRes = await fetchAntigravityQuota({ accessToken, proxyUrl, fetchImpl, nowMs: currentMs() });
+            const qRes = await fetchAntigravityQuota({ accessToken, proxyUrl, fetchImpl, nowMs: currentMs(), onAudit: audit });
             plan = qRes.plan || plan;
             projectId = qRes.projectId || null;
             credits = qRes.credits || [];
             quotas = qRes.quotas || [];
-            if (quotas.length) quotaState = 'synced';
-          } catch {}
+            modelQuotas = qRes.modelQuotas || [];
+            if (qRes.validationRequired) {
+              verificationRequired = true;
+              verificationUrl = sanitizeVerificationUrl(qRes.validationUrl);
+              quotaState = 'refresh_failed';
+              audit('account_verification_detected', {
+                stage: 'refresh_quota',
+                reason: 'VALIDATION_REQUIRED',
+                validationRequired: true,
+                hasVerificationUrl: Boolean(verificationUrl),
+                ...(verificationUrl ? { hostname: extractSafeHostname(verificationUrl) } : {}),
+              });
+            } else if (quotas.length || modelQuotas.length) {
+              quotaState = 'synced';
+            }
+          } catch (err) {
+            if (err?.validationRequired || err?.reason === 'VALIDATION_REQUIRED') {
+              verificationRequired = true;
+              verificationUrl = sanitizeVerificationUrl(err?.validationUrl);
+              quotaState = 'refresh_failed';
+              audit('account_verification_detected', {
+                stage: 'refresh_quota',
+                status: Number(err?.status) || 403,
+                reason: 'VALIDATION_REQUIRED',
+                validationRequired: true,
+                hasVerificationUrl: Boolean(verificationUrl),
+                ...(verificationUrl ? { hostname: extractSafeHostname(verificationUrl) } : {}),
+              });
+            }
+          }
         }
 
         return {
@@ -1223,8 +2504,14 @@ export function createWorkbenchAccountManager({
           email,
           plan: plan || 'FREE',
           source: 'local-import',
+          ...(verificationRequired ? {
+            status: 'verification_required',
+            verificationUrl,
+            lastError: 'Antigravity 账号需要完成验证（Verify）后才能继续使用，请在定途隔离浏览器中完成核验',
+          } : {}),
           quotaState,
           quotas,
+          modelQuotas,
           credits,
           oauthToken: accessToken,
           refreshToken,
@@ -1298,6 +2585,7 @@ export function createWorkbenchAccountManager({
       let oauthAccount = null;
       let claudeAiOauth = null;
       let credsRawBase64 = null;
+      let fromKeychain = false;
 
       if (existsSync(cfgPath)) {
         try {
@@ -1309,43 +2597,59 @@ export function createWorkbenchAccountManager({
           }
         } catch {}
       }
-      if (existsSync(credsPath)) {
+      let creds = null;
+      if (platform === 'macos' || platform === 'darwin') {
+        const kc = readClaudeCodeKeychainCredentials({ platform, execMacKeychain });
+        if (kc?.parsed) {
+          creds = kc.parsed;
+          credsRawBase64 = Buffer.from(kc.raw, 'utf8').toString('base64');
+          fromKeychain = true;
+        }
+      }
+      if (!creds && existsSync(credsPath)) {
         try {
           const rawBuf = readFileSync(credsPath);
           credsRawBase64 = rawBuf.toString('base64');
-          const creds = JSON.parse(rawBuf.toString('utf8'));
-          if (creds?.claudeAiOauth && typeof creds.claudeAiOauth === 'object') {
-            claudeAiOauth = creds.claudeAiOauth;
-            oauthToken = creds.claudeAiOauth.accessToken || null;
-            refreshToken = creds.claudeAiOauth.refreshToken || null;
-            if (creds.claudeAiOauth.expiresAt) {
-              tokenExpiry = Number.isFinite(Number(creds.claudeAiOauth.expiresAt))
-                ? new Date(Number(creds.claudeAiOauth.expiresAt)).toISOString()
-                : creds.claudeAiOauth.expiresAt;
-            }
-            if (!plan && creds.claudeAiOauth.subscriptionType) {
-              plan = cleanText(creds.claudeAiOauth.subscriptionType, 48);
-            }
-          }
+          creds = JSON.parse(rawBuf.toString('utf8'));
         } catch {}
       }
-      if (!email && !oauthToken) return null;
+      if (creds?.claudeAiOauth && typeof creds.claudeAiOauth === 'object') {
+        claudeAiOauth = creds.claudeAiOauth;
+        oauthToken = creds.claudeAiOauth.accessToken || null;
+        refreshToken = creds.claudeAiOauth.refreshToken || null;
+        if (creds.claudeAiOauth.expiresAt) {
+          tokenExpiry = Number.isFinite(Number(creds.claudeAiOauth.expiresAt))
+            ? new Date(Number(creds.claudeAiOauth.expiresAt)).toISOString()
+            : creds.claudeAiOauth.expiresAt;
+        }
+        if (!email && typeof creds.claudeAiOauth.email === 'string' && creds.claudeAiOauth.email.includes('@')) {
+          email = cleanText(creds.claudeAiOauth.email, 160);
+        }
+        if (!plan && creds.claudeAiOauth.subscriptionType) {
+          plan = cleanText(creds.claudeAiOauth.subscriptionType, 48);
+        }
+      }
+      if (!email && !oauthToken && !refreshToken) return null;
       return {
         label: email || 'Claude Code 本机账号',
         email,
         plan,
         source: 'local-import',
-        quotaState: oauthToken ? 'local_detected' : 'session_only',
+        quotaState: (oauthToken || refreshToken) ? 'local_detected' : 'session_only',
         oauthToken,
         refreshToken,
         tokenExpiry,
-        extraMeta: oauthAccount ? { claudeOauthAccount: oauthAccount } : {},
+        extraMeta: {
+          ...(oauthAccount ? { claudeOauthAccount: oauthAccount } : {}),
+          ...(fromKeychain ? { credentialStorage: 'macos-keychain' } : {}),
+        },
         snapshot: {
           kind: 'claude-code-dual',
           targetPath: credsPath,
           payloadBase64: credsRawBase64,
           claudeAiOauth,
           oauthAccount,
+          ...(fromKeychain ? { keychainBacked: true } : {}),
         },
         lastError: null,
         updatedAt: ts,
@@ -1689,13 +2993,6 @@ export function createWorkbenchAccountManager({
     return null;
   }
 
-  function sha256Trimmed(val) {
-    if (typeof val !== 'string') return null;
-    const trimmed = val.trim();
-    if (!trimmed) return null;
-    return crypto.createHash('sha256').update(trimmed).digest('hex');
-  }
-
   function isPlaceholderSlot(rec) {
     if (!rec || typeof rec !== 'object') return false;
     return (!rec.email && !rec.oauthToken && !rec.refreshToken && !rec.extraMeta?.sessionCookie)
@@ -1722,42 +3019,11 @@ export function createWorkbenchAccountManager({
   }
 
   function findExistingMatchingSlot(appId, cand, explicitAlias = null, allowExplicitOverwrite = false) {
-    const appAccounts = state.accounts.filter(item => item.appId === appId);
-    const candEmail = cand.email ? cand.email.toLowerCase() : null;
-    const candRtHash = sha256Trimmed(cand.refreshToken);
-    const candAtHash = sha256Trimmed(cand.oauthToken);
-
-    if (candEmail) {
-      const byEmail = appAccounts.find(item => item.email && item.email.toLowerCase() === candEmail);
-      if (byEmail) return byEmail;
-    }
-    if (candRtHash) {
-      const byRt = appAccounts.find(item => {
-        const rt = sha256Trimmed(item.refreshToken || item.snapshot?.refreshToken);
-        if (!rt || rt !== candRtHash) return false;
-        return !candEmail || !item.email || item.email.toLowerCase() === candEmail;
-      });
-      if (byRt) return byRt;
-    }
-    if (candAtHash) {
-      const byAt = appAccounts.find(item => {
-        const at = sha256Trimmed(item.oauthToken || item.snapshot?.accessToken);
-        if (!at || at !== candAtHash) return false;
-        return !candEmail || !item.email || item.email.toLowerCase() === candEmail;
-      });
-      if (byAt) return byAt;
-    }
-    if (explicitAlias) {
-      const byAlias = appAccounts.find(item => item.id === explicitAlias);
-      if (byAlias) {
-        if (allowExplicitOverwrite || !byAlias.email || !candEmail || byAlias.email.toLowerCase() === candEmail) {
-          return byAlias;
-        }
-      }
-    }
+    const matched = findCanonicalAccountMatch(appId, cand, { explicitAlias, allowExplicitOverwrite });
+    if (matched) return matched.record;
     if (!explicitAlias && (cand.email || cand.oauthToken || cand.refreshToken)) {
-      const emptyPlaceholder = appAccounts.find(
-        item => !item.email && !item.oauthToken && !item.refreshToken && !item.extraMeta?.sessionCookie,
+      const emptyPlaceholder = state.accounts.find(
+        item => item.appId === appId && !item.email && !item.oauthToken && !item.refreshToken && !item.extraMeta?.sessionCookie,
       );
       if (emptyPlaceholder) return emptyPlaceholder;
     }
@@ -1840,6 +3106,12 @@ export function createWorkbenchAccountManager({
       existing.lastError = null;
       changed = true;
     }
+    if (!isDeadAccount && Array.isArray(cand.modelQuotas) && cand.modelQuotas.length && (!Array.isArray(existing.modelQuotas) || !existing.modelQuotas.length)) {
+      existing.modelQuotas = cand.modelQuotas;
+      if (existing.quotaState !== 'synced') existing.quotaState = 'synced';
+      existing.lastCheckedAt = existing.lastCheckedAt || ts;
+      changed = true;
+    }
     if (Array.isArray(cand.credits) && cand.credits.length && (!Array.isArray(existing.credits) || !existing.credits.length)) {
       existing.credits = cand.credits;
       changed = true;
@@ -1902,6 +3174,7 @@ export function createWorkbenchAccountManager({
       extraCcSwitchDirs,
       scanPortableDrives,
       execWindowsCred,
+      execMacKeychain,
       now,
     }).catch(() => []);
 
@@ -1932,6 +3205,7 @@ export function createWorkbenchAccountManager({
         appId: candidateApp,
         ...probed,
         quotas: Array.isArray(probed.quotas) ? probed.quotas : [],
+        modelQuotas: Array.isArray(probed.modelQuotas) ? probed.modelQuotas : [],
         credits: Array.isArray(probed.credits) ? probed.credits : [],
         tags: [],
         note: '',
@@ -1947,6 +3221,10 @@ export function createWorkbenchAccountManager({
         if (probedCand.plan && (!match.plan || match.plan === 'FREE')) match.plan = probedCand.plan;
         if (probedCand.quotas.length && !match.quotas?.length) {
           match.quotas = probedCand.quotas;
+          match.quotaState = 'synced';
+        }
+        if (probedCand.modelQuotas.length && !match.modelQuotas?.length) {
+          match.modelQuotas = probedCand.modelQuotas;
           match.quotaState = 'synced';
         }
         if (probedCand.credits.length && !match.credits?.length) match.credits = probedCand.credits;
@@ -1999,6 +3277,8 @@ export function createWorkbenchAccountManager({
         }
 
         const newId = allocateAliasCandidate(candApp, cand, (i === 0 ? explicitAlias : null));
+        const candStatus = cand.status === 'verification_required' ? 'verification_required' : 'ready';
+        const candVerifyUrl = candStatus === 'verification_required' ? sanitizeVerificationUrl(cand.verificationUrl) : null;
         const newRec = {
           id: newId,
           appId: candApp,
@@ -2006,11 +3286,12 @@ export function createWorkbenchAccountManager({
           email: cand.email || null,
           plan: cand.plan ? cleanText(cand.plan, 48) : null,
           source: cand.source || 'local-import',
-          status: 'ready',
-          quotaState: Array.isArray(cand.quotas) && cand.quotas.length
+          status: candStatus,
+          quotaState: ((Array.isArray(cand.quotas) && cand.quotas.length) || (Array.isArray(cand.modelQuotas) && cand.modelQuotas.length))
             ? 'synced'
             : (cand.quotaState || ((cand.oauthToken || cand.refreshToken) ? 'local_detected' : 'session_only')),
           quotas: Array.isArray(cand.quotas) ? cand.quotas : [],
+          modelQuotas: Array.isArray(cand.modelQuotas) ? cand.modelQuotas : [],
           credits: Array.isArray(cand.credits) ? cand.credits : [],
           tags: sanitizeTags(cand.tags),
           note: cleanText(cand.note || '', 240),
@@ -2021,6 +3302,7 @@ export function createWorkbenchAccountManager({
           projectId: cand.projectId || null,
           snapshot: cand.snapshot || null,
           extraMeta: cand.extraMeta && typeof cand.extraMeta === 'object' ? cand.extraMeta : {},
+          verificationUrl: candVerifyUrl,
           lastError: cand.lastError || null,
           switchHistory: [],
           lastCheckedAt: Array.isArray(cand.quotas) && cand.quotas.length ? ts : null,
@@ -2029,6 +3311,9 @@ export function createWorkbenchAccountManager({
           updatedAt: ts,
         };
         state.accounts.push(newRec);
+        if (candStatus === 'verification_required' && candVerifyUrl) {
+          markVerificationUrlFresh(candApp, newId, candVerifyUrl);
+        }
         addedCount += 1;
         if (!preferredActiveId && cand.isActiveHint) preferredActiveId = newId;
         if (allowExplicit && newRec.snapshot && state.activeByApp[candApp] !== newId) {
@@ -2115,9 +3400,29 @@ export function createWorkbenchAccountManager({
       }
       const uinfo = await fetchGoogleUserInfo({ accessToken, proxyUrl, fetchImpl }).catch(() => null);
       let quotaMeta = null;
+      let quotaErr = null;
       try {
-        quotaMeta = await fetchAntigravityQuota({ accessToken, proxyUrl, fetchImpl, nowMs: currentMs() });
-      } catch {}
+        quotaMeta = await fetchAntigravityQuota({ accessToken, proxyUrl, fetchImpl, nowMs: currentMs(), onAudit: audit });
+      } catch (err) {
+        quotaErr = err;
+      }
+      const needsVerify = Boolean(
+        quotaMeta?.validationRequired
+        || quotaErr?.validationRequired
+        || quotaErr?.reason === 'VALIDATION_REQUIRED',
+      );
+      const resolvedVerifyUrl = needsVerify
+        ? sanitizeVerificationUrl(quotaMeta?.validationUrl || quotaErr?.validationUrl)
+        : null;
+      if (needsVerify) {
+        audit('account_verification_detected', {
+          stage: 'import_token',
+          reason: 'VALIDATION_REQUIRED',
+          validationRequired: true,
+          hasVerificationUrl: Boolean(resolvedVerifyUrl),
+          ...(resolvedVerifyUrl ? { hostname: extractSafeHostname(resolvedVerifyUrl) } : {}),
+        });
+      }
       const resolvedEmail = cleanText(email, 160) || uinfo?.email || null;
       const saved = upsertAuthorizedAccount({
         appId: normalizedApp,
@@ -2132,11 +3437,22 @@ export function createWorkbenchAccountManager({
         projectId: quotaMeta?.projectId || null,
         credits: quotaMeta?.credits || [],
         quotas: quotaMeta?.quotas || [],
-        quotaState: quotaMeta?.quotas?.length ? 'synced' : 'local_detected',
+        modelQuotas: quotaMeta?.modelQuotas || [],
+        quotaState: needsVerify ? 'refresh_failed' : ((quotaMeta?.quotas?.length || quotaMeta?.modelQuotas?.length) ? 'synced' : 'local_detected'),
+        ...(needsVerify ? {
+          status: 'verification_required',
+          verificationUrl: resolvedVerifyUrl,
+          lastError: `${normalizedApp === 'gemini-cli' ? 'Gemini CLI' : 'Antigravity'} 账号需要完成验证（Verify）后才能继续使用，请在定途隔离浏览器中完成核验`,
+        } : {}),
         source: 'token-import',
         tags,
         note,
       });
+      if (needsVerify && resolvedVerifyUrl) {
+        markVerificationUrlFresh(normalizedApp, saved.id, resolvedVerifyUrl);
+      } else if (!needsVerify) {
+        clearVerificationUrlFresh(normalizedApp, saved.id);
+      }
       return Object.freeze({ account: saved, ...list(normalizedApp) });
     }
 
@@ -2186,15 +3502,197 @@ export function createWorkbenchAccountManager({
       note,
       extraMeta,
     });
-    const rec = state.accounts.find(item => item.appId === normalizedApp && item.id === id);
+    const targetId = saved.id;
+    const rec = state.accounts.find(item => item.appId === normalizedApp && item.id === targetId);
     if (rec && (accessToken || cleanRefresh || extraMeta.sessionCookie)) {
       await refreshSingleAccountQuota(rec, currentIso()).catch(() => false);
       saveVault();
     }
+    const latestList = list(normalizedApp);
     return Object.freeze({
-      account: list(normalizedApp).accounts.find(item => item.id === id) || saved,
-      ...list(normalizedApp),
+      account: latestList.accounts.find(item => item.id === targetId) || saved,
+      ...latestList,
     });
+  }
+
+  const COCKPIT_PLATFORM_KEYS_BY_APP = Object.freeze({
+    antigravity: ['antigravity', 'antigravity_ide', 'antigravity-ide'],
+    codex: ['codex', 'codex_cli', 'codex-cli', 'openai_codex'],
+    'codex-desktop': ['codex_desktop', 'codex-desktop', 'codex'],
+    cursor: ['cursor', 'cursor_ide'],
+    windsurf: ['windsurf', 'windsurf_ide', 'codeium'],
+    kiro: ['kiro', 'kiro_ide', 'aws_kiro'],
+    copilot: ['github-copilot', 'github_copilot', 'copilot'],
+    'claude-code': ['claude-code', 'claude_code', 'claude'],
+    'claude-desktop': ['claude-desktop', 'claude_desktop', 'claude'],
+    claude: ['claude', 'claude_web', 'claude-web'],
+    'gemini-cli': ['gemini-cli', 'gemini_cli', 'gemini'],
+    'grok-cli': ['grok-cli', 'grok_cli', 'grok'],
+    chatgpt: ['chatgpt', 'chatgpt_web'],
+    grok: ['grok', 'grok_web'],
+    'gemini-web': ['gemini-web', 'gemini_web', 'gemini'],
+    manus: ['manus'],
+    metamuse: ['metamuse', 'meta_muse', 'meta-muse'],
+  });
+  const EXTRA_COCKPIT_PLATFORM_KEYS = new Set(['trae', 'zed']);
+
+  function normalizeNonEmptyString(val, maxLen = 8192) {
+    if (typeof val !== 'string') return null;
+    const trimmed = val.trim();
+    if (!trimmed) return null;
+    return trimmed.slice(0, maxLen);
+  }
+
+  function parseSnapshotJsonPayload(snapshot) {
+    if (!snapshot || typeof snapshot !== 'object') return null;
+    if (typeof snapshot.payloadBase64 === 'string' && snapshot.payloadBase64.trim()) {
+      try {
+        const raw = Buffer.from(snapshot.payloadBase64, 'base64').toString('utf8');
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') return parsed;
+      } catch {}
+    }
+    return null;
+  }
+
+  function extractRecordCredentials(record) {
+    const snap = record?.snapshot && typeof record.snapshot === 'object' ? record.snapshot : {};
+    const snapJson = parseSnapshotJsonPayload(snap) || {};
+    const meta = record?.extraMeta && typeof record.extraMeta === 'object' ? record.extraMeta : {};
+
+    const email = extractDisplayEmail(record)
+      || normalizeNonEmptyString(record?.email, 160)
+      || normalizeNonEmptyString(snapJson?.email, 160)
+      || null;
+    const refreshToken = normalizeNonEmptyString(
+      record?.refreshToken
+      || snap.refreshToken
+      || snap.refresh_token
+      || snap.claudeAiOauth?.refreshToken
+      || snapJson?.tokens?.refresh_token
+      || snapJson?.claudeAiOauth?.refreshToken
+      || snapJson?.refresh_token
+      || snapJson?.token?.refresh_token
+      || '',
+      2048,
+    );
+    const sessionKey = normalizeNonEmptyString(
+      meta.sessionCookie
+      || meta.sessionKey
+      || meta.session_key
+      || snapJson?.sessionKey
+      || snapJson?.session_key
+      || '',
+      4096,
+    );
+    const rawAccessToken = normalizeNonEmptyString(
+      record?.oauthToken
+      || snap.accessToken
+      || snap.access_token
+      || snap.claudeAiOauth?.accessToken
+      || snapJson?.tokens?.access_token
+      || snapJson?.claudeAiOauth?.accessToken
+      || snapJson?.access_token
+      || snapJson?.token?.access_token
+      || '',
+      4096,
+    );
+    // Avoid duplicating session_key into access_token when oauthToken is purely a mirror of sessionCookie
+    const accessToken = rawAccessToken && rawAccessToken !== sessionKey ? rawAccessToken : null;
+    const idToken = normalizeNonEmptyString(
+      record?.idToken
+      || snap.idToken
+      || snap.id_token
+      || snapJson?.tokens?.id_token
+      || snapJson?.id_token
+      || snapJson?.token?.id_token
+      || '',
+      8192,
+    );
+    let tokenExpiry = normalizeNonEmptyString(
+      record?.tokenExpiry
+      || snap.expiry
+      || snap.tokenExpiry
+      || snapJson?.token?.expiry
+      || snapJson?.token_expiry
+      || '',
+      64,
+    );
+    if (!tokenExpiry && snap.claudeAiOauth?.expiresAt && Number.isFinite(Number(snap.claudeAiOauth.expiresAt))) {
+      try { tokenExpiry = new Date(Number(snap.claudeAiOauth.expiresAt)).toISOString(); } catch {}
+    }
+    const projectId = normalizeNonEmptyString(
+      record?.projectId
+      || snap.projectId
+      || meta.projectId
+      || snapJson?.project_id
+      || '',
+      128,
+    );
+    const viewerId = record?.appId === 'metamuse' ? extractRecordViewerId(record) : null;
+
+    return {
+      email,
+      refresh_token: refreshToken,
+      access_token: accessToken,
+      id_token: idToken,
+      token_expiry: tokenExpiry,
+      project_id: projectId,
+      session_key: sessionKey,
+      viewer_id: viewerId,
+    };
+  }
+
+  function extractExportedPlatformArray(entry) {
+    if (!entry || typeof entry !== 'object') return [];
+    const raw = entry.exported_data ?? entry.exportedData ?? entry.accounts ?? null;
+    if (Array.isArray(raw)) return raw;
+    if (typeof raw === 'string' && raw.trim()) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+        if (Array.isArray(parsed?.accounts)) return parsed.accounts;
+      } catch {}
+    }
+    return [];
+  }
+
+  function extractImportAccountList(parsed, normalizedApp) {
+    if (Array.isArray(parsed)) return parsed;
+    if (Array.isArray(parsed?.accounts)) {
+      const hasMixedAppIds = parsed.accounts.some(item => item && typeof item === 'object' && typeof item.appId === 'string' && item.appId.trim());
+      if (hasMixedAppIds) {
+        return parsed.accounts.filter(item => !item?.appId || canonicalAppId(item.appId) === normalizedApp);
+      }
+      return parsed.accounts;
+    }
+    // Cockpit full backup wrapper: { accounts: { platforms: { <platformKey>: { exported_data: [...] } } } }
+    const platforms = parsed?.accounts?.platforms || parsed?.platforms || null;
+    if (platforms && typeof platforms === 'object' && !Array.isArray(platforms)) {
+      const loweredPlatformMap = new Map();
+      for (const [k, v] of Object.entries(platforms)) {
+        loweredPlatformMap.set(String(k).trim().toLowerCase(), v);
+      }
+      const candidateKeys = COCKPIT_PLATFORM_KEYS_BY_APP[normalizedApp] || [normalizedApp];
+      const collected = [];
+      const seenKeys = new Set();
+      for (const key of candidateKeys) {
+        const lk = key.toLowerCase();
+        if (seenKeys.has(lk) || !loweredPlatformMap.has(lk)) continue;
+        seenKeys.add(lk);
+        collected.push(...extractExportedPlatformArray(loweredPlatformMap.get(lk)));
+      }
+      // If none of the known keys matched, also allow direct exact match for auxiliary keys (e.g. trae/zed)
+      if (!collected.length && EXTRA_COCKPIT_PLATFORM_KEYS.has(normalizedApp) && loweredPlatformMap.has(normalizedApp)) {
+        collected.push(...extractExportedPlatformArray(loweredPlatformMap.get(normalizedApp)));
+      }
+      if (!collected.length) {
+        throw fail('JSON_IMPORT_INVALID', `该 Cockpit 备份中未包含 ${normalizedApp} 应用的账号数据。`);
+      }
+      return collected;
+    }
+    if (parsed && typeof parsed === 'object') return [parsed];
+    return null;
   }
 
   function importJson({ appId, jsonText, maxAllowed = MAX_ACCOUNTS_PER_APP } = {}) {
@@ -2207,11 +3705,7 @@ export function createWorkbenchAccountManager({
     try { parsed = JSON.parse(jsonText); } catch {
       throw fail('JSON_IMPORT_INVALID', 'JSON 格式解析失败，请检查语法。');
     }
-    const rawList = Array.isArray(parsed)
-      ? parsed
-      : Array.isArray(parsed?.accounts)
-        ? parsed.accounts
-        : (parsed && typeof parsed === 'object' ? [parsed] : null);
+    const rawList = extractImportAccountList(parsed, normalizedApp);
     if (!rawList || !rawList.length) {
       throw fail('JSON_IMPORT_INVALID', '未在 JSON 中找到可导入的账号记录。');
     }
@@ -2225,35 +3719,78 @@ export function createWorkbenchAccountManager({
     for (let i = 0; i < rawList.length; i += 1) {
       const item = rawList[i];
       if (!item || typeof item !== 'object') continue;
-      const email = cleanText(item.email || '', 160) || null;
+      const idToken = normalizeNonEmptyString(item.id_token || item.idToken || item.token?.id_token || '', 8192);
+      const email = cleanText(item.email || '', 160) || decodeIdTokenEmailSync(idToken) || null;
       const label = cleanText(item.label || item.name || email || '', 80) || null;
-      const refreshToken = cleanText(
+      const refreshToken = normalizeNonEmptyString(
         item.refresh_token || item.refreshToken || item.token?.refresh_token || '',
-        1024,
-      ) || null;
-      const oauthToken = cleanText(
-        item.access_token || item.accessToken || item.oauthToken || item.apiKey || item.api_key || item.token?.access_token || '',
         2048,
+      );
+      const oauthToken = normalizeNonEmptyString(
+        item.access_token || item.accessToken || item.oauthToken || item.apiKey || item.api_key || item.token?.access_token || '',
+        4096,
+      );
+      const sessionCookie = normalizeNonEmptyString(
+        item.sessionKey || item.session_key || item.sessionCookie || item.session_cookie || '',
+        4096,
+      );
+      const tokenExpiry = cleanText(
+        item.token_expiry || item.tokenExpiry || item.token?.expiry || item.token?.token_expiry || '',
+        64,
       ) || null;
-      const idToken = cleanText(item.id_token || item.idToken || item.token?.id_token || '', 4096) || null;
-      const sessionCookie = cleanText(item.sessionKey || item.session_key || item.sessionCookie || '', 2048) || null;
+      const projectId = cleanText(
+        item.project_id || item.projectId || item.token?.project_id || '',
+        128,
+      ) || null;
       const plan = cleanText(item.plan || item.subscription_tier || item.quota?.subscription_tier || '', 48) || null;
       const tags = sanitizeTags(item.tags);
       const note = cleanText(item.note || item.notes || '', 240);
+      const rawViewerId = normalizedApp === 'metamuse'
+        ? normalizeMetaMuseViewerId(item.viewer_id || item.viewerId || item.extraMeta?.viewerId || item.extraMeta?.viewer_id)
+        : null;
+      const extraMeta = {
+        ...(sessionCookie ? { sessionCookie } : {}),
+        ...(rawViewerId ? { viewerId: rawViewerId } : {}),
+      };
 
-      let targetAlias = cleanText(item.alias || item.id || '', 32);
-      if (!aliasPattern.test(targetAlias)) {
-        if (existingIds.size === 0 && !imported.length && i === 0) targetAlias = 'main';
-        else targetAlias = sanitizeAliasCandidate(email ? email.split('@')[0] : label, 'acct');
+      const rawAlias = cleanText(item.alias || item.id || '', 32);
+      const explicitAlias = aliasPattern.test(rawAlias) ? rawAlias : null;
+      if (!email && !label && !refreshToken && !oauthToken && !sessionCookie && !idToken && !explicitAlias && !rawViewerId) {
+        continue;
       }
-      if (!existingIds.has(targetAlias) && existingIds.size + 1 > cap) {
-        throw fail(
-          cap === 1 ? 'PERSONAL_MULTI_LOGIN_FORBIDDEN' : 'ACCOUNT_LIMIT_REACHED',
-          cap === 1
-            ? '个人版授权仅支持默认单账号槽位（不能多登），多账号导入需升级企业版授权。'
-            : `单个应用最多托管 ${MAX_ACCOUNTS_PER_APP} 个账号。`,
-          cap === 1 ? 403 : 0,
-        );
+
+      const canonicalMatch = findCanonicalAccountMatch(
+        normalizedApp,
+        {
+          id: explicitAlias,
+          appId: normalizedApp,
+          email,
+          refreshToken,
+          oauthToken: oauthToken || sessionCookie,
+          idToken,
+          extraMeta,
+        },
+        { explicitAlias, allowExplicitOverwrite: false },
+      );
+
+      let targetAlias;
+      if (canonicalMatch) {
+        targetAlias = canonicalMatch.record.id;
+      } else {
+        targetAlias = explicitAlias && !existingIds.has(explicitAlias)
+          ? explicitAlias
+          : (existingIds.size === 0 && !imported.length && i === 0
+            ? 'main'
+            : allocateAliasCandidate(normalizedApp, { email, label }, explicitAlias));
+        if (!existingIds.has(targetAlias) && existingIds.size + 1 > cap) {
+          throw fail(
+            cap === 1 ? 'PERSONAL_MULTI_LOGIN_FORBIDDEN' : 'ACCOUNT_LIMIT_REACHED',
+            cap === 1
+              ? '个人版授权仅支持默认单账号槽位（不能多登），多账号导入需升级企业版授权。'
+              : `单个应用最多托管 ${MAX_ACCOUNTS_PER_APP} 个账号。`,
+            cap === 1 ? 403 : 0,
+          );
+        }
       }
       existingIds.add(targetAlias);
       const saved = upsertRecord({
@@ -2272,8 +3809,9 @@ export function createWorkbenchAccountManager({
         oauthToken: oauthToken || sessionCookie,
         refreshToken,
         idToken,
-        tokenExpiry: item.token?.expiry || item.tokenExpiry || null,
-        extraMeta: sessionCookie ? { sessionCookie } : {},
+        tokenExpiry,
+        projectId,
+        extraMeta,
         snapshot: null,
         createdAt: ts,
         updatedAt: ts,
@@ -2290,21 +3828,92 @@ export function createWorkbenchAccountManager({
     });
   }
 
-  function exportJson({ appId = null, accountIds = null } = {}) {
+  function exportJson({ appId = null, accountIds = null, mode = 'sanitized', confirmSensitiveExport = false } = {}) {
     ensureLoaded();
+    const resolvedMode = mode === undefined || mode === null || mode === '' ? 'sanitized' : mode;
+    if (!['sanitized', 'credentials', 'cockpit'].includes(resolvedMode)) {
+      throw fail('EXPORT_MODE_INVALID', '不支持的 JSON 导出模式。');
+    }
+    if (resolvedMode !== 'sanitized' && confirmSensitiveExport !== true) {
+      throw fail('SENSITIVE_EXPORT_UNCONFIRMED', '导出包含账号凭据的 JSON 必须先确认安全提示。');
+    }
     const filterApp = appId ? assertAppId(appId) : null;
     const idFilter = Array.isArray(accountIds) && accountIds.length ? new Set(accountIds.map(String)) : null;
-    const matched = state.accounts
-      .filter(item => (!filterApp || item.appId === filterApp) && (!idFilter || idFilter.has(item.id)))
-      .map(item => projectAccount(item, state.activeByApp[item.appId] || null, state.groups));
-    const jsonText = JSON.stringify({
-      version: 1,
-      kind: 'dingtu-accounts-sanitized',
-      exportedAt: currentIso(),
-      appId: filterApp || 'all',
-      accounts: matched,
-    }, null, 2);
-    return Object.freeze({ count: matched.length, jsonText });
+    const rawMatched = state.accounts
+      .filter(item => (!filterApp || item.appId === filterApp) && (!idFilter || idFilter.has(item.id)));
+
+    if (resolvedMode === 'sanitized') {
+      const matched = rawMatched.map(item => projectAccount(item, state.activeByApp[item.appId] || null, state.groups));
+      const jsonText = JSON.stringify({
+        version: 1,
+        kind: 'dingtu-accounts-sanitized',
+        exportedAt: currentIso(),
+        appId: filterApp || 'all',
+        accounts: matched,
+      }, null, 2);
+      return Object.freeze({ count: matched.length, skippedCount: 0, mode: 'sanitized', jsonText });
+    }
+
+    if (resolvedMode === 'credentials') {
+      const exported = rawMatched.map(item => {
+        const creds = extractRecordCredentials(item);
+        return {
+          id: item.id,
+          appId: item.appId,
+          label: item.label || creds.email || item.id,
+          email: creds.email,
+          plan: item.plan || null,
+          tags: sanitizeTags(item.tags),
+          note: typeof item.note === 'string' ? item.note : '',
+          ...(creds.refresh_token ? { refresh_token: creds.refresh_token } : {}),
+          ...(creds.access_token ? { access_token: creds.access_token } : {}),
+          ...(creds.id_token ? { id_token: creds.id_token } : {}),
+          ...(creds.token_expiry ? { token_expiry: creds.token_expiry } : {}),
+          ...(creds.project_id ? { project_id: creds.project_id } : {}),
+          ...(creds.session_key ? { session_key: creds.session_key } : {}),
+          ...(creds.viewer_id ? { viewer_id: creds.viewer_id } : {}),
+        };
+      });
+      const jsonText = JSON.stringify({
+        version: 1,
+        kind: 'dingtu-accounts-credentials',
+        exportedAt: currentIso(),
+        appId: filterApp || 'all',
+        accounts: exported,
+      }, null, 2);
+      return Object.freeze({ count: exported.length, skippedCount: 0, mode: 'credentials', jsonText });
+    }
+
+    // mode === 'cockpit': top-level array directly compatible with Cockpit Tools
+    let skippedCount = 0;
+    const cockpitEntries = [];
+    for (const item of rawMatched) {
+      const creds = extractRecordCredentials(item);
+      if (item.appId === 'antigravity') {
+        if (!creds.refresh_token) {
+          skippedCount += 1;
+          continue;
+        }
+        cockpitEntries.push({
+          email: creds.email || item.label || item.id,
+          refresh_token: creds.refresh_token,
+        });
+      } else {
+        if (!creds.refresh_token && !creds.access_token && !creds.id_token && !creds.session_key) {
+          skippedCount += 1;
+          continue;
+        }
+        cockpitEntries.push({
+          email: creds.email || item.label || item.id,
+          ...(creds.refresh_token ? { refresh_token: creds.refresh_token } : {}),
+          ...(creds.access_token ? { access_token: creds.access_token } : {}),
+          ...(creds.id_token ? { id_token: creds.id_token } : {}),
+          ...(creds.session_key ? { session_key: creds.session_key } : {}),
+        });
+      }
+    }
+    const jsonText = JSON.stringify(cockpitEntries, null, 2);
+    return Object.freeze({ count: cockpitEntries.length, skippedCount, mode: 'cockpit', jsonText });
   }
 
   function updateMeta({ appId, accountId, label = '', plan = '', tags = [], note = '' } = {}) {
@@ -2330,8 +3939,11 @@ export function createWorkbenchAccountManager({
     const normalizedApp = assertAppId(appId);
     const toDelete = new Set((Array.isArray(accountIds) ? accountIds : []).filter(x => typeof x === 'string' && aliasPattern.test(x)));
     let removedCount = 0;
+    const removedRecords = [];
     state.accounts = state.accounts.filter(item => {
       if (item.appId === normalizedApp && toDelete.has(item.id)) {
+        clearVerificationUrlFresh(normalizedApp, item.id);
+        removedRecords.push(item);
         removedCount += 1;
         return false;
       }
@@ -2343,6 +3955,7 @@ export function createWorkbenchAccountManager({
       else delete state.activeByApp[normalizedApp];
     }
     if (removedCount > 0) saveVault();
+    cleanupOrphanVerifyProfileDirs(removedRecords);
     return Object.freeze({ removedCount, ...list(normalizedApp) });
   }
 
@@ -2559,20 +4172,38 @@ export function createWorkbenchAccountManager({
     } else if (normalizedApp === 'claude-code') {
       const credsPath = path.join(homeDir, '.claude', '.credentials.json');
       const cfgPath = path.join(homeDir, '.claude.json');
+      const isMac = platform === 'macos' || platform === 'darwin';
       const targetEmail = normalizeEmail(target.email);
+      const readCurrentClaudeCreds = () => {
+        if (isMac) {
+          const kc = readClaudeCodeKeychainCredentials({ platform, execMacKeychain });
+          if (kc?.parsed) return { obj: kc.parsed, buf: Buffer.from(kc.raw, 'utf8'), fromKeychain: true };
+        }
+        if (existsSync(credsPath)) {
+          const buf = readFileSync(credsPath);
+          return { obj: parseJsonObject(buf) || {}, buf, fromKeychain: false };
+        }
+        return { obj: {}, buf: null, fromKeychain: false };
+      };
+      const writeClaudeCredsObject = credsObj => {
+        const nextBuf = Buffer.from(JSON.stringify(credsObj, null, 2), 'utf8');
+        let wroteKeychain = false;
+        if (isMac) {
+          wroteKeychain = writeClaudeCodeKeychainCredentials({ platform, payloadObj: credsObj, execMacKeychain });
+        }
+        if (!isMac || !wroteKeychain || existsSync(credsPath)) {
+          atomicWriteBuffer(credsPath, nextBuf);
+        }
+        return { nextBuf, wroteKeychain };
+      };
       try {
-        if (prevAccount && (existsSync(credsPath) || existsSync(cfgPath))) {
-          let prevCreds = null;
-          let prevCredsB64 = null;
-          let prevOauthAcct = null;
-          if (existsSync(credsPath)) {
-            const buf = readFileSync(credsPath);
-            prevCredsB64 = buf.toString('base64');
-            prevCreds = parseJsonObject(buf)?.claudeAiOauth || null;
-          }
-          if (existsSync(cfgPath)) {
-            prevOauthAcct = parseJsonObject(readFileSync(cfgPath))?.oauthAccount || null;
-          }
+        const existingCreds = readCurrentClaudeCreds();
+        if (prevAccount && (existingCreds.buf || existsSync(cfgPath))) {
+          const prevCredsB64 = existingCreds.buf ? existingCreds.buf.toString('base64') : null;
+          const prevCreds = existingCreds.obj?.claudeAiOauth || null;
+          const prevOauthAcct = existsSync(cfgPath)
+            ? (parseJsonObject(readFileSync(cfgPath))?.oauthAccount || null)
+            : null;
           if (diskIdentityMatchesPrevAccount(prevOauthAcct?.emailAddress, prevAccount)) {
             prevAccount.snapshot = {
               kind: 'claude-code-dual',
@@ -2580,6 +4211,7 @@ export function createWorkbenchAccountManager({
               payloadBase64: prevCredsB64,
               claudeAiOauth: prevCreds,
               oauthAccount: prevOauthAcct,
+              ...(existingCreds.fromKeychain ? { keychainBacked: true } : {}),
             };
           }
         }
@@ -2589,13 +4221,19 @@ export function createWorkbenchAccountManager({
           throw fail('ACCOUNT_SWITCH_FAILED', '检测到该 Claude Code 账号快照与目标邮箱不一致，已拒绝写入，请重新授权。');
         }
         if (!snapConflict && target.snapshot?.kind === 'claude-code-dual') {
-          let curCredsObj = existsSync(credsPath) ? (parseJsonObject(readFileSync(credsPath)) || {}) : {};
+          const curCredsObj = { ...(existingCreds.obj || {}) };
           if (target.snapshot.claudeAiOauth) {
             curCredsObj.claudeAiOauth = target.snapshot.claudeAiOauth;
-            atomicWriteBuffer(credsPath, Buffer.from(JSON.stringify(curCredsObj, null, 2), 'utf8'));
+            writeClaudeCredsObject(curCredsObj);
             switchedLocalFile = true;
           } else if (typeof target.snapshot.payloadBase64 === 'string') {
-            atomicWriteBuffer(credsPath, Buffer.from(target.snapshot.payloadBase64, 'base64'));
+            const rawSnapBuf = Buffer.from(target.snapshot.payloadBase64, 'base64');
+            const parsedSnap = parseJsonObject(rawSnapBuf);
+            if (isMac && parsedSnap) {
+              writeClaudeCredsObject({ ...curCredsObj, ...parsedSnap });
+            } else {
+              atomicWriteBuffer(credsPath, rawSnapBuf);
+            }
             switchedLocalFile = true;
           }
           const targetOauthAcct = target.snapshot.oauthAccount || target.extraMeta?.claudeOauthAccount;
@@ -2606,18 +4244,23 @@ export function createWorkbenchAccountManager({
             switchedLocalFile = true;
           }
         } else if (!snapConflict && target.snapshot?.kind === 'file' && typeof target.snapshot.payloadBase64 === 'string') {
-          atomicWriteBuffer(credsPath, Buffer.from(target.snapshot.payloadBase64, 'base64'));
+          const rawSnapBuf = Buffer.from(target.snapshot.payloadBase64, 'base64');
+          const parsedSnap = parseJsonObject(rawSnapBuf);
+          if (isMac && parsedSnap) {
+            writeClaudeCredsObject({ ...(existingCreds.obj || {}), ...parsedSnap });
+          } else {
+            atomicWriteBuffer(credsPath, rawSnapBuf);
+          }
           switchedLocalFile = true;
         } else if (target.oauthToken) {
-          const curCredsObj = existsSync(credsPath) ? (parseJsonObject(readFileSync(credsPath)) || {}) : {};
+          const curCredsObj = { ...(existingCreds.obj || {}) };
           const nextCreds = {
             accessToken: target.oauthToken,
             ...(target.refreshToken ? { refreshToken: target.refreshToken } : {}),
             ...(target.plan ? { subscriptionType: target.plan } : {}),
           };
           curCredsObj.claudeAiOauth = nextCreds;
-          const nextCredsBuf = Buffer.from(JSON.stringify(curCredsObj, null, 2), 'utf8');
-          atomicWriteBuffer(credsPath, nextCredsBuf);
+          const { nextBuf: nextCredsBuf, wroteKeychain } = writeClaudeCredsObject(curCredsObj);
           const extraAcct = target.extraMeta?.claudeOauthAccount;
           const cleanExtraAcct = extraAcct && !targetEmailConflicts(extraAcct.emailAddress, target) ? extraAcct : null;
           let writtenOauthAcct = cleanExtraAcct;
@@ -2642,6 +4285,7 @@ export function createWorkbenchAccountManager({
             payloadBase64: nextCredsBuf.toString('base64'),
             claudeAiOauth: nextCreds,
             oauthAccount: writtenOauthAcct,
+            ...(wroteKeychain ? { keychainBacked: true } : {}),
           };
           switchedLocalFile = true;
         }
@@ -2653,7 +4297,7 @@ export function createWorkbenchAccountManager({
         }
       } catch (err) {
         if (err?.code === 'ACCOUNT_SWITCH_FAILED') throw err;
-        throw fail('ACCOUNT_SWITCH_FAILED', '切换 Claude Code 凭据失败，请确认未占用 ~/.claude/.credentials.json。');
+        throw fail('ACCOUNT_SWITCH_FAILED', '切换 Claude Code 凭据失败，请确认未占用 ~/.claude/.credentials.json 或系统钥匙串权限正常。');
       }
     } else if (normalizedApp === 'gemini-cli') {
       const oauthPath = path.join(homeDir, '.gemini', 'oauth_creds.json');
@@ -3281,6 +4925,22 @@ export function createWorkbenchAccountManager({
       return false;
     }
 
+    // Strict per-account isolated Keep-Alive agent helper for multi-step agents
+    // (OAuth refresh -> quota query -> 401 retry, or multi-endpoint / multi-step session probes).
+    // Reuses TLS tunnel only within THIS single account refresh and destroys immediately in finally.
+    const withAccountProxyAgent = async fn => {
+      const accountAgent = proxyUrl && typeof createProxyAgentImpl === 'function'
+        ? createProxyAgentImpl(proxyUrl, { maxSockets: 2, maxFreeSockets: 1 })
+        : null;
+      try {
+        return await fn(accountAgent);
+      } finally {
+        if (accountAgent && typeof accountAgent.destroy === 'function') {
+          try { accountAgent.destroy(); } catch {}
+        }
+      }
+    };
+
     try {
       if (record.appId === 'metamuse') {
         const storedCookieHeader = record.extraMeta?.cookieHeader
@@ -3289,18 +4949,19 @@ export function createWorkbenchAccountManager({
             : (record.extraMeta?.sessionCookie
               ? `${record.extraMeta?.cookieName || 'session'}=${record.extraMeta.sessionCookie}`
               : null));
-        const museRes = await probeMetaMuseWithFetch({
+        const museRes = await withAccountProxyAgent(accountAgent => probeMetaMuseWithFetch({
           fetchFn: async (url, init = {}) => httpRequestWithProxy({
             url,
             method: init.method || 'GET',
             headers: init.headers || {},
             ...(init.body !== undefined ? { body: init.body } : {}),
             proxyUrl,
+            proxyAgent: accountAgent,
             fetchImpl,
           }),
           cookieHeader: storedCookieHeader,
           accessToken: record.oauthToken || null,
-        });
+        }));
         record.lastCheckedAt = ts;
         if (museRes.unauthenticated) {
           return applyQuotaFailureToRecord(record, {
@@ -3342,390 +5003,427 @@ export function createWorkbenchAccountManager({
 
       if (record.appId === 'antigravity' || record.appId === 'gemini-cli') {
         const isGeminiCli = record.appId === 'gemini-cli';
-        const doRefresh = () => isGeminiCli
-          ? refreshGeminiCliToken({
-            refreshToken: record.refreshToken,
-            ...(record.extraMeta?.clientId ? { clientId: record.extraMeta.clientId } : {}),
-            ...(record.extraMeta?.clientSecret ? { clientSecret: record.extraMeta.clientSecret } : {}),
-            proxyUrl,
-            fetchImpl,
-          })
-          : refreshAntigravityToken({ refreshToken: record.refreshToken, proxyUrl, fetchImpl });
+        return await withAccountProxyAgent(async accountAgent => {
+          const doRefresh = () => isGeminiCli
+            ? refreshGeminiCliToken({
+              refreshToken: record.refreshToken,
+              ...(record.extraMeta?.clientId ? { clientId: record.extraMeta.clientId } : {}),
+              ...(record.extraMeta?.clientSecret ? { clientSecret: record.extraMeta.clientSecret } : {}),
+              proxyUrl,
+              proxyAgent: accountAgent,
+              fetchImpl,
+            })
+            : refreshAntigravityToken({ refreshToken: record.refreshToken, proxyUrl, proxyAgent: accountAgent, fetchImpl });
 
-        let accessToken = record.oauthToken;
-        if (record.refreshToken && (!accessToken || isTokenExpiringSoon(record.tokenExpiry, currentMs()))) {
-          const refreshed = await doRefresh();
-          accessToken = refreshed.accessToken;
-          record.oauthToken = refreshed.accessToken;
-          record.refreshToken = refreshed.refreshToken || record.refreshToken;
-          record.idToken = refreshed.idToken || record.idToken;
-          record.tokenExpiry = refreshed.expiry || record.tokenExpiry;
-        }
-        let qRes;
-        try {
-          qRes = await fetchAntigravityQuota({ accessToken, proxyUrl, fetchImpl, nowMs: currentMs() });
-        } catch (err) {
-          // Only refresh OAuth token and retry on explicit 401 / auth failures; never trigger a second
-          // full endpoint scan on network timeouts, 403 forbidden, 429 rate-limit, or 5xx errors.
-          if (record.refreshToken && isAntigravityAuthError(err)) {
+          let accessToken = record.oauthToken;
+          if (record.refreshToken && (!accessToken || isTokenExpiringSoon(record.tokenExpiry, currentMs()))) {
             const refreshed = await doRefresh();
             accessToken = refreshed.accessToken;
             record.oauthToken = refreshed.accessToken;
             record.refreshToken = refreshed.refreshToken || record.refreshToken;
+            record.idToken = refreshed.idToken || record.idToken;
             record.tokenExpiry = refreshed.expiry || record.tokenExpiry;
-            qRes = await fetchAntigravityQuota({ accessToken, proxyUrl, fetchImpl, nowMs: currentMs() });
-          } else {
-            throw err;
           }
-        }
-        record.lastCheckedAt = ts;
-        record.plan = qRes.plan || record.plan;
-        record.projectId = qRes.projectId || record.projectId;
-        record.credits = qRes.credits || [];
-        record.quotas = preserveValidAntigravityPartnerQuotas(qRes.quotas || [], record.quotas, currentMs());
-        if (record.quotas.length) record.status = 'ready';
-        record.quotaState = record.quotas.length ? 'synced' : 'refresh_failed';
-        record.lastError = record.quotas.length ? null : '未返回可用模型配额';
-        return record.quotas.length > 0;
-      }
-
-      if (record.appId === 'claude-code') {
-        const fetchCcUsage = async tok => httpRequestWithProxy({
-          url: 'https://api.anthropic.com/api/oauth/usage',
-          headers: {
-            Accept: 'application/json',
-            Authorization: `Bearer ${tok}`,
-            'anthropic-beta': 'oauth-2025-04-20',
-            'User-Agent': 'dingtu-workbench/0.2.0',
-          },
-          proxyUrl,
-          fetchImpl,
-        });
-        let tok = record.oauthToken;
-        let refreshErr = null;
-        if (record.refreshToken && (!tok || isTokenExpiringSoon(record.tokenExpiry, currentMs()))) {
+          let qRes;
           try {
-            const ref = await refreshClaudeCodeToken({ refreshToken: record.refreshToken, proxyUrl, fetchImpl });
-            tok = ref.accessToken;
-            record.oauthToken = ref.accessToken;
-            record.refreshToken = ref.refreshToken || record.refreshToken;
-            record.tokenExpiry = ref.expiry;
+            qRes = await fetchAntigravityQuota({ accessToken, proxyUrl, proxyAgent: accountAgent, fetchImpl, nowMs: currentMs(), onAudit: audit });
           } catch (err) {
-            refreshErr = err;
-          }
-        }
-        let res = await fetchCcUsage(tok);
-        if (res.status === 401 && record.refreshToken) {
-          try {
-            const ref = await refreshClaudeCodeToken({ refreshToken: record.refreshToken, proxyUrl, fetchImpl });
-            tok = ref.accessToken;
-            record.oauthToken = ref.accessToken;
-            record.refreshToken = ref.refreshToken || record.refreshToken;
-            record.tokenExpiry = ref.expiry;
-            refreshErr = null;
-            res = await fetchCcUsage(tok);
-          } catch (err) {
-            refreshErr = err;
-          }
-        }
-        record.lastCheckedAt = ts;
-        if (!res.ok || !res.data) {
-          return applyQuotaFailureToRecord(record, {
-            appLabel: 'Claude Code',
-            status: res.status,
-            data: res.data,
-            refreshErr,
-            defaultMessage: `Anthropic 用量接口返回状态 ${res.status || 'network'}`,
-          });
-        }
-        const quotas = extractAnthropicWindowQuotas(res.data, { includeModels: true });
-        if (quotas.length) record.status = 'ready';
-        record.quotas = quotas;
-        record.quotaState = quotas.length ? 'synced' : 'refresh_failed';
-        record.lastError = quotas.length ? null : '未返回 Claude Code 用量周期数据';
-        return quotas.length > 0;
-      }
-
-      if (record.appId === 'claude-desktop' || record.appId === 'claude') {
-        const sessionCookie = record.extraMeta?.sessionCookie
-          || (typeof record.oauthToken === 'string' && record.oauthToken.startsWith('sk-ant-sid') ? record.oauthToken : null);
-        if (sessionCookie) {
-          const cookieHdr = record.extraMeta?.cookieHeader && record.extraMeta.cookieHeader.includes('sessionKey=')
-            ? record.extraMeta.cookieHeader
-            : `sessionKey=${sessionCookie}`;
-          const claudeWebHeaders = {
-            Accept: 'application/json',
-            Cookie: cookieHdr,
-            Referer: 'https://claude.ai/chats',
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36',
-          };
-          if (!record.email || /已授权会话|默认安全容器/i.test(record.label || '')) {
-            const bootRes = await httpRequestWithProxy({
-              url: 'https://claude.ai/api/bootstrap',
-              headers: claudeWebHeaders,
-              proxyUrl,
-              fetchImpl,
-            }).catch(() => null);
-            const bootEmail = cleanText(
-              bootRes?.data?.account?.email_address
-                || bootRes?.data?.account?.email
-                || bootRes?.data?.user?.email
-                || '',
-              160,
-            );
-            if (bootEmail && bootEmail.includes('@')) {
-              record.email = bootEmail;
-              if (!record.label || /已授权会话|默认安全容器|^Claude/i.test(record.label)) {
-                record.label = bootEmail;
-              }
-            }
-          }
-          const orgRes = await httpRequestWithProxy({
-            url: 'https://claude.ai/api/organizations',
-            headers: claudeWebHeaders,
-            proxyUrl,
-            fetchImpl,
-          });
-          if (orgRes.ok && Array.isArray(orgRes.data) && orgRes.data.length) {
-            const org = orgRes.data[0];
-            const orgId = org.uuid || org.id;
-            if (org.rate_limit_tier || (Array.isArray(org.capabilities) && org.capabilities.length)) {
-              const tierStr = String(org.rate_limit_tier || org.capabilities.join(' ')).toUpperCase();
-              if (tierStr.includes('MAX')) record.plan = 'MAX';
-              else if (tierStr.includes('PRO')) record.plan = 'PRO';
-              else if (tierStr.includes('TEAM') || tierStr.includes('ENTERPRISE')) record.plan = 'TEAM';
-              else record.plan = record.plan || 'FREE';
-            }
-            const usageRes = await httpRequestWithProxy({
-              url: `https://claude.ai/api/organizations/${encodeURIComponent(orgId)}/usage`,
-              headers: claudeWebHeaders,
-              proxyUrl,
-              fetchImpl,
-            });
-            record.lastCheckedAt = ts;
-            if (usageRes.ok && usageRes.data) {
-              const quotas = extractAnthropicWindowQuotas(usageRes.data, { includeModels: true });
-              record.status = 'ready';
-              record.quotas = quotas;
-              record.quotaState = quotas.length ? 'synced' : 'local_detected';
-              record.lastError = quotas.length ? null : '当前组织未返回用量字段';
-              return quotas.length > 0;
-            }
-            if (String(record.plan || '').toUpperCase() === 'FREE') {
-              record.status = 'ready';
-              record.quotas = [
-                { id: 'five_hour', label: '5h 限额', remainingPct: null, usedText: '可用', statusHint: '免费版按会话动态限额', resetAt: null, tone: 'neutral' },
-                { id: 'seven_day', label: '7d 限额', remainingPct: null, usedText: '—', statusHint: '升级 Pro/Max 解锁周窗口明细', resetAt: null, tone: 'neutral' },
-              ];
-              record.quotaState = 'synced';
-              record.lastError = null;
-              return true;
+            // Only refresh OAuth token and retry on explicit 401 / auth failures; never trigger a second
+            // full endpoint scan on network timeouts, 403 forbidden, 429 rate-limit, or 5xx errors.
+            if (record.refreshToken && isAntigravityAuthError(err)) {
+              const refreshed = await doRefresh();
+              accessToken = refreshed.accessToken;
+              record.oauthToken = refreshed.accessToken;
+              record.refreshToken = refreshed.refreshToken || record.refreshToken;
+              record.tokenExpiry = refreshed.expiry || record.tokenExpiry;
+              qRes = await fetchAntigravityQuota({ accessToken, proxyUrl, proxyAgent: accountAgent, fetchImpl, nowMs: currentMs(), onAudit: audit });
+            } else {
+              throw err;
             }
           }
           record.lastCheckedAt = ts;
-          return applyQuotaFailureToRecord(record, {
-            appLabel: 'Claude',
-            status: orgRes.status,
-            data: orgRes.data,
-            defaultMessage: `claude.ai 会话查询失败 (${orgRes.status || 'network'})`,
-          });
-        }
-        // Fallback: OAuth token supplied
-        const oauthRes = await httpRequestWithProxy({
-          url: 'https://api.anthropic.com/api/oauth/usage',
-          headers: {
-            Accept: 'application/json',
-            Authorization: `Bearer ${record.oauthToken}`,
-            'anthropic-beta': 'oauth-2025-04-20',
-            'User-Agent': 'dingtu-workbench/0.2.0',
-          },
-          proxyUrl,
-          fetchImpl,
+          record.plan = qRes.plan || record.plan;
+          record.projectId = qRes.projectId || record.projectId;
+          record.credits = qRes.credits || [];
+          record.quotas = preserveValidAntigravityPartnerQuotas(qRes.quotas || [], record.quotas, currentMs());
+          record.modelQuotas = [];
+          if (qRes.validationRequired) {
+            const freshUrl = sanitizeVerificationUrl(qRes.validationUrl) || null;
+            const resolvedUrl = freshUrl || sanitizeVerificationUrl(record.verificationUrl) || null;
+            record.status = 'verification_required';
+            record.verificationUrl = resolvedUrl;
+            record.quotaState = 'refresh_failed';
+            record.lastError = `${isGeminiCli ? 'Gemini CLI' : 'Antigravity'} 账号需要完成验证（Verify）后才能继续使用，请在定途隔离浏览器中完成核验`;
+            if (freshUrl) markVerificationUrlFresh(record.appId, record.id, freshUrl);
+            audit('account_verification_detected', {
+              stage: 'refresh_quota',
+              status: 200,
+              reason: 'VALIDATION_REQUIRED',
+              validationRequired: true,
+              hasVerificationUrl: Boolean(resolvedUrl),
+              ...(resolvedUrl ? { hostname: extractSafeHostname(resolvedUrl) } : {}),
+            });
+            return false;
+          }
+          const hasAnyQuota = record.quotas.length > 0 || record.modelQuotas.length > 0;
+          if (hasAnyQuota) {
+            record.status = 'ready';
+            record.verificationUrl = null;
+            clearVerificationUrlFresh(record.appId, record.id);
+          }
+          record.quotaState = hasAnyQuota ? 'synced' : 'refresh_failed';
+          record.lastError = hasAnyQuota ? null : '未返回可用模型配额';
+          return hasAnyQuota;
         });
-        record.lastCheckedAt = ts;
-        if (!oauthRes.ok || !oauthRes.data) {
-          return applyQuotaFailureToRecord(record, {
-            appLabel: 'Claude',
-            status: oauthRes.status,
-            data: oauthRes.data,
-            defaultMessage: `Claude 额度查询失败 (${oauthRes.status || 'network'})`,
+      }
+
+      if (record.appId === 'claude-code') {
+        return await withAccountProxyAgent(async accountAgent => {
+          const fetchCcUsage = async tok => httpRequestWithProxy({
+            url: 'https://api.anthropic.com/api/oauth/usage',
+            headers: {
+              Accept: 'application/json',
+              Authorization: `Bearer ${tok}`,
+              'anthropic-beta': 'oauth-2025-04-20',
+              'User-Agent': 'dingtu-workbench/0.2.0',
+            },
+            proxyUrl,
+            proxyAgent: accountAgent,
+            fetchImpl,
           });
-        }
-        const quotas = extractAnthropicWindowQuotas(oauthRes.data, { includeModels: false });
-        if (quotas.length) record.status = 'ready';
-        record.quotas = quotas;
-        record.quotaState = quotas.length ? 'synced' : 'refresh_failed';
-        record.lastError = quotas.length ? null : '未返回 Claude 配额字段';
-        return quotas.length > 0;
+          let tok = record.oauthToken;
+          let refreshErr = null;
+          if (record.refreshToken && (!tok || isTokenExpiringSoon(record.tokenExpiry, currentMs()))) {
+            try {
+              const ref = await refreshClaudeCodeToken({ refreshToken: record.refreshToken, proxyUrl, proxyAgent: accountAgent, fetchImpl });
+              tok = ref.accessToken;
+              record.oauthToken = ref.accessToken;
+              record.refreshToken = ref.refreshToken || record.refreshToken;
+              record.tokenExpiry = ref.expiry;
+            } catch (err) {
+              refreshErr = err;
+            }
+          }
+          let res = tok ? await fetchCcUsage(tok) : { ok: false, status: refreshErr?.status || 401, data: refreshErr?.upstreamData || null };
+          if (res.status === 401 && record.refreshToken) {
+            try {
+              const ref = await refreshClaudeCodeToken({ refreshToken: record.refreshToken, proxyUrl, proxyAgent: accountAgent, fetchImpl });
+              tok = ref.accessToken;
+              record.oauthToken = ref.accessToken;
+              record.refreshToken = ref.refreshToken || record.refreshToken;
+              record.tokenExpiry = ref.expiry;
+              refreshErr = null;
+              res = await fetchCcUsage(tok);
+            } catch (err) {
+              refreshErr = err;
+            }
+          }
+          record.lastCheckedAt = ts;
+          if (!res.ok || !res.data) {
+            return applyQuotaFailureToRecord(record, {
+              appLabel: 'Claude Code',
+              status: res.status,
+              data: res.data,
+              refreshErr,
+              defaultMessage: `Anthropic 用量接口返回状态 ${res.status || 'network'}`,
+            });
+          }
+          const quotas = extractAnthropicWindowQuotas(res.data, { includeModels: true, nowMs: currentMs() });
+          if (quotas.length) record.status = 'ready';
+          record.quotas = quotas;
+          record.quotaState = quotas.length ? 'synced' : 'refresh_failed';
+          record.lastError = quotas.length ? null : '未返回 Claude Code 用量周期数据';
+          return quotas.length > 0;
+        });
+      }
+
+      if (record.appId === 'claude-desktop' || record.appId === 'claude') {
+        return await withAccountProxyAgent(async accountAgent => {
+          const sessionCookie = record.extraMeta?.sessionCookie
+            || (typeof record.oauthToken === 'string' && record.oauthToken.startsWith('sk-ant-sid') ? record.oauthToken : null);
+          if (sessionCookie) {
+            const cookieHdr = record.extraMeta?.cookieHeader && record.extraMeta.cookieHeader.includes('sessionKey=')
+              ? record.extraMeta.cookieHeader
+              : `sessionKey=${sessionCookie}`;
+            const claudeWebHeaders = {
+              Accept: 'application/json',
+              Cookie: cookieHdr,
+              Referer: 'https://claude.ai/chats',
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36',
+            };
+            if (!record.email || /已授权会话|默认安全容器/i.test(record.label || '')) {
+              const bootRes = await httpRequestWithProxy({
+                url: 'https://claude.ai/api/bootstrap',
+                headers: claudeWebHeaders,
+                proxyUrl,
+                proxyAgent: accountAgent,
+                fetchImpl,
+              }).catch(() => null);
+              const bootEmail = cleanText(
+                bootRes?.data?.account?.email_address
+                  || bootRes?.data?.account?.email
+                  || bootRes?.data?.user?.email
+                  || '',
+                160,
+              );
+              if (bootEmail && bootEmail.includes('@')) {
+                record.email = bootEmail;
+                if (!record.label || /已授权会话|默认安全容器|^Claude/i.test(record.label)) {
+                  record.label = bootEmail;
+                }
+              }
+            }
+            const orgRes = await httpRequestWithProxy({
+              url: 'https://claude.ai/api/organizations',
+              headers: claudeWebHeaders,
+              proxyUrl,
+              proxyAgent: accountAgent,
+              fetchImpl,
+            });
+            if (orgRes.ok && Array.isArray(orgRes.data) && orgRes.data.length) {
+              const org = orgRes.data[0];
+              const orgId = org.uuid || org.id;
+              const normalizedPlan = normalizeClaudePlanLabel(org.rate_limit_tier)
+                || normalizeClaudePlanLabel(org.organization_type)
+                || normalizeClaudePlanLabel(Array.isArray(org.capabilities) ? org.capabilities.join(' ') : '');
+              if (normalizedPlan) record.plan = normalizedPlan;
+              else if (org.rate_limit_tier || (Array.isArray(org.capabilities) && org.capabilities.length)) {
+                record.plan = record.plan || 'FREE';
+              }
+              const usageRes = await httpRequestWithProxy({
+                url: `https://claude.ai/api/organizations/${encodeURIComponent(orgId)}/usage`,
+                headers: claudeWebHeaders,
+                proxyUrl,
+                proxyAgent: accountAgent,
+                fetchImpl,
+              });
+              record.lastCheckedAt = ts;
+              if (usageRes.ok && usageRes.data) {
+                const quotas = extractAnthropicWindowQuotas(usageRes.data, { includeModels: true, nowMs: currentMs() });
+                record.status = 'ready';
+                record.quotas = quotas;
+                record.quotaState = quotas.length ? 'synced' : 'local_detected';
+                record.lastError = quotas.length ? null : '当前组织未返回用量字段';
+                return quotas.length > 0;
+              }
+              if (String(record.plan || '').toUpperCase() === 'FREE') {
+                record.status = 'ready';
+                record.quotas = [
+                  { id: 'five_hour', label: '5h 限额', remainingPct: null, usedText: '可用', statusHint: '免费版按会话动态限额', resetAt: null, tone: 'neutral' },
+                  { id: 'seven_day', label: '7d 限额', remainingPct: null, usedText: '—', statusHint: '升级 Pro/Max 解锁周窗口明细', resetAt: null, tone: 'neutral' },
+                ];
+                record.quotaState = 'synced';
+                record.lastError = null;
+                return true;
+              }
+            }
+            record.lastCheckedAt = ts;
+            return applyQuotaFailureToRecord(record, {
+              appLabel: 'Claude',
+              status: orgRes.status,
+              data: orgRes.data,
+              defaultMessage: `claude.ai 会话查询失败 (${orgRes.status || 'network'})`,
+            });
+          }
+          // Fallback: OAuth token supplied (aligned with Claude Code OAuth refresh + full window extraction)
+          const callOauthUsage = async tok => httpRequestWithProxy({
+            url: 'https://api.anthropic.com/api/oauth/usage',
+            headers: {
+              Accept: 'application/json',
+              Authorization: `Bearer ${tok}`,
+              'anthropic-beta': 'oauth-2025-04-20',
+              'User-Agent': 'dingtu-workbench/0.2.0',
+            },
+            proxyUrl,
+            proxyAgent: accountAgent,
+            fetchImpl,
+          });
+          let tok = record.oauthToken;
+          let refreshErr = null;
+          if (record.refreshToken && (!tok || isTokenExpiringSoon(record.tokenExpiry, currentMs()))) {
+            try {
+              const ref = await refreshClaudeCodeToken({ refreshToken: record.refreshToken, proxyUrl, proxyAgent: accountAgent, fetchImpl });
+              tok = ref.accessToken;
+              record.oauthToken = ref.accessToken;
+              record.refreshToken = ref.refreshToken || record.refreshToken;
+              record.tokenExpiry = ref.expiry;
+            } catch (err) {
+              refreshErr = err;
+            }
+          }
+          let oauthRes = tok ? await callOauthUsage(tok) : { ok: false, status: refreshErr?.status || 401, data: refreshErr?.upstreamData || null };
+          if (oauthRes.status === 401 && record.refreshToken) {
+            try {
+              const ref = await refreshClaudeCodeToken({ refreshToken: record.refreshToken, proxyUrl, proxyAgent: accountAgent, fetchImpl });
+              tok = ref.accessToken;
+              record.oauthToken = ref.accessToken;
+              record.refreshToken = ref.refreshToken || record.refreshToken;
+              record.tokenExpiry = ref.expiry;
+              refreshErr = null;
+              oauthRes = await callOauthUsage(tok);
+            } catch (err) {
+              refreshErr = err;
+            }
+          }
+          record.lastCheckedAt = ts;
+          if (!oauthRes.ok || !oauthRes.data) {
+            return applyQuotaFailureToRecord(record, {
+              appLabel: 'Claude',
+              status: oauthRes.status,
+              data: oauthRes.data,
+              refreshErr,
+              defaultMessage: `Claude 额度查询失败 (${oauthRes.status || 'network'})`,
+            });
+          }
+          const quotas = extractAnthropicWindowQuotas(oauthRes.data, { includeModels: true, nowMs: currentMs() });
+          if (quotas.length) record.status = 'ready';
+          record.quotas = quotas;
+          record.quotaState = quotas.length ? 'synced' : 'refresh_failed';
+          record.lastError = quotas.length ? null : '未返回 Claude 配额字段';
+          return quotas.length > 0;
+        });
       }
 
       if (record.appId === 'codex' || record.appId === 'codex-desktop') {
-        const callWham = async tok => {
-          const headers = {
-            Accept: 'application/json',
-            Authorization: `Bearer ${tok}`,
-            'User-Agent': 'dingtu-workbench/0.2.0',
+        return await withAccountProxyAgent(async accountAgent => {
+          const callWham = async tok => {
+            const headers = {
+              Accept: 'application/json',
+              Authorization: `Bearer ${tok}`,
+              'User-Agent': 'dingtu-workbench/0.2.0',
+            };
+            const accountId = extractCodexAccountIdFallback(record, tok);
+            if (accountId) headers['ChatGPT-Account-Id'] = accountId;
+            return httpRequestWithProxy({
+              url: 'https://chatgpt.com/backend-api/wham/usage',
+              headers,
+              proxyUrl,
+              proxyAgent: accountAgent,
+              fetchImpl,
+            });
           };
-          if (record.extraMeta?.accountId) headers['ChatGPT-Account-Id'] = record.extraMeta.accountId;
-          return httpRequestWithProxy({
-            url: 'https://chatgpt.com/backend-api/wham/usage',
-            headers,
-            proxyUrl,
-            fetchImpl,
-          });
-        };
-        let tok = record.oauthToken;
-        let refreshErr = null;
-        if (record.refreshToken && (!tok || isTokenExpiringSoon(record.tokenExpiry, currentMs()))) {
-          try {
-            const ref = await refreshCodexToken({ refreshToken: record.refreshToken, proxyUrl, fetchImpl });
-            tok = ref.accessToken;
-            record.oauthToken = ref.accessToken;
-            record.refreshToken = ref.refreshToken || record.refreshToken;
-            record.idToken = ref.idToken || record.idToken;
-            record.tokenExpiry = ref.expiry;
-          } catch (err) {
-            refreshErr = err;
+          let tok = record.oauthToken;
+          let refreshErr = null;
+          if (record.refreshToken && (!tok || isTokenExpiringSoon(record.tokenExpiry, currentMs()))) {
+            try {
+              const ref = await refreshCodexToken({ refreshToken: record.refreshToken, proxyUrl, proxyAgent: accountAgent, fetchImpl });
+              tok = ref.accessToken;
+              record.oauthToken = ref.accessToken;
+              record.refreshToken = ref.refreshToken || record.refreshToken;
+              record.idToken = ref.idToken || record.idToken;
+              record.tokenExpiry = ref.expiry;
+            } catch (err) {
+              refreshErr = err;
+            }
           }
-        }
-        let res = tok ? await callWham(tok) : { ok: false, status: refreshErr?.status || 401, data: refreshErr?.upstreamData || null };
-        if (res.status === 401 && record.refreshToken) {
-          try {
-            const ref = await refreshCodexToken({ refreshToken: record.refreshToken, proxyUrl, fetchImpl });
-            tok = ref.accessToken;
-            record.oauthToken = ref.accessToken;
-            record.refreshToken = ref.refreshToken || record.refreshToken;
-            record.tokenExpiry = ref.expiry;
-            refreshErr = null;
-            res = await callWham(tok);
-          } catch (err) {
-            refreshErr = err;
+          let res = tok ? await callWham(tok) : { ok: false, status: refreshErr?.status || 401, data: refreshErr?.upstreamData || null };
+          if (res.status === 401 && record.refreshToken) {
+            try {
+              const ref = await refreshCodexToken({ refreshToken: record.refreshToken, proxyUrl, proxyAgent: accountAgent, fetchImpl });
+              tok = ref.accessToken;
+              record.oauthToken = ref.accessToken;
+              record.refreshToken = ref.refreshToken || record.refreshToken;
+              record.idToken = ref.idToken || record.idToken;
+              record.tokenExpiry = ref.expiry;
+              refreshErr = null;
+              res = await callWham(tok);
+            } catch (err) {
+              refreshErr = err;
+            }
           }
-        }
-        record.lastCheckedAt = ts;
-        if (!res.ok || !res.data) {
-          return applyQuotaFailureToRecord(record, {
-            appLabel: 'Codex / GPT',
-            status: res.status,
-            data: res.data,
-            refreshErr,
-            defaultMessage: `Codex 配额接口返回状态 ${res.status || 'network'}`,
-          });
-        }
-        if (typeof res.data.plan_type === 'string' && res.data.plan_type.trim()) {
-          record.plan = cleanText(res.data.plan_type, 48);
-        }
-        const quotas = extractWhamWindowQuotas(res.data, currentMs());
-        if (res.data.credits && typeof res.data.credits.balance === 'number') {
-          record.credits = [{ type: 'CODEX_CREDITS', amount: String(res.data.credits.balance) }];
-        }
-        if (quotas.length) record.status = 'ready';
-        record.quotas = quotas;
-        record.quotaState = quotas.length ? 'synced' : 'refresh_failed';
-        record.lastError = quotas.length ? null : 'Codex 接口未返回限额窗口';
-        return quotas.length > 0;
+          record.lastCheckedAt = ts;
+          if (!res.ok || !res.data) {
+            return applyQuotaFailureToRecord(record, {
+              appLabel: 'Codex / GPT',
+              status: res.status,
+              data: res.data,
+              refreshErr,
+              defaultMessage: `Codex 配额接口返回状态 ${res.status || 'network'}`,
+            });
+          }
+          if (typeof res.data.plan_type === 'string' && res.data.plan_type.trim()) {
+            record.plan = cleanText(res.data.plan_type, 48);
+          }
+          const quotas = extractWhamWindowQuotas(res.data, currentMs());
+          const normalizedCredits = normalizeCodexCreditsRecord(res.data);
+          if (normalizedCredits) record.credits = normalizedCredits;
+          if (quotas.length) record.status = 'ready';
+          record.quotas = quotas;
+          record.quotaState = quotas.length ? 'synced' : 'refresh_failed';
+          record.lastError = quotas.length ? null : 'Codex 接口未返回限额窗口';
+          return quotas.length > 0;
+        });
       }
 
       if (record.appId === 'cursor') {
-        const cookieRaw = record.extraMeta?.sessionCookie || '';
-        const uid = pickCursorUserId(record.oauthToken, cookieRaw);
-        const cookieHeader = cookieRaw
-          ? `WorkosCursorSessionToken=${cookieRaw}`
-          : (uid && record.oauthToken ? `WorkosCursorSessionToken=${encodeURIComponent(`${uid}::${record.oauthToken}`)}` : '');
-        const headers = {
-          Accept: 'application/json',
-          'User-Agent': 'dingtu-workbench/0.2.0',
-          ...(record.oauthToken ? { Authorization: `Bearer ${record.oauthToken}` } : {}),
-          ...(cookieHeader ? { Cookie: cookieHeader } : {}),
-        };
-        const res = await httpRequestWithProxy({
-          url: 'https://cursor.com/api/usage-summary',
-          headers,
-          proxyUrl,
-          fetchImpl,
+        return await withAccountProxyAgent(async accountAgent => {
+          const cookieRaw = record.extraMeta?.sessionCookie || '';
+          const uid = pickCursorUserId(record.oauthToken, cookieRaw);
+          const cookieHeader = cookieRaw
+            ? `WorkosCursorSessionToken=${cookieRaw}`
+            : (uid && record.oauthToken ? `WorkosCursorSessionToken=${encodeURIComponent(`${uid}::${record.oauthToken}`)}` : '');
+          const headers = {
+            Accept: 'application/json',
+            'User-Agent': 'dingtu-workbench/0.2.0',
+            ...(record.oauthToken ? { Authorization: `Bearer ${record.oauthToken}` } : {}),
+            ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+          };
+          const res = await httpRequestWithProxy({
+            url: 'https://cursor.com/api/usage-summary',
+            headers,
+            proxyUrl,
+            proxyAgent: accountAgent,
+            fetchImpl,
+          });
+          let mergedData = res.ok && res.data && typeof res.data === 'object' ? { ...res.data } : null;
+          let quotas = mergedData ? extractCursorQuotas(mergedData, currentMs()) : [];
+          // Cockpit parity: fall back to Cursor Desktop DashboardService/GetCurrentPeriodUsage when
+          // usage-summary fails or lacks plan metrics (e.g. unified weekly plans) and an OAuth token exists.
+          if (!quotas.length && record.oauthToken) {
+            const desktopRes = await httpRequestWithProxy({
+              url: 'https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage',
+              method: 'POST',
+              headers: {
+                Accept: 'application/json',
+                'Content-Type': 'application/json',
+                'Connect-Protocol-Version': '1',
+                Authorization: `Bearer ${record.oauthToken}`,
+                'User-Agent': 'dingtu-workbench/0.2.0',
+              },
+              body: {},
+              proxyUrl,
+              proxyAgent: accountAgent,
+              fetchImpl,
+            }).catch(() => null);
+            if (desktopRes?.ok && desktopRes.data && typeof desktopRes.data === 'object') {
+              mergedData = mergedData ? { ...desktopRes.data, ...mergedData, planUsage: desktopRes.data.planUsage ?? desktopRes.data.plan_usage ?? mergedData.planUsage } : desktopRes.data;
+              quotas = extractCursorQuotas(mergedData, currentMs());
+            }
+          }
+          record.lastCheckedAt = ts;
+          if (!mergedData) {
+            return applyQuotaFailureToRecord(record, {
+              appLabel: 'Cursor',
+              status: res.status,
+              data: res.data,
+              defaultMessage: `Cursor 用量查询失败 (${res.status || 'network'})`,
+            });
+          }
+          const membership = normalizeCursorMembershipLabel(mergedData.membershipType ?? mergedData.membership_type);
+          if (membership) record.plan = membership;
+          if (quotas.length) record.status = 'ready';
+          record.quotas = quotas;
+          record.quotaState = quotas.length ? 'synced' : 'refresh_failed';
+          record.lastError = quotas.length ? null : 'Cursor 未返回用量指标';
+          return quotas.length > 0;
         });
-        record.lastCheckedAt = ts;
-        if (!res.ok || !res.data) {
-          return applyQuotaFailureToRecord(record, {
-            appLabel: 'Cursor',
-            status: res.status,
-            data: res.data,
-            defaultMessage: `Cursor 用量查询失败 (${res.status || 'network'})`,
-          });
-        }
-        if (typeof res.data.membershipType === 'string' && res.data.membershipType.trim()) {
-          record.plan = cleanText(res.data.membershipType.toUpperCase(), 48);
-        }
-        const quotas = [];
-        const resetAt = typeof res.data.billingCycleEnd === 'string' ? res.data.billingCycleEnd : null;
-        const individual = res.data.individualUsage?.plan || res.data.plan;
-        if (individual) {
-          if (typeof individual.used === 'number' && typeof individual.limit === 'number' && individual.limit > 0) {
-            const remainingPct = clampPct(((individual.limit - individual.used) / individual.limit) * 100);
-            quotas.push({
-              id: 'cursor-total',
-              label: 'Total Usage',
-              remainingPct,
-              usedText: `${individual.used}/${individual.limit}`,
-              resetAt,
-              tone: toneForPct(remainingPct),
-            });
-          } else if (typeof individual.totalPercentUsed === 'number') {
-            const remainingPct = clampPct(100 - individual.totalPercentUsed);
-            quotas.push({
-              id: 'cursor-total',
-              label: 'Total Usage',
-              remainingPct,
-              usedText: `${remainingPct}%`,
-              resetAt,
-              tone: toneForPct(remainingPct),
-            });
-          }
-          if (typeof individual.autoPercentUsed === 'number') {
-            const remainingPct = clampPct(100 - individual.autoPercentUsed);
-            quotas.push({
-              id: 'cursor-auto',
-              label: 'Auto + Composer',
-              remainingPct,
-              usedText: `${remainingPct}%`,
-              resetAt,
-              tone: toneForPct(remainingPct),
-            });
-          }
-          if (typeof individual.apiPercentUsed === 'number') {
-            const remainingPct = clampPct(100 - individual.apiPercentUsed);
-            quotas.push({
-              id: 'cursor-api',
-              label: 'API Usage',
-              remainingPct,
-              usedText: `${remainingPct}%`,
-              resetAt,
-              tone: toneForPct(remainingPct),
-            });
-          }
-        }
-        const onDemand = res.data.individualUsage?.onDemand;
-        if (onDemand && typeof onDemand.limit === 'number' && onDemand.limit > 0 && typeof onDemand.used === 'number') {
-          const remainingPct = clampPct(((onDemand.limit - onDemand.used) / onDemand.limit) * 100);
-          quotas.push({
-            id: 'cursor-ondemand',
-            label: 'On-Demand',
-            remainingPct,
-            usedText: `$${(onDemand.used / 100).toFixed(2)}/$${(onDemand.limit / 100).toFixed(2)}`,
-            resetAt,
-            tone: toneForPct(remainingPct),
-          });
-        }
-        record.quotas = quotas;
-        record.quotaState = quotas.length ? 'synced' : 'refresh_failed';
-        record.lastError = quotas.length ? null : 'Cursor 未返回用量指标';
-        return quotas.length > 0;
       }
 
       if (record.appId === 'copilot') {
         const qRes = await fetchCopilotQuota({ accessToken: record.oauthToken, proxyUrl, fetchImpl });
         record.lastCheckedAt = ts;
         record.plan = qRes.plan || record.plan;
+        if (qRes.quotas.length) record.status = 'ready';
         record.quotas = qRes.quotas;
         record.quotaState = qRes.quotas.length ? 'synced' : 'refresh_failed';
         record.lastError = qRes.quotas.length ? null : 'Copilot 未返回配额快照';
@@ -3733,185 +5431,143 @@ export function createWorkbenchAccountManager({
       }
 
       if (record.appId === 'windsurf') {
-        const endpoints = [
-          'https://server.self-serve.windsurf.com/exa.seat_management_pb.SeatManagementService/GetUserStatus',
-          'https://server.codeium.com/exa.seat_management_pb.SeatManagementService/GetUserStatus',
-        ];
-        let res = null;
-        for (const ep of endpoints) {
-          res = await httpRequestWithProxy({
-            url: ep,
-            method: 'POST',
-            headers: {
-              Accept: 'application/json',
-              'Content-Type': 'application/json',
-              'Connect-Protocol-Version': '1',
-              'User-Agent': 'dingtu-workbench/0.2.0',
-            },
-            body: {
-              metadata: {
-                ideName: 'windsurf',
-                extensionName: 'windsurf',
-                apiKey: record.oauthToken,
+        return await withAccountProxyAgent(async accountAgent => {
+          const endpoints = [
+            'https://server.self-serve.windsurf.com/exa.seat_management_pb.SeatManagementService/GetUserStatus',
+            'https://server.codeium.com/exa.seat_management_pb.SeatManagementService/GetUserStatus',
+          ];
+          let res = null;
+          for (const ep of endpoints) {
+            res = await httpRequestWithProxy({
+              url: ep,
+              method: 'POST',
+              headers: {
+                Accept: 'application/json',
+                'Content-Type': 'application/json',
+                'Connect-Protocol-Version': '1',
+                'User-Agent': 'dingtu-workbench/0.2.0',
               },
-            },
-            proxyUrl,
-            fetchImpl,
-          }).catch(() => null);
-          if (res?.ok && res.data?.userStatus) break;
-        }
-        record.lastCheckedAt = ts;
-        const planStatus = res?.data?.userStatus?.planStatus;
-        if (!res?.ok || !planStatus) {
-          return applyQuotaFailureToRecord(record, {
-            appLabel: 'Windsurf',
-            status: res?.status || 0,
-            data: res?.data || null,
-            defaultMessage: `Windsurf 额度查询失败 (${res?.status || 'network'})`,
-          });
-        }
-        const planName = planStatus.planInfo?.planName || planStatus.planName;
-        if (typeof planName === 'string' && planName.trim()) {
-          record.plan = cleanText(planName, 48);
-        }
-        if (res.data.userStatus.email && !record.email) {
-          record.email = cleanText(res.data.userStatus.email, 160);
-          record.label = record.email;
-        }
-        const resetAt = typeof planStatus.planEnd === 'string' ? planStatus.planEnd : null;
-        const quotas = [];
-        const availPrompt = Number(planStatus.availablePromptCredits);
-        const usedPrompt = Number(planStatus.usedPromptCredits || 0);
-        if (Number.isFinite(availPrompt) && availPrompt > 0) {
-          const rem = Math.max(0, availPrompt - usedPrompt);
-          const pct = clampPct((rem / availPrompt) * 100);
-          quotas.push({
-            id: 'windsurf-prompt',
-            label: 'Prompt Credits',
-            remainingPct: pct,
-            usedText: `${rem}/${availPrompt}`,
-            resetAt,
-            tone: toneForPct(pct),
-          });
-        }
-        const availFlex = Number(planStatus.availableFlexCredits ?? planStatus.availableFlowCredits);
-        const usedFlex = Number(planStatus.usedFlexCredits ?? planStatus.usedFlowCredits ?? 0);
-        if (Number.isFinite(availFlex) && availFlex > 0) {
-          const rem = Math.max(0, availFlex - usedFlex);
-          const pct = clampPct((rem / availFlex) * 100);
-          quotas.push({
-            id: 'windsurf-flex',
-            label: 'Add-on Credits',
-            remainingPct: pct,
-            usedText: `${rem}/${availFlex}`,
-            resetAt,
-            tone: toneForPct(pct),
-          });
-        }
-        record.quotas = quotas;
-        record.quotaState = quotas.length ? 'synced' : 'local_detected';
-        record.lastError = quotas.length ? null : 'Windsurf 未返回积分明细';
-        return quotas.length > 0;
+              body: {
+                metadata: {
+                  ideName: 'windsurf',
+                  extensionName: 'windsurf',
+                  apiKey: record.oauthToken,
+                },
+              },
+              proxyUrl,
+              proxyAgent: accountAgent,
+              fetchImpl,
+            }).catch(() => null);
+            if (res?.ok && (res.data?.userStatus?.planStatus || res.data?.planStatus)) break;
+          }
+          record.lastCheckedAt = ts;
+          const userStatus = res?.data?.userStatus || res?.data || null;
+          const planStatus = userStatus?.planStatus || userStatus?.plan_status || null;
+          if (!res?.ok || !planStatus) {
+            return applyQuotaFailureToRecord(record, {
+              appLabel: 'Windsurf',
+              status: res?.status || 0,
+              data: res?.data || null,
+              defaultMessage: `Windsurf 额度查询失败 (${res?.status || 'network'})`,
+            });
+          }
+          const planName = resolveWindsurfPlanLabel(planStatus);
+          if (planName) record.plan = planName;
+          if (userStatus.email && !record.email) {
+            record.email = cleanText(userStatus.email, 160);
+            record.label = record.email;
+          }
+          const quotas = extractWindsurfQuotas(planStatus, currentMs());
+          if (quotas.length) record.status = 'ready';
+          record.quotas = quotas;
+          record.quotaState = quotas.length ? 'synced' : 'local_detected';
+          record.lastError = quotas.length ? null : 'Windsurf 未返回积分明细';
+          return quotas.length > 0;
+        });
       }
 
       if (record.appId === 'kiro') {
-        const region = /^[a-z0-9-]+$/.test(String(record.extraMeta?.region || '')) ? record.extraMeta.region : 'us-east-1';
-        let accessToken = record.oauthToken;
-        const tryRefreshKiro = async () => {
-          if (!record.refreshToken) return false;
-          const ref = await refreshKiroToken({
-            refreshToken: record.refreshToken,
-            clientId: record.extraMeta?.clientId || null,
-            clientSecret: record.extraMeta?.clientSecret || null,
-            region,
-            authMethod: record.extraMeta?.authMethod || record.plan || '',
+        return await withAccountProxyAgent(async accountAgent => {
+          const region = /^[a-z0-9-]+$/.test(String(record.extraMeta?.region || '')) ? record.extraMeta.region : 'us-east-1';
+          let accessToken = record.oauthToken;
+          let refreshErr = null;
+          const tryRefreshKiro = async () => {
+            if (!record.refreshToken) return false;
+            try {
+              const ref = await refreshKiroToken({
+                refreshToken: record.refreshToken,
+                clientId: record.extraMeta?.clientId || null,
+                clientSecret: record.extraMeta?.clientSecret || null,
+                region,
+                authMethod: record.extraMeta?.authMethod || record.plan || '',
+                proxyUrl,
+                proxyAgent: accountAgent,
+                fetchImpl,
+              });
+              accessToken = ref.accessToken;
+              record.oauthToken = ref.accessToken;
+              record.refreshToken = ref.refreshToken || record.refreshToken;
+              record.tokenExpiry = ref.expiry;
+              if (ref.profileArn) {
+                record.extraMeta = { ...(record.extraMeta || {}), profileArn: ref.profileArn };
+              }
+              refreshErr = null;
+              return true;
+            } catch (err) {
+              refreshErr = err;
+              return false;
+            }
+          };
+          if (record.refreshToken && (!accessToken || isTokenExpiringSoon(record.tokenExpiry, currentMs()))) {
+            await tryRefreshKiro();
+          }
+          const queryKiro = async tok => httpRequestWithProxy({
+            url: `https://codewhisperer.${region}.amazonaws.com/`,
+            method: 'POST',
+            headers: {
+              Accept: 'application/json',
+              'Content-Type': 'application/x-amz-json-1.0',
+              'X-Amz-Target': 'AmazonCodeWhispererService.GetUsageLimits',
+              Authorization: `Bearer ${tok}`,
+              'User-Agent': 'dingtu-workbench/0.2.0',
+            },
+            body: {
+              origin: 'AI_EDITOR',
+              resourceType: 'AGENTIC_REQUEST',
+              ...(record.extraMeta?.profileArn ? { profileArn: record.extraMeta.profileArn } : {}),
+            },
             proxyUrl,
+            proxyAgent: accountAgent,
             fetchImpl,
           });
-          accessToken = ref.accessToken;
-          record.oauthToken = ref.accessToken;
-          record.refreshToken = ref.refreshToken || record.refreshToken;
-          record.tokenExpiry = ref.expiry;
-          return true;
-        };
-        if (record.refreshToken && (!accessToken || isTokenExpiringSoon(record.tokenExpiry, currentMs()))) {
-          await tryRefreshKiro().catch(() => false);
-        }
-        const queryKiro = async tok => httpRequestWithProxy({
-          url: `https://codewhisperer.${region}.amazonaws.com/`,
-          method: 'POST',
-          headers: {
-            Accept: 'application/json',
-            'Content-Type': 'application/x-amz-json-1.0',
-            'X-Amz-Target': 'AmazonCodeWhispererService.GetUsageLimits',
-            Authorization: `Bearer ${tok}`,
-            'User-Agent': 'dingtu-workbench/0.2.0',
-          },
-          body: {
-            origin: 'AI_EDITOR',
-            resourceType: 'AGENTIC_REQUEST',
-            ...(record.extraMeta?.profileArn ? { profileArn: record.extraMeta.profileArn } : {}),
-          },
-          proxyUrl,
-          fetchImpl,
+          let res = accessToken ? await queryKiro(accessToken) : { ok: false, status: refreshErr?.status || 401, data: refreshErr?.upstreamData || null };
+          if (res.status === 401 && await tryRefreshKiro()) {
+            res = await queryKiro(accessToken);
+          }
+          record.lastCheckedAt = ts;
+          if (!res.ok || !res.data) {
+            return applyQuotaFailureToRecord(record, {
+              appLabel: 'Kiro',
+              status: res.status,
+              data: res.data,
+              refreshErr,
+              defaultMessage: `Kiro 用量查询失败 (${res.status || 'network'})`,
+            });
+          }
+          const subTitle = res.data.subscriptionInfo?.subscriptionName
+            || res.data.subscriptionInfo?.subscriptionTitle
+            || res.data.subscriptionInfo?.subscriptionType
+            || res.data.subscriptionInfo?.type;
+          if (typeof subTitle === 'string' && subTitle.trim()) {
+            record.plan = cleanText(subTitle, 48);
+          }
+          const quotas = extractKiroQuotas(res.data, currentMs());
+          if (quotas.length) record.status = 'ready';
+          record.quotas = quotas;
+          record.quotaState = quotas.length ? 'synced' : 'local_detected';
+          record.lastError = quotas.length ? null : 'Kiro 未返回 Credits 用量字段';
+          return quotas.length > 0;
         });
-        let res = await queryKiro(accessToken);
-        if (res.status === 401 && await tryRefreshKiro().catch(() => false)) {
-          res = await queryKiro(accessToken);
-        }
-        record.lastCheckedAt = ts;
-        if (!res.ok || !res.data) {
-          return applyQuotaFailureToRecord(record, {
-            appLabel: 'Kiro',
-            status: res.status,
-            data: res.data,
-            defaultMessage: `Kiro 用量查询失败 (${res.status || 'network'})`,
-          });
-        }
-        const subTitle = res.data.subscriptionInfo?.subscriptionTitle || res.data.subscriptionInfo?.type;
-        if (typeof subTitle === 'string' && subTitle.trim()) {
-          record.plan = cleanText(subTitle, 48);
-        }
-        const quotas = [];
-        const resetAt = Number.isFinite(res.data.nextDateReset)
-          ? new Date(res.data.nextDateReset * 1000).toISOString()
-          : (typeof res.data.nextDateReset === 'string' ? res.data.nextDateReset : null);
-        const list = Array.isArray(res.data.usageBreakdownList) ? res.data.usageBreakdownList : [];
-        for (const item of list) {
-          const cap = Number(item.usageLimitWithPrecision ?? item.usageLimit ?? 0);
-          const used = Number(item.currentUsageWithPrecision ?? item.currentUsage ?? 0);
-          if (cap > 0) {
-            const pct = clampPct(((cap - used) / cap) * 100);
-            quotas.push({
-              id: `kiro-${String(item.resourceType || quotas.length).toLowerCase()}`,
-              label: cleanText(item.displayName || 'Prompt Credits', 36),
-              remainingPct: pct,
-              usedText: `${Math.max(0, Math.round(cap - used))}/${Math.round(cap)}`,
-              resetAt,
-              tone: toneForPct(pct),
-            });
-          }
-          const freeTrial = item.freeTrialInfo;
-          if (freeTrial && Number(freeTrial.usageLimit) > 0) {
-            const fCap = Number(freeTrial.usageLimit);
-            const fUsed = Number(freeTrial.currentUsage || 0);
-            const pct = clampPct(((fCap - fUsed) / fCap) * 100);
-            quotas.push({
-              id: 'kiro-bonus',
-              label: 'Bonus Credits',
-              remainingPct: pct,
-              usedText: `${Math.max(0, Math.round(fCap - fUsed))}/${Math.round(fCap)}`,
-              resetAt: typeof freeTrial.freeTrialExpiry === 'number'
-                ? new Date(freeTrial.freeTrialExpiry * 1000).toISOString()
-                : resetAt,
-              tone: toneForPct(pct),
-            });
-          }
-        }
-        record.quotas = quotas;
-        record.quotaState = quotas.length ? 'synced' : 'local_detected';
-        record.lastError = quotas.length ? null : 'Kiro 未返回 Credits 用量字段';
-        return quotas.length > 0;
       }
 
       if (record.appId === 'grok-cli' || record.appId === 'grok') {
@@ -4045,6 +5701,11 @@ export function createWorkbenchAccountManager({
         data: err?.upstreamData || null,
         refreshErr: err,
         defaultMessage: err?.message || '上游配额查询失败',
+        onAudit: audit,
+        onFreshVerificationUrl: freshUrl => {
+          if (freshUrl) markVerificationUrlFresh(record.appId, record.id, freshUrl);
+          else clearVerificationUrlFresh(record.appId, record.id);
+        },
       });
     }
 
@@ -4059,11 +5720,21 @@ export function createWorkbenchAccountManager({
     const ts = currentIso();
     const targets = state.accounts.filter(item => (!filterApp || item.appId === filterApp) && (!filterId || item.id === filterId));
     let refreshedCount = 0;
-    for (const record of targets) {
-      const ok = await refreshSingleAccountQuota(record, ts);
-      if (ok) refreshedCount += 1;
+    lastQuotaRefreshAt = currentMs();
+    quotaRefreshInFlight = true;
+    // Strict serial (concurrency = 1, matching Cockpit) with per-account isolated Keep-Alive inside
+    // refreshSingleAccountQuota to prevent cross-account socket sharing, contention, or NETWORK_ERROR storms.
+    try {
+      for (const record of targets) {
+        const ok = await refreshSingleAccountQuota(record, ts);
+        if (ok) refreshedCount += 1;
+      }
+      const compacted = targets.length ? deduplicateAccounts({ skipSave: true }) : false;
+      if (targets.length || compacted) saveVault();
+    } finally {
+      quotaRefreshInFlight = false;
+      lastQuotaRefreshAt = currentMs();
     }
-    if (targets.length) saveVault();
     const projected = list(filterApp);
     return Object.freeze({
       accounts: projected.accounts,
@@ -4071,6 +5742,60 @@ export function createWorkbenchAccountManager({
       groups: projected.groups,
       refreshedCount,
     });
+  }
+
+  function getLastQuotaRefreshAt() {
+    return lastQuotaRefreshAt;
+  }
+
+  function isQuotaRefreshInFlight() {
+    return quotaRefreshInFlight;
+  }
+
+  function getAutoRefreshTarget() {
+    ensureLoaded();
+    const isEligible = rec => Boolean(
+      rec
+      && rec.appId
+      && rec.id
+      && !pureWebContainerApps.has(rec.appId)
+      && rec.status !== 'banned'
+      && rec.status !== 'invalid'
+    );
+    const pickActiveForApp = appId => {
+      if (!appId || pureWebContainerApps.has(appId)) return null;
+      const appAccounts = state.accounts.filter(item => item.appId === appId);
+      if (!appAccounts.length) return null;
+      const activeId = state.activeByApp?.[appId] || null;
+      const activeRec = (activeId && appAccounts.find(a => a.id === activeId)) || appAccounts[0];
+      return isEligible(activeRec) ? { appId, accountId: activeRec.id } : null;
+    };
+
+    const agTarget = pickActiveForApp('antigravity');
+    if (agTarget) return Object.freeze(agTarget);
+
+    const candidates = [];
+    for (const appId of Object.keys(state.activeByApp || {})) {
+      if (!appId || pureWebContainerApps.has(appId)) continue;
+      const appAccounts = state.accounts.filter(item => item.appId === appId);
+      const activeId = state.activeByApp[appId];
+      const activeRec = (activeId && appAccounts.find(a => a.id === activeId)) || appAccounts[0];
+      if (!isEligible(activeRec)) continue;
+      const switchedMs = Date.parse(activeRec.lastSwitchedAt || '') || 0;
+      const checkedMs = Date.parse(activeRec.lastCheckedAt || '') || 0;
+      const updatedMs = Date.parse(activeRec.updatedAt || '') || 0;
+      candidates.push({
+        appId,
+        accountId: activeRec.id,
+        sortMs: Math.max(switchedMs, checkedMs, updatedMs),
+      });
+    }
+    candidates.sort((a, b) => b.sortMs - a.sortMs);
+    if (candidates.length > 0) {
+      return Object.freeze({ appId: candidates[0].appId, accountId: candidates[0].accountId });
+    }
+    const fallback = state.accounts.find(isEligible);
+    return fallback ? Object.freeze({ appId: fallback.appId, accountId: fallback.id }) : null;
   }
 
   async function detectAll() {
@@ -4107,7 +5832,8 @@ export function createWorkbenchAccountManager({
     const id = assertAlias(accountId);
     const idx = state.accounts.findIndex(item => item.appId === normalizedApp && item.id === id);
     if (idx < 0) return Object.freeze({ appId: normalizedApp, accountId: id, removed: false });
-    state.accounts.splice(idx, 1);
+    const [removedRecord] = state.accounts.splice(idx, 1);
+    clearVerificationUrlFresh(normalizedApp, id);
     const accountKey = `${normalizedApp}:${id}`;
     for (const g of state.groups) {
       if (Array.isArray(g.accountKeys)) {
@@ -4120,6 +5846,7 @@ export function createWorkbenchAccountManager({
       else delete state.activeByApp[normalizedApp];
     }
     saveVault();
+    cleanupOrphanVerifyProfileDirs([removedRecord]);
     return Object.freeze({ appId: normalizedApp, accountId: id, removed: true });
   }
 
@@ -4180,10 +5907,11 @@ export function createWorkbenchAccountManager({
       autoRefreshMinutes: state.autoRefreshMinutes || 0,
       customDataDirs: Object.freeze({ ...(state.customDataDirs || {}) }),
       webContainerEngine: state.webContainerEngine === 'chrome_app' ? 'chrome_app' : 'electron',
+      antigravityComposerCapsule: state.antigravityComposerCapsule === true,
     });
   }
 
-  function settingsUpdate({ autoRefreshMinutes, customDataDir = null, webContainerEngine } = {}) {
+  function settingsUpdate({ autoRefreshMinutes, customDataDir = null, webContainerEngine, antigravityComposerCapsule } = {}) {
     ensureLoaded();
     if (autoRefreshMinutes !== undefined) {
       const mins = Number(autoRefreshMinutes);
@@ -4202,6 +5930,12 @@ export function createWorkbenchAccountManager({
         throw fail('ACCOUNT_ALIAS_INVALID', 'Web 容器引擎仅支持内置安全容器或隔离 Chrome/Edge。');
       }
       state.webContainerEngine = webContainerEngine;
+    }
+    if (antigravityComposerCapsule !== undefined) {
+      if (typeof antigravityComposerCapsule !== 'boolean') {
+        throw fail('ACCOUNT_ALIAS_INVALID', 'Antigravity 输入框胶囊开关参数无效。');
+      }
+      state.antigravityComposerCapsule = antigravityComposerCapsule;
     }
     saveVault();
     return settingsGet();
@@ -4393,6 +6127,413 @@ export function createWorkbenchAccountManager({
     });
   }
 
+  function computeLegacyVerifyProfileKey(appId, record) {
+    return crypto
+      .createHash('sha256')
+      .update(`${appId}:${record.id}:${String(record.email || '').trim().toLowerCase()}`)
+      .digest('hex')
+      .slice(0, 24);
+  }
+
+  function resolveVerifyProfileKey(appId, record) {
+    if (typeof record?.verifyProfileKey === 'string' && VERIFY_PROFILE_KEY_PATTERN.test(record.verifyProfileKey)) {
+      return record.verifyProfileKey;
+    }
+    return computeLegacyVerifyProfileKey(appId, record);
+  }
+
+  function resolveVerifyProfileDirFromKey(key) {
+    if (typeof verifyProfileRootDir !== 'string' || !verifyProfileRootDir.trim()) return null;
+    if (typeof key !== 'string' || !VERIFY_PROFILE_KEY_PATTERN.test(key)) return null;
+    const rootResolved = path.resolve(verifyProfileRootDir.trim());
+    const dirResolved = path.resolve(rootResolved, key);
+    if (!dirResolved.startsWith(rootResolved + path.sep)) return null;
+    return dirResolved;
+  }
+
+  function computeVerifyProfileDir(appId, record) {
+    if (!record) return null;
+    return resolveVerifyProfileDirFromKey(resolveVerifyProfileKey(appId, record));
+  }
+
+  function cleanupOrphanVerifyProfileDirs(removedRecords = []) {
+    if (typeof verifyProfileRootDir !== 'string' || !verifyProfileRootDir.trim()) return;
+    if (!Array.isArray(removedRecords) || !removedRecords.length) return;
+    const normPath = dir => (platform === 'windows' ? path.resolve(dir).toLowerCase() : path.resolve(dir));
+    const inUse = new Set();
+    for (const acc of state.accounts) {
+      const dir = computeVerifyProfileDir(acc.appId, acc);
+      if (dir) inUse.add(normPath(dir));
+    }
+    for (const rec of removedRecords) {
+      if (!rec) continue;
+      const candidateDirs = [
+        computeVerifyProfileDir(rec.appId, rec),
+        resolveVerifyProfileDirFromKey(computeLegacyVerifyProfileKey(rec.appId, rec)),
+      ].filter(Boolean);
+      for (const dir of candidateDirs) {
+        if (!VERIFY_PROFILE_KEY_PATTERN.test(path.basename(dir))) continue;
+        if (inUse.has(normPath(dir))) continue;
+        try { rmSync(dir, { recursive: true, force: true }); } catch {}
+      }
+    }
+  }
+
+  function getVerifyProfileDir({ appId, alias } = {}) {
+    ensureLoaded();
+    if (!appId || !alias) return null;
+    let normalizedApp;
+    let id;
+    try {
+      normalizedApp = assertAppId(appId);
+      id = assertAlias(alias);
+    } catch {
+      return null;
+    }
+    if (normalizedApp !== 'antigravity' && normalizedApp !== 'gemini-cli') return null;
+    const target = state.accounts.find(item => item.appId === normalizedApp && item.id === id);
+    if (!target) return null;
+    return computeVerifyProfileDir(normalizedApp, target);
+  }
+
+  function resolveOAuthProfile({ appId, alias } = {}) {
+    ensureLoaded();
+    if (typeof verifyProfileRootDir !== 'string' || !verifyProfileRootDir.trim()) return null;
+    let normalizedApp;
+    let id;
+    try {
+      normalizedApp = assertAppId(appId);
+      id = alias ? assertAlias(alias) : 'main';
+    } catch {
+      return null;
+    }
+    if (normalizedApp !== 'antigravity' && normalizedApp !== 'gemini-cli') return null;
+    const target = state.accounts.find(item => item.appId === normalizedApp && item.id === id);
+    if (target) {
+      const key = resolveVerifyProfileKey(normalizedApp, target);
+      const dir = resolveVerifyProfileDirFromKey(key);
+      if (!dir) return null;
+      return Object.freeze({ key, dir, isExistingAccount: true });
+    }
+    const key = crypto.randomBytes(12).toString('hex');
+    const dir = resolveVerifyProfileDirFromKey(key);
+    if (!dir) return null;
+    return Object.freeze({ key, dir, isExistingAccount: false });
+  }
+
+  async function probeLiveVerificationUrlForRecord(record, normalizedApp) {
+    if (normalizedApp !== 'antigravity' && normalizedApp !== 'gemini-cli') return null;
+    const mode = environmentModeProvider() === 'own_network' ? 'own_network' : 'safe_tunnel';
+    const proxyUrl = effectiveProxyUrl();
+    if (mode !== 'own_network' && !proxyUrl) return null;
+
+    const isGeminiCli = normalizedApp === 'gemini-cli';
+    const proxyAgent = (proxyUrl && fetchImpl === globalThis.fetch && typeof createProxyAgentImpl === 'function')
+      ? createProxyAgentImpl(proxyUrl)
+      : null;
+
+    try {
+      const doRefresh = () => isGeminiCli
+        ? refreshGeminiCliToken({
+          refreshToken: record.refreshToken,
+          ...(record.extraMeta?.clientId ? { clientId: record.extraMeta.clientId } : {}),
+          ...(record.extraMeta?.clientSecret ? { clientSecret: record.extraMeta.clientSecret } : {}),
+          proxyUrl,
+          proxyAgent,
+          fetchImpl,
+        })
+        : refreshAntigravityToken({ refreshToken: record.refreshToken, proxyUrl, proxyAgent, fetchImpl });
+
+      let accessToken = record.oauthToken;
+      let tokenUpdated = false;
+      if (record.refreshToken && (!accessToken || isTokenExpiringSoon(record.tokenExpiry, currentMs()))) {
+        try {
+          const refreshed = await doRefresh();
+          accessToken = refreshed.accessToken;
+          record.oauthToken = refreshed.accessToken;
+          record.refreshToken = refreshed.refreshToken || record.refreshToken;
+          record.idToken = refreshed.idToken || record.idToken;
+          record.tokenExpiry = refreshed.expiry || record.tokenExpiry;
+          tokenUpdated = true;
+        } catch {
+          // Keep existing token if refresh failed transiently
+        }
+      }
+      if (!accessToken) return null;
+
+      let probed = await probeAntigravityValidationUrl({ accessToken, proxyUrl, proxyAgent, fetchImpl, onAudit: audit }).catch(() => null);
+      if (probed?.loadStatus === 401 && record.refreshToken) {
+        try {
+          const refreshed = await doRefresh();
+          accessToken = refreshed.accessToken;
+          record.oauthToken = refreshed.accessToken;
+          record.refreshToken = refreshed.refreshToken || record.refreshToken;
+          record.idToken = refreshed.idToken || record.idToken;
+          record.tokenExpiry = refreshed.expiry || record.tokenExpiry;
+          tokenUpdated = true;
+          probed = await probeAntigravityValidationUrl({ accessToken, proxyUrl, proxyAgent, fetchImpl, onAudit: audit }).catch(() => null);
+        } catch {}
+      }
+
+      const liveUrl = sanitizeVerificationUrl(probed?.validationUrl);
+      if (liveUrl || probed?.validationRequired) {
+        if (liveUrl) {
+          record.verificationUrl = liveUrl;
+          markVerificationUrlFresh(normalizedApp, record.id, liveUrl);
+        }
+        if (probed?.validationRequired) {
+          record.status = 'verification_required';
+          record.quotaState = 'refresh_failed';
+          record.lastError = `${isGeminiCli ? 'Gemini CLI' : 'Antigravity'} 账号需要完成验证（Verify）后才能继续使用，请在定途隔离浏览器中完成核验`;
+        }
+        record.updatedAt = currentIso();
+        saveVault();
+        audit('account_verification_detected', {
+          stage: 'live_probe',
+          ...(probed?.loadStatus ? { status: probed.loadStatus } : {}),
+          reason: 'VALIDATION_REQUIRED',
+          validationRequired: Boolean(probed?.validationRequired),
+          hasVerificationUrl: Boolean(liveUrl),
+          ...(liveUrl ? { hostname: extractSafeHostname(liveUrl) } : {}),
+        });
+      } else if (tokenUpdated) {
+        record.updatedAt = currentIso();
+        saveVault();
+      }
+      return liveUrl;
+    } finally {
+      if (proxyAgent) {
+        try { proxyAgent.destroy?.(); } catch {}
+      }
+    }
+  }
+
+  async function openVerification({ appId, accountId, manualUrl = null } = {}) {
+    ensureLoaded();
+    const normalizedApp = assertAppId(appId);
+    const id = assertAlias(accountId);
+    const target = state.accounts.find(item => item.appId === normalizedApp && item.id === id);
+    if (!target) throw fail('ACCOUNT_NOT_FOUND', '目标账号不存在。');
+
+    let targetUrl = null;
+    let source = 'none';
+    const rawManual = typeof manualUrl === 'string' ? manualUrl.trim() : '';
+    if (rawManual) {
+      targetUrl = sanitizeVerificationUrl(rawManual);
+      if (!targetUrl) {
+        audit('account_verification_open', {
+          stage: 'open_verification',
+          source: 'manual',
+          opened: false,
+          needsManualUrl: true,
+          hasVerificationUrl: false,
+          reason: 'BROWSER_URL_NOT_ALLOWED',
+          code: 'BROWSER_URL_NOT_ALLOWED',
+        });
+        throw fail('BROWSER_URL_NOT_ALLOWED', '该手动验证链接不在 Google / Antigravity 官方允许域名范围内，已拒绝打开。');
+      }
+      source = 'manual';
+    } else {
+      // Google Cloud Code verification URLs (e.g. accounts.google.com/v3/signin/continue?plt=...)
+      // carry short-lived single-use tokens. If refreshQuota/importToken extracted a fresh URL
+      // within verificationUrlFreshWindowMs (<45s) and proxy is ready, open immediately in 0ms;
+      // otherwise probe live to mint a fresh URL (falling back to cached only if live fails).
+      const cachedUrl = sanitizeVerificationUrl(target.verificationUrl);
+      const mode = environmentModeProvider() === 'own_network' ? 'own_network' : 'safe_tunnel';
+      const proxyReadyForFastOpen = mode === 'own_network' || Boolean(effectiveProxyUrl());
+      if (cachedUrl && proxyReadyForFastOpen && isVerificationUrlFresh(normalizedApp, id, cachedUrl)) {
+        targetUrl = cachedUrl;
+        source = 'fresh_cache';
+      } else {
+        let liveUrl = null;
+        try {
+          liveUrl = await probeLiveVerificationUrlForRecord(target, normalizedApp);
+        } catch {
+          liveUrl = null;
+        }
+        if (liveUrl) {
+          targetUrl = liveUrl;
+          source = 'live_probe';
+        } else if (cachedUrl) {
+          targetUrl = cachedUrl;
+          source = 'cached';
+        }
+      }
+    }
+
+    if (!targetUrl) {
+      audit('account_verification_open', {
+        stage: 'open_verification',
+        source: 'none',
+        opened: false,
+        needsManualUrl: true,
+        hasVerificationUrl: false,
+        reason: 'VALIDATION_URL_UNAVAILABLE',
+        code: 'VALIDATION_URL_UNAVAILABLE',
+      });
+      return Object.freeze({
+        opened: false,
+        needsManualUrl: true,
+        reason: 'VALIDATION_URL_UNAVAILABLE',
+        appId: normalizedApp,
+        accountId: id,
+        url: null,
+        source: 'none',
+        browser: null,
+        proxied: false,
+        fallback: false,
+      });
+    }
+
+    if (typeof openVerificationBrowser !== 'function') {
+      audit('account_verification_open', {
+        stage: 'open_verification',
+        source,
+        opened: false,
+        needsManualUrl: false,
+        hasVerificationUrl: true,
+        hostname: extractSafeHostname(targetUrl),
+        reason: 'BROWSER_UNAVAILABLE',
+        code: 'BROWSER_UNAVAILABLE',
+      });
+      throw fail('BROWSER_UNAVAILABLE', '隔离验证浏览器未就绪。');
+    }
+
+    const profileDir = computeVerifyProfileDir(normalizedApp, target);
+    const hasGoogleWebSession = detectProfileGoogleWebSession(profileDir);
+    const launchSpec = buildVerificationLaunchUrl(targetUrl, {
+      hasGoogleWebSession,
+      email: extractRecordEmail(target),
+    });
+    const launchUrl = launchSpec.url || targetUrl;
+    const preAuthWrapped = Boolean(launchSpec.preAuthWrapped);
+    let handle;
+    try {
+      handle = await openVerificationBrowser({
+        appId: normalizedApp,
+        alias: id,
+        url: launchUrl,
+        allowSystemFallback: false,
+        ...(profileDir ? { persistentUserDataDir: profileDir } : {}),
+      });
+    } catch (err) {
+      audit('account_verification_open', {
+        stage: 'open_verification',
+        source,
+        opened: false,
+        needsManualUrl: false,
+        hasVerificationUrl: true,
+        preAuthWrapped,
+        hasGoogleWebSession,
+        hostname: extractSafeHostname(targetUrl),
+        reason: 'AUTH_BROWSER_OPEN_FAILED',
+        code: err?.code || 'AUTH_BROWSER_OPEN_FAILED',
+      });
+      throw err;
+    }
+
+    // Once handed off to the browser, consume one-shot freshness so any repeat click mints a fresh URL.
+    if (source !== 'manual') {
+      clearVerificationUrlFresh(normalizedApp, id);
+    }
+
+    if (source === 'manual' && target.status === 'verification_required') {
+      target.verificationUrl = targetUrl;
+      target.updatedAt = currentIso();
+      saveVault();
+    }
+
+    const browserName = handle?.browser || 'chrome';
+    const proxied = Boolean(handle?.proxied);
+    const fallback = Boolean(handle?.fallback);
+    audit('account_verification_open', {
+      stage: 'open_verification',
+      source,
+      opened: true,
+      needsManualUrl: false,
+      hasVerificationUrl: true,
+      preAuthWrapped,
+      hasGoogleWebSession,
+      browser: browserName,
+      proxied,
+      fallback,
+      hostname: extractSafeHostname(targetUrl),
+      reason: 'OK',
+    });
+
+    return Object.freeze({
+      opened: true,
+      needsManualUrl: false,
+      reason: null,
+      appId: normalizedApp,
+      accountId: id,
+      url: targetUrl,
+      launchUrl,
+      preAuthWrapped,
+      hasGoogleWebSession,
+      source,
+      browser: browserName,
+      proxied,
+      fallback,
+    });
+  }
+
+  async function completeVerification({ appId, accountId } = {}) {
+    ensureLoaded();
+    const normalizedApp = assertAppId(appId);
+    const id = assertAlias(accountId);
+    const target = state.accounts.find(item => item.appId === normalizedApp && item.id === id);
+    if (!target) throw fail('ACCOUNT_NOT_FOUND', '目标账号不存在。');
+    const targetEmail = extractRecordEmail(target);
+    await refreshQuota({ appId: normalizedApp, accountId: id });
+    const updated = state.accounts.find(item => item.appId === normalizedApp && item.id === id)
+      || (targetEmail ? state.accounts.find(item => item.appId === normalizedApp && extractRecordEmail(item) === targetEmail) : null);
+    const resolvedUpdatedId = updated?.id || id;
+    let syncedToLocal = false;
+    if (updated?.status === 'ready') {
+      const verifiedProfileDir = computeVerifyProfileDir(normalizedApp, updated);
+      if (verifiedProfileDir) {
+        writeProfileGoogleWebSessionState(verifiedProfileDir, { nowIso: currentIso() });
+      }
+    }
+    if (updated?.status === 'ready'
+        && state.activeByApp[normalizedApp] === resolvedUpdatedId
+        && (normalizedApp === 'antigravity' || normalizedApp === 'gemini-cli')) {
+      try {
+        await switchAccount({ appId: normalizedApp, accountId: resolvedUpdatedId });
+        syncedToLocal = true;
+      } catch {
+        syncedToLocal = false;
+      }
+    }
+    const verified = updated?.status === 'ready';
+    const needsReauth = updated?.status === 'invalid';
+    const stillPending = updated?.status === 'verification_required';
+    const nextVerifyUrl = sanitizeVerificationUrl(updated?.verificationUrl);
+    audit('account_verification_complete', {
+      stage: 'complete_verification',
+      verified,
+      needsReauth,
+      stillPending,
+      syncedToLocal,
+      hasVerificationUrl: Boolean(nextVerifyUrl),
+      ...(nextVerifyUrl ? { hostname: extractSafeHostname(nextVerifyUrl) } : {}),
+      reason: verified ? 'OK' : (needsReauth ? 'NEEDS_REAUTH' : (stillPending ? 'STILL_PENDING' : 'VALIDATION_REQUIRED')),
+    });
+    const projectedList = list(normalizedApp);
+    const projectedAccount = projectedList.accounts.find(a => a.id === id) || null;
+    return Object.freeze({
+      verified,
+      needsReauth,
+      stillPending,
+      syncedToLocal,
+      account: projectedAccount,
+      accounts: projectedList.accounts,
+      activeByApp: projectedList.activeByApp,
+      groups: projectedList.groups,
+    });
+  }
+
   return Object.freeze({
     list,
     add,
@@ -4405,6 +6546,13 @@ export function createWorkbenchAccountManager({
     batchRemove,
     switchAccount,
     refreshQuota,
+    openVerification,
+    completeVerification,
+    getVerifyProfileDir,
+    resolveOAuthProfile,
+    getLastQuotaRefreshAt,
+    isQuotaRefreshInFlight,
+    getAutoRefreshTarget,
     detectAll,
     remove,
     groupsList,

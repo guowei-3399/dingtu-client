@@ -48,6 +48,8 @@ export function createAgentInstanceHost({
   environmentModeProvider = () => 'safe_tunnel',
   relayResolver = () => null,
   scopeProvider = () => null,
+  onManagedExecutable = null,
+  onInstanceExit = null,
   profileRootDir = null,
   now = Date.now,
 } = {}) {
@@ -106,7 +108,7 @@ export function createAgentInstanceHost({
     return Object.freeze({ appId: plan.appId, status: detected.status, activation: plan.activation, path: detected.path ?? null, command: detected.command ?? plan.command });
   }
 
-  function start(id) {
+  function start(id, launchOptions = {}) {
     if (typeof id !== 'string' || !id) throw fail('AGENT_INSTANCE_NOT_FOUND');
     const profile = profiles.get(id); if (!profile) throw fail('AGENT_INSTANCE_NOT_FOUND', '应用实例不存在。');
     const current = records.get(id);
@@ -149,21 +151,49 @@ export function createAgentInstanceHost({
         profileDir,
         relayEndpoint,
       });
-      child = launcher.launchWithSafeContext(adapter, augmentation);
+      const callerExtraArgs = Array.isArray(launchOptions?.extraArgs)
+        ? launchOptions.extraArgs.filter(arg => typeof arg === 'string' && arg.length > 0 && arg.length <= 512 && !/[\r\n\u0000]/.test(arg))
+        : [];
+      const mergedAugmentation = callerExtraArgs.length
+        ? { ...augmentation, extraArgs: [...(augmentation.extraArgs || []), ...callerExtraArgs] }
+        : augmentation;
+      child = launcher.launchWithSafeContext(adapter, mergedAugmentation);
     } else {
       child = launcher.launch(adapter);
     }
 
     if (!child || typeof child.once !== 'function') throw fail('AGENT_START_FAILED', '应用实例未能启动。');
     const isShellActivated = Boolean(child.dingtuShellActivated);
+    if (typeof onManagedExecutable === 'function') {
+      const launchedExe = child.spawnfile || plan.command || adapter.template?.launch?.argv?.[0] || '';
+      const base = launchedExe ? path.basename(String(launchedExe)) : '';
+      if (base && !/^(?:explorer|cmd|powershell|pwsh|wt|osascript)(?:\.exe)?$/i.test(base)) {
+        try { onManagedExecutable(base); } catch {}
+      }
+    }
     const record = { id, appId: profile.appId, status: 'starting', activation: plan.activation, pid: Number.isSafeInteger(child.pid) ? child.pid : null, error: null };
     records.set(id, record);
     children.set(id, child);
     if (isShellActivated) shellActivatedIds.add(id);
     else shellActivatedIds.delete(id);
     child.once('spawn', () => { if (records.get(id) === record) record.status = 'running'; });
-    child.once('error', () => { if (records.get(id) === record) { children.delete(id); shellActivatedIds.delete(id); record.status = 'failed'; record.error = 'spawn_error'; } });
-    child.once('exit', (code, signal) => { if (records.get(id) !== record) return; children.delete(id); shellActivatedIds.delete(id); record.status = code === 0 ? 'stopped' : 'failed'; record.error = code === 0 ? null : (signal ? `signal:${signal}` : `code:${code ?? 'unknown'}`); });
+    child.once('error', () => {
+      if (records.get(id) === record) {
+        children.delete(id);
+        shellActivatedIds.delete(id);
+        record.status = 'failed';
+        record.error = 'spawn_error';
+        try { onInstanceExit?.({ id, appId: profile.appId }); } catch {}
+      }
+    });
+    child.once('exit', (code, signal) => {
+      if (records.get(id) !== record) return;
+      children.delete(id);
+      shellActivatedIds.delete(id);
+      record.status = code === 0 ? 'stopped' : 'failed';
+      record.error = code === 0 ? null : (signal ? `signal:${signal}` : `code:${code ?? 'unknown'}`);
+      try { onInstanceExit?.({ id, appId: profile.appId }); } catch {}
+    });
     return clone(record);
   }
 

@@ -1,6 +1,6 @@
 {
   "name": "dingtu-desktop",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -35,6 +35,7 @@
       "agent-profiles.mjs",
       "builtin-agent-adapters.mjs",
       "agent-instance-host.mjs",
+      "app-composer-capsule.mjs",
       "workbench-accounts.mjs",
       "local-account-importers.mjs",
       "antigravity-credential-helper.mjs",
@@ -49,6 +50,8 @@
       "device-session-store.mjs",
       "electron-device-session-store.mjs",
       "safe-environment.mjs",
+      "host-network-topology.mjs",
+      "direct-http.mjs",
       "environment-mode.mjs",
       "relay-directory.mjs",
       "concurrency-policy.mjs",
@@ -94,6 +97,7 @@
       }
     ],
     "icon": "assets/branding/dingtu-round.ico",
-    "beforePack": "./sync-renderer.cjs"
+    "beforePack": "./sync-renderer.cjs",
+    "afterPack": "./apply-fuses.cjs"
   }
 }

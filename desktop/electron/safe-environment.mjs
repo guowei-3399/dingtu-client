@@ -135,8 +135,16 @@ export function buildSafeLaunchAugmentation({
 
   if (mode === 'safe_tunnel') {
     envPatch.HTTP_PROXY = LOCAL_PROXY.http;
+    envPatch.http_proxy = LOCAL_PROXY.http;
     envPatch.HTTPS_PROXY = LOCAL_PROXY.http;
-    envPatch.ALL_PROXY = REMOTE_SOCKS5H_PROXY;
+    envPatch.https_proxy = LOCAL_PROXY.http;
+    if (appId === 'antigravity-cli') {
+      // Go-based `agy` CLI uses HTTP/HTTPS proxy cleanly (matching Cockpit Tools); avoid forcing
+      // socks5h ALL_PROXY which can disrupt Go HTTP transport behavior.
+      stripEnvKeys.push('ALL_PROXY', 'all_proxy');
+    } else {
+      envPatch.ALL_PROXY = REMOTE_SOCKS5H_PROXY;
+    }
     envPatch.NO_PROXY = `${LOCAL_PROXY.host},localhost,::1`;
     envPatch.no_proxy = `${LOCAL_PROXY.host},localhost,::1`;
     envPatch.NODE_USE_ENV_PROXY = '1';
@@ -145,7 +153,8 @@ export function buildSafeLaunchAugmentation({
       extraArgs.push(`--proxy-bypass-list=${LOCAL_PROXY.host};localhost;[::1]`);
     }
   } else {
-    stripEnvKeys.push('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'no_proxy', 'WS_PROXY', 'WSS_PROXY', 'NODE_USE_ENV_PROXY');
+    // In own_network mode, never force 127.0.0.1:17899 proxy injection.
+    stripEnvKeys.push('HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy', 'NO_PROXY', 'no_proxy', 'WS_PROXY', 'WSS_PROXY', 'NODE_USE_ENV_PROXY');
   }
 
   if (profileDir) {

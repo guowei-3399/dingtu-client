@@ -1,10 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createWorkbenchAccountManager, generateTotpCode, SUPPORTED_WORKBENCH_APPS } from './workbench-accounts.mjs';
+import {
+  VERIFY_PROFILE_KEY_PATTERN,
+  VERIFY_PROFILE_STATE_FILE,
+  buildVerificationLaunchUrl,
+  detectProfileGoogleWebSession,
+  writeProfileGoogleWebSessionState,
+} from './oauth-account-flow.mjs';
 import './totp-qr.js';
 
 const totpQrApi = globalThis.DingtuTotpQr;
@@ -1037,6 +1044,1858 @@ test('Antigravity refreshQuota skips token refresh on network failures, still re
     assert.equal(switched.account.switchHistory[0].action, 'switch');
     assert.ok(Date.parse(switched.account.switchHistory[0].at) > 0);
     assert.deepEqual(switched.account.switchHistory[1], { at: '2026-11-27T13:47:00.000Z', action: 'switch' });
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Layer 1 Antigravity VALIDATION_REQUIRED extracts validationUrl, opens isolated verify browser with persistent profile, and completeVerification recovers and syncs back', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-ag-verify-'));
+  try {
+    const ss = fakeSafeStorage();
+    const vaultPath = path.join(tmp, 'accounts.bin');
+    const verifyRoot = path.join(tmp, 'verify-profiles');
+    const validGoogleUrl = 'https://accounts.google.com/v3/signin/continue?plt=initial-fresh-token&continue=https%3A%2F%2Fantigravity.google%2F';
+    const freshGoogleUrl = 'https://accounts.google.com/v3/signin/continue?plt=fresh-live-token-2&continue=https%3A%2F%2Fantigravity.google%2F';
+    const thirdGoogleUrl = 'https://accounts.google.com/v3/signin/continue?plt=fresh-live-token-3&continue=https%3A%2F%2Fantigravity.google%2F';
+    const gooGleUrl = 'https://goo.gle/ag-verify-200-step?secret=no-leak';
+    let fakeNow = Date.parse('2026-11-30T12:00:00Z');
+    let phase = 'need_verify';
+    let needVerifyLoadCount = 0;
+    let storedAgCred = null;
+    const openedVerifyCalls = [];
+    const auditLog = [];
+
+    const mgr = createWorkbenchAccountManager({
+      platform: 'windows',
+      homeDir: tmp,
+      appDataDir: tmp,
+      filePath: vaultPath,
+      safeStorage: ss,
+      now: () => fakeNow,
+      environmentModeProvider: () => 'own_network',
+      verifyProfileRootDir: verifyRoot,
+      onAudit: (ev, details) => auditLog.push({ ev, details }),
+      openVerificationBrowser: async opts => {
+        openedVerifyCalls.push(opts);
+        if (opts.persistentUserDataDir) mkdirSync(opts.persistentUserDataDir, { recursive: true });
+        return { browser: 'chrome', proxied: true, fallback: false, close() {} };
+      },
+      execWindowsCred: async req => {
+        if (req.operation === 'write') {
+          storedAgCred = Buffer.from(req.valueB64, 'base64').toString('utf8');
+          return { ok: true };
+        }
+        if (!storedAgCred) return { ok: true, found: false, valueB64: null };
+        return { ok: true, found: true, valueB64: Buffer.from(storedAgCred, 'utf8').toString('base64') };
+      },
+      launcher: { inspect: async () => ({ status: 'installed', path: 'C:\\Antigravity.exe' }) },
+      fetchImpl: async url => {
+        if (url.includes('oauth2.googleapis.com/token')) {
+          return { ok: true, status: 200, text: async () => JSON.stringify({ access_token: 'ag-verify-access', expires_in: 3600 }) };
+        }
+        if (url.includes('googleapis.com/oauth2/v2/userinfo')) {
+          return { ok: true, status: 200, text: async () => JSON.stringify({ email: 'verify-user@gmail.com' }) };
+        }
+        if (url.includes('v1internal:loadCodeAssist')) {
+          if (phase === 'need_verify') {
+            needVerifyLoadCount += 1;
+            const mintedUrl = needVerifyLoadCount === 1
+              ? validGoogleUrl
+              : (needVerifyLoadCount === 2 ? freshGoogleUrl : thirdGoogleUrl);
+            return {
+              ok: true,
+              status: 200,
+              text: async () => JSON.stringify({
+                ineligibleTiers: [{
+                  reasonCode: 'VALIDATION_REQUIRED',
+                  reasonMessage: 'Verify your account to continue.',
+                  validationUrl: mintedUrl,
+                }],
+              }),
+            };
+          }
+          if (phase === 'probe_throw') {
+            throw new Error('ECONNRESET transient probe failure');
+          }
+          if (phase === 'probe_empty_503') {
+            return {
+              ok: false,
+              status: 503,
+              text: async () => JSON.stringify({ error: { message: 'Service Unavailable' } }),
+            };
+          }
+          if (phase === 'http200_with_models_need_verify') {
+            return {
+              ok: true,
+              status: 200,
+              text: async () => JSON.stringify({
+                paidTier: { id: 'pro' },
+                ineligibleTiers: [{
+                  reasonCode: 'VALIDATION_REQUIRED',
+                  reasonMessage: 'Verify your account to continue.',
+                  validationUrl: gooGleUrl,
+                }],
+              }),
+            };
+          }
+          if (phase === 'evil_url') {
+            return {
+              ok: false,
+              status: 403,
+              text: async () => JSON.stringify({
+                error: {
+                  message: 'Verify your account at https://evil.example/steal',
+                  details: [{ reason: 'VALIDATION_REQUIRED', metadata: { validation_url: 'https://evil.example/steal' } }],
+                },
+              }),
+            };
+          }
+          return { ok: true, status: 200, text: async () => JSON.stringify({ paidTier: { id: 'pro' } }) };
+        }
+        if (url.includes('v1internal:fetchAvailableModels')) {
+          if (phase === 'need_verify' || phase === 'evil_url') {
+            return {
+              ok: false,
+              status: 403,
+              text: async () => JSON.stringify({ error: { message: 'Verify your account to continue.' } }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({
+              models: { 'gemini-pro': { displayName: 'Gemini Pro', quotaInfo: { remainingFraction: 0.92 } } },
+            }),
+          };
+        }
+        return { ok: false, status: 404, text: async () => '{}' };
+      },
+    });
+
+    // 1. Initial importToken immediately captures VALIDATION_REQUIRED + validationUrl
+    const imported = await mgr.importToken({
+      appId: 'antigravity',
+      alias: 'ag-verify',
+      token: '1//0g-verify-refresh-token',
+      email: 'verify-user@gmail.com',
+    });
+    assert.equal(imported.account.status, 'verification_required');
+    assert.equal(imported.account.verificationUrl, validGoogleUrl);
+    assert.match(imported.account.lastError || '', /Verify/);
+    const loadsAfterImport = needVerifyLoadCount;
+
+    // 2a. Clicking openVerification within <45s freshness window opens in 0ms (source: 'fresh_cache') with ZERO live probe!
+    fakeNow += 5_000;
+    const fastOpened = await mgr.openVerification({ appId: 'antigravity', accountId: 'ag-verify' });
+    assert.equal(fastOpened.opened, true);
+    assert.equal(fastOpened.source, 'fresh_cache');
+    assert.equal(fastOpened.url, validGoogleUrl);
+    assert.equal(needVerifyLoadCount, loadsAfterImport, 'fresh URL within <45s must open immediately without network probe');
+    assert.equal(openedVerifyCalls.length, 1);
+
+    // 2b. Once opened (one-shot plt= token handed to browser), repeating openVerification probes live
+    //     to mint a brand-new URL (source: 'live_probe'), wraps cold profile in ServiceLogin?continue=...,
+    //     records sanitized preAuthWrapped/hasGoogleWebSession audit flags, and uses per-account persistent profile.
+    const opened = await mgr.openVerification({ appId: 'antigravity', accountId: 'ag-verify' });
+    assert.equal(opened.opened, true);
+    assert.equal(opened.needsManualUrl, false);
+    assert.equal(opened.source, 'live_probe');
+    assert.equal(opened.url, freshGoogleUrl);
+    assert.equal(opened.preAuthWrapped, true);
+    assert.equal(opened.hasGoogleWebSession, false);
+    assert.equal(opened.proxied, true);
+    assert.equal(openedVerifyCalls.length, 2);
+    assert.equal(
+      openedVerifyCalls[1].url,
+      `https://accounts.google.com/ServiceLogin?continue=${encodeURIComponent(freshGoogleUrl)}&Email=${encodeURIComponent('verify-user@gmail.com')}`,
+    );
+    assert.equal(openedVerifyCalls[1].allowSystemFallback, false);
+    assert.ok(openedVerifyCalls[1].persistentUserDataDir.startsWith(verifyRoot));
+    assert.equal(mgr.list('antigravity').accounts.find(a => a.id === 'ag-verify')?.verificationUrl, freshGoogleUrl);
+
+    // 2c. Advancing clock past 45s also expires freshness even after a fresh refreshQuota, forcing a live probe
+    //     while still gracefully falling back to cachedUrl if live probe throws or returns 503.
+    fakeNow += 46_000;
+    phase = 'probe_throw';
+    const fallbackAfterThrow = await mgr.openVerification({ appId: 'antigravity', accountId: 'ag-verify' });
+    assert.equal(fallbackAfterThrow.opened, true);
+    assert.equal(fallbackAfterThrow.needsManualUrl, false);
+    assert.equal(fallbackAfterThrow.source, 'cached');
+    assert.equal(fallbackAfterThrow.url, freshGoogleUrl);
+    assert.equal(fallbackAfterThrow.preAuthWrapped, true);
+    assert.equal(
+      openedVerifyCalls.at(-1).url,
+      `https://accounts.google.com/ServiceLogin?continue=${encodeURIComponent(freshGoogleUrl)}&Email=${encodeURIComponent('verify-user@gmail.com')}`,
+    );
+    assert.equal(openedVerifyCalls.at(-1).allowSystemFallback, false);
+
+    phase = 'probe_empty_503';
+    const fallbackAfter503 = await mgr.openVerification({ appId: 'antigravity', accountId: 'ag-verify' });
+    assert.equal(fallbackAfter503.opened, true);
+    assert.equal(fallbackAfter503.needsManualUrl, false);
+    assert.equal(fallbackAfter503.source, 'cached');
+    assert.equal(fallbackAfter503.url, freshGoogleUrl);
+
+    phase = 'need_verify';
+    const liveMintAfter503 = await mgr.openVerification({ appId: 'antigravity', accountId: 'ag-verify' });
+    assert.equal(liveMintAfter503.source, 'live_probe');
+    assert.equal(liveMintAfter503.url, thirdGoogleUrl);
+
+    // getVerifyProfileDir exposes the persistent dir for existing Google accounts across statuses
+    const reusedDir = mgr.getVerifyProfileDir({ appId: 'antigravity', alias: 'ag-verify' });
+    assert.equal(reusedDir, openedVerifyCalls[0].persistentUserDataDir);
+
+    // 3. completeVerification while still unverified stays verification_required
+    const pendingRes = await mgr.completeVerification({ appId: 'antigravity', accountId: 'ag-verify' });
+    assert.equal(pendingRes.verified, false);
+    assert.equal(pendingRes.stillPending, true);
+
+    // 4. HTTP 200 loadCodeAssist (ineligibleTiers VALIDATION_REQUIRED with goo.gle) + non-empty fetchAvailableModels MUST stay verification_required and retain goo.gle URL
+    phase = 'http200_with_models_need_verify';
+    const refresh200 = await mgr.refreshQuota({ appId: 'antigravity', accountId: 'ag-verify' });
+    assert.equal(refresh200.accounts[0].status, 'verification_required');
+    assert.equal(refresh200.accounts[0].verificationUrl, gooGleUrl);
+
+    // 5. After user completes Google Verify in isolated Chrome, completeVerification recovers to ready, clears verificationUrl,
+    //    writes .dingtu-profile-state.json, and STILL preserves persistent profile continuity for future OAuth reauth!
+    phase = 'verified_ok';
+    const doneRes = await mgr.completeVerification({ appId: 'antigravity', accountId: 'ag-verify' });
+    assert.equal(doneRes.verified, true);
+    assert.equal(doneRes.syncedToLocal, true);
+    assert.equal(doneRes.account.status, 'ready');
+    assert.equal(doneRes.account.verificationUrl, null);
+    assert.equal(doneRes.account.quotaState, 'synced');
+    assert.ok(storedAgCred, 'Active Antigravity credential must be synced back to local store after verification');
+    assert.equal(mgr.getVerifyProfileDir({ appId: 'antigravity', alias: 'ag-verify' }), reusedDir, 'Ready accounts must retain verify profile continuity');
+    assert.equal(detectProfileGoogleWebSession(reusedDir), true, 'Verified profile must record .dingtu-profile-state.json');
+
+    // Once warm (hasGoogleWebSession=true), subsequent /v3/signin/continue opens directly without ServiceLogin wrapper
+    phase = 'need_verify';
+    const warmOpen = await mgr.openVerification({ appId: 'antigravity', accountId: 'ag-verify' });
+    assert.equal(warmOpen.preAuthWrapped, false);
+    assert.equal(warmOpen.hasGoogleWebSession, true);
+    assert.equal(openedVerifyCalls.at(-1).url, thirdGoogleUrl);
+
+    // 6. Ready account with no cached URL triggers on-demand live loadCodeAssist probe in openVerification
+    phase = 'http200_with_models_need_verify';
+    const liveOpen = await mgr.openVerification({ appId: 'antigravity', accountId: 'ag-verify' });
+    assert.equal(liveOpen.opened, true);
+    assert.equal(liveOpen.source, 'live_probe');
+    assert.equal(liveOpen.url, gooGleUrl);
+    assert.equal(openedVerifyCalls.at(-1).allowSystemFallback, false);
+
+    // 7. Untrusted non-Google/Antigravity validation_url is rejected -> openVerification returns honest needsManualUrl:true (NEVER opens generic accounts.google.com)
+    phase = 'verified_ok';
+    await mgr.completeVerification({ appId: 'antigravity', accountId: 'ag-verify' });
+    phase = 'evil_url';
+    const evilRefresh = await mgr.refreshQuota({ appId: 'antigravity', accountId: 'ag-verify' });
+    assert.equal(evilRefresh.accounts[0].status, 'verification_required');
+    assert.equal(evilRefresh.accounts[0].verificationUrl, null);
+    const openCallsBefore = openedVerifyCalls.length;
+    const unavailableRes = await mgr.openVerification({ appId: 'antigravity', accountId: 'ag-verify' });
+    assert.equal(unavailableRes.opened, false);
+    assert.equal(unavailableRes.needsManualUrl, true);
+    assert.equal(unavailableRes.reason, 'VALIDATION_URL_UNAVAILABLE');
+    assert.equal(unavailableRes.url, null);
+    assert.equal(openedVerifyCalls.length, openCallsBefore, 'Must NEVER open generic accounts.google.com when no verification URL is available');
+
+    // 8. Manual paste URL closure: valid goo.gle URL opens isolated Chrome fail-closed; untrusted manualUrl throws BROWSER_URL_NOT_ALLOWED
+    await assert.rejects(
+      () => mgr.openVerification({ appId: 'antigravity', accountId: 'ag-verify', manualUrl: 'https://evil.example/phish' }),
+      { code: 'BROWSER_URL_NOT_ALLOWED' },
+    );
+    const manualOpen = await mgr.openVerification({
+      appId: 'antigravity',
+      accountId: 'ag-verify',
+      manualUrl: 'https://goo.gle/manual-verify-pass',
+    });
+    assert.equal(manualOpen.opened, true);
+    assert.equal(manualOpen.source, 'manual');
+    assert.equal(manualOpen.url, 'https://goo.gle/manual-verify-pass');
+    assert.equal(openedVerifyCalls.at(-1).allowSystemFallback, false);
+
+    // 9. Sanitized audit log emitted all 4 event types with hostname only and ZERO secret/query/email leaks
+    const evNames = new Set(auditLog.map(a => a.ev));
+    assert.ok(evNames.has('antigravity_quota_probe'));
+    assert.ok(evNames.has('account_verification_detected'));
+    assert.ok(evNames.has('account_verification_open'));
+    assert.ok(evNames.has('account_verification_complete'));
+    const rawAuditJson = JSON.stringify(auditLog);
+    assert.doesNotMatch(rawAuditJson, /secret=no-leak|verify-user@gmail\.com|ag-verify-refresh-token|manual-verify-pass|v3\/signin\/continue|initial-fresh-token|fresh-live-token-2|fresh-live-token-3/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('unified canonical dedup merges same-app OAuth, importToken (refreshes by saved.id), importJson (respects cap), and add while isolating cross-app same emails', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-acct-dedup-'));
+  try {
+    const ss = fakeSafeStorage();
+    const vaultPath = path.join(tmp, 'accounts.bin');
+    let ccUsageCalls = 0;
+
+    const mgr = createWorkbenchAccountManager({
+      platform: 'windows',
+      homeDir: tmp,
+      appDataDir: tmp,
+      filePath: vaultPath,
+      safeStorage: ss,
+      environmentModeProvider: () => 'own_network',
+      now: () => Date.parse('2026-11-29T10:30:00Z'),
+      fetchImpl: async url => {
+        if (url.includes('api.anthropic.com/api/oauth/usage')) {
+          ccUsageCalls += 1;
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({
+              five_hour: { utilization: 25, resets_at: '2026-11-29T15:00:00Z' },
+              seven_day: { utilization: 40, resets_at: '2026-12-05T00:00:00Z' },
+            }),
+          };
+        }
+        return { ok: false, status: 404, text: async () => '{}' };
+      },
+    });
+
+    // 1. Seed primary Antigravity slot with tags, note, quotas, plan, and switchHistory
+    const agInitial = mgr.upsertAuthorizedAccount({
+      appId: 'antigravity',
+      alias: 'main',
+      label: 'Alice@Gmail.com',
+      email: 'Alice@Gmail.com',
+      plan: 'ULTRA',
+      oauthToken: 'ag-access-v1',
+      refreshToken: '1//0alice-rt-v1',
+      quotas: [{ id: 'gemini-pro', label: 'Gemini Pro', remainingPct: 90, tone: 'ok' }],
+      quotaState: 'synced',
+      tags: ['主力', '美区'],
+      note: '生产主力账号',
+      source: 'oauth',
+    });
+    assert.equal(agInitial.id, 'main');
+    assert.equal(mgr.list('antigravity').activeByApp.antigravity, 'main');
+
+    // Re-OAuth same email under auto-incremented alias 'antigravity-2' (with uppercase/lowercase variance & empty note)
+    // MUST merge back into 'main' while preserving note, merging tags, preserving ULTRA plan/quotas and activeByApp!
+    const agReauth = mgr.upsertAuthorizedAccount({
+      appId: 'antigravity',
+      alias: 'antigravity-2',
+      label: 'antigravity-2',
+      email: 'alice@gmail.com',
+      plan: 'FREE',
+      oauthToken: 'ag-access-v2',
+      refreshToken: '1//0alice-rt-v2',
+      quotas: [],
+      quotaState: 'local_detected',
+      tags: ['美区', '新标签'],
+      note: '',
+      source: 'oauth',
+    });
+    assert.equal(agReauth.id, 'main');
+    assert.equal(mgr.list('antigravity').accounts.length, 1);
+    const agAfterOAuth = mgr.list('antigravity').accounts[0];
+    assert.equal(agAfterOAuth.id, 'main');
+    assert.deepEqual(agAfterOAuth.tags, ['主力', '美区', '新标签']);
+    assert.equal(agAfterOAuth.note, '生产主力账号');
+    assert.equal(agAfterOAuth.plan, 'ULTRA');
+    assert.equal(agAfterOAuth.quotas.length, 1);
+    assert.equal(agAfterOAuth.quotaState, 'synced');
+    assert.equal(mgr.list('antigravity').activeByApp.antigravity, 'main');
+
+    // Re-OAuth with email omitted but embedded in idToken JWT still resolves & merges into 'main'
+    const aliceJwt = makeJwt({ email: 'alice@gmail.com', sub: 'alice-sub' });
+    const agJwtMerge = mgr.upsertAuthorizedAccount({
+      appId: 'antigravity',
+      alias: 'antigravity-3',
+      label: 'Antigravity 已授权会话',
+      email: null,
+      idToken: aliceJwt,
+      oauthToken: 'ag-access-v3',
+      source: 'oauth',
+    });
+    assert.equal(agJwtMerge.id, 'main');
+    assert.equal(mgr.list('antigravity').accounts.length, 1);
+
+    // Manual add() with same email under new alias merges without wiping credentials/note/tags
+    const agManual = mgr.add({
+      appId: 'antigravity',
+      alias: 'antigravity-manual',
+      email: 'ALICE@gmail.com',
+      plan: 'ULTRA',
+    });
+    assert.equal(agManual.id, 'main');
+    assert.equal(mgr.list('antigravity').accounts.length, 1);
+    assert.equal(mgr.list('antigravity').accounts[0].note, '生产主力账号');
+
+    // 2. importToken on non-Antigravity app ('claude-code') with new alias + existing email
+    //    MUST merge into 'main', refresh quota by saved.id ('main'), and return refreshed 'main'
+    mgr.upsertAuthorizedAccount({
+      appId: 'claude-code',
+      alias: 'main',
+      email: 'cc-owner@dingtu.test',
+      label: 'cc-owner@dingtu.test',
+      oauthToken: 'cc-old-tok',
+      tags: ['CC主力'],
+      note: 'Claude Code 原备注',
+      source: 'oauth',
+    });
+    const ccImportRes = await mgr.importToken({
+      appId: 'claude-code',
+      alias: 'claude-code-2',
+      email: 'CC-OWNER@dingtu.test',
+      token: 'cc-fresh-tok',
+      tags: ['令牌导入'],
+    });
+    assert.equal(ccUsageCalls, 1, 'importToken must refresh quota using merged saved.id');
+    assert.equal(ccImportRes.account.id, 'main');
+    assert.equal(ccImportRes.accounts.length, 1);
+    assert.equal(ccImportRes.account.quotaState, 'synced');
+    assert.equal(ccImportRes.account.quotas.length >= 2, true);
+    assert.deepEqual(ccImportRes.account.tags, ['CC主力', '令牌导入']);
+    assert.equal(ccImportRes.account.note, 'Claude Code 原备注');
+
+    // 3. importJson duplicate email (including intra-batch duplicates) with maxAllowed=1
+    //    MUST update 'main' in place without triggering PERSONAL_MULTI_LOGIN_FORBIDDEN!
+    const jsonDupRes = mgr.importJson({
+      appId: 'antigravity',
+      maxAllowed: 1,
+      jsonText: JSON.stringify([
+        { alias: 'json-dup-1', email: 'ALICE@gmail.com', tags: ['JSON批次'], refresh_token: '1//0alice-rt-v3' },
+        { alias: 'json-dup-2', email: 'alice@gmail.com', plan: 'ULTRA' },
+      ]),
+    });
+    assert.equal(jsonDupRes.importedCount, 2);
+    assert.equal(jsonDupRes.accounts.length, 1);
+    assert.equal(jsonDupRes.accounts[0].id, 'main');
+    assert.deepEqual(jsonDupRes.accounts[0].tags, ['主力', '美区', '新标签', 'JSON批次']);
+    assert.equal(jsonDupRes.accounts[0].note, '生产主力账号');
+
+    // Importing a genuinely DIFFERENT email under maxAllowed=1 still enforces cap!
+    assert.throws(
+      () => mgr.importJson({
+        appId: 'antigravity',
+        maxAllowed: 1,
+        jsonText: JSON.stringify([{ alias: 'bob-slot', email: 'bob@gmail.com', refresh_token: '1//0bob-rt' }]),
+      }),
+      { code: 'PERSONAL_MULTI_LOGIN_FORBIDDEN' },
+    );
+
+    // Re-OAuthing 'main' with Bob's email AFTER Bob already owns 'bob-slot' converges into 'bob-slot'
+    // instead of splitting Bob across two slots or overwriting Alice!
+    mgr.importJson({
+      appId: 'antigravity',
+      maxAllowed: 10,
+      jsonText: JSON.stringify([{ alias: 'bob-slot', email: 'bob@gmail.com', refresh_token: '1//0bob-rt', note: 'Bob 槽位' }]),
+    });
+    assert.equal(mgr.list('antigravity').accounts.length, 2);
+    const reauthBobOnMain = mgr.upsertAuthorizedAccount({
+      appId: 'antigravity',
+      alias: 'main',
+      email: 'bob@gmail.com',
+      oauthToken: 'bob-fresh-tok',
+      source: 'oauth',
+    });
+    assert.equal(reauthBobOnMain.id, 'bob-slot');
+    assert.equal(mgr.list('antigravity').accounts.length, 2);
+    assert.equal(mgr.list('antigravity').accounts.find(a => a.id === 'main')?.email?.toLowerCase(), 'alice@gmail.com');
+    assert.equal(mgr.list('antigravity').accounts.find(a => a.id === 'bob-slot')?.note, 'Bob 槽位');
+
+    // 4. Cross-app isolation: same email + same refreshToken in 'gemini-cli' MUST remain completely separate from 'antigravity'
+    const gemSaved = mgr.upsertAuthorizedAccount({
+      appId: 'gemini-cli',
+      alias: 'main',
+      email: 'alice@gmail.com',
+      label: 'alice@gmail.com',
+      oauthToken: 'ag-access-v3',
+      refreshToken: '1//0alice-rt-v3',
+      source: 'oauth',
+    });
+    assert.equal(gemSaved.appId, 'gemini-cli');
+    assert.equal(gemSaved.id, 'main');
+    assert.equal(mgr.list('antigravity').accounts.length, 2);
+    assert.equal(mgr.list('gemini-cli').accounts.length, 1);
+    assert.equal(mgr.list('gemini-cli').accounts[0].email, 'alice@gmail.com');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('ensureLoaded and hydratePlaceholderIdentities deterministically compact historical duplicate accounts and rewrite groups/activeByApp', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-vault-compact-'));
+  try {
+    const homeDir = path.join(tmp, 'home');
+    mkdirSync(homeDir, { recursive: true });
+    const vaultPath = path.join(tmp, 'accounts.bin');
+    const ss = fakeSafeStorage();
+
+    // Seed legacy encrypted vault with:
+    // - Antigravity: 3 duplicates of dup@gmail.com where 'ag-active' is activeByApp (must win over earlier 'ag-old' and newer invalid 'ag-bad')
+    // - Gemini CLI: same email dup@gmail.com (MUST stay strictly isolated across apps!)
+    // - Codex: 2 duplicates of cx@dingtu.test (none active -> 'ready' beats newer 'invalid') plus active 'cx-other'
+    // - Claude Code: 'cc-real' (hydrated@dingtu.test) + unhydrated placeholder 'cc-placeholder' (email null)
+    const legacyState = {
+      version: 1,
+      activeByApp: {
+        antigravity: 'ag-active',
+        'gemini-cli': 'gem-main',
+        codex: 'cx-other',
+        'claude-code': 'cc-real',
+      },
+      groups: [
+        {
+          id: 'grp-prod',
+          name: '生产分组',
+          color: '#2563eb',
+          accountKeys: [
+            'antigravity:ag-old',
+            'antigravity:ag-bad',
+            'gemini-cli:gem-main',
+            'codex:cx-invalid',
+            'claude-code:cc-placeholder',
+          ],
+          createdAt: '2026-11-20T00:00:00Z',
+        },
+      ],
+      accounts: [
+        {
+          id: 'ag-old',
+          appId: 'antigravity',
+          label: 'dup@gmail.com',
+          email: 'dup@gmail.com',
+          plan: 'ULTRA',
+          status: 'ready',
+          quotaState: 'synced',
+          quotas: [{ id: 'gemini-pro', label: 'Gemini Pro', remainingPct: 88, tone: 'ok' }],
+          credits: [{ id: 'ai', label: 'AI Credits', remaining: 500 }],
+          tags: ['老标签'],
+          note: '保留老备注',
+          switchHistory: [{ at: '2026-11-21T00:00:00Z', action: 'switch' }],
+          createdAt: '2026-11-20T00:00:00Z',
+          updatedAt: '2026-11-21T00:00:00Z',
+        },
+        {
+          id: 'ag-active',
+          appId: 'antigravity',
+          label: 'dup@gmail.com',
+          email: 'DUP@gmail.com',
+          plan: 'FREE',
+          status: 'ready',
+          quotaState: 'local_detected',
+          quotas: [],
+          credits: [],
+          tags: ['激活标签'],
+          note: '',
+          switchHistory: [{ at: '2026-11-25T00:00:00Z', action: 'switch' }],
+          createdAt: '2026-11-24T00:00:00Z',
+          updatedAt: '2026-11-25T00:00:00Z',
+        },
+        {
+          id: 'ag-bad',
+          appId: 'antigravity',
+          label: 'dup@gmail.com',
+          email: 'dup@gmail.com',
+          status: 'invalid',
+          refreshToken: '1//0rescued-refresh-token',
+          quotas: [],
+          tags: ['失效槽标签'],
+          switchHistory: [{ at: '2026-11-28T00:00:00Z', action: 'switch' }],
+          createdAt: '2026-11-27T00:00:00Z',
+          updatedAt: '2026-11-28T00:00:00Z',
+        },
+        {
+          id: 'gem-main',
+          appId: 'gemini-cli',
+          label: 'dup@gmail.com',
+          email: 'dup@gmail.com',
+          status: 'ready',
+          quotas: [],
+          tags: ['跨端独立'],
+          createdAt: '2026-11-22T00:00:00Z',
+          updatedAt: '2026-11-22T00:00:00Z',
+        },
+        {
+          id: 'cx-other',
+          appId: 'codex',
+          label: 'other@dingtu.test',
+          email: 'other@dingtu.test',
+          status: 'ready',
+          quotas: [],
+          createdAt: '2026-11-20T00:00:00Z',
+          updatedAt: '2026-11-20T00:00:00Z',
+        },
+        {
+          id: 'cx-invalid',
+          appId: 'codex',
+          label: 'cx@dingtu.test',
+          email: 'cx@dingtu.test',
+          status: 'invalid',
+          quotas: [],
+          tags: ['来自失效槽'],
+          createdAt: '2026-11-26T00:00:00Z',
+          updatedAt: '2026-11-29T00:00:00Z',
+        },
+        {
+          id: 'cx-ready',
+          appId: 'codex',
+          label: 'cx@dingtu.test',
+          email: 'cx@dingtu.test',
+          status: 'ready',
+          oauthToken: 'cx-valid-tok',
+          quotas: [{ id: 'w5h', label: '5h 限额', remainingPct: 75, tone: 'ok' }],
+          quotaState: 'synced',
+          tags: ['健康槽'],
+          createdAt: '2026-11-22T00:00:00Z',
+          updatedAt: '2026-11-23T00:00:00Z',
+        },
+        {
+          id: 'cc-real',
+          appId: 'claude-code',
+          label: 'hydrated@dingtu.test',
+          email: 'hydrated@dingtu.test',
+          status: 'ready',
+          oauthToken: 'cc-real-tok',
+          quotas: [],
+          tags: ['已存在'],
+          note: '',
+          createdAt: '2026-11-20T00:00:00Z',
+          updatedAt: '2026-11-25T00:00:00Z',
+        },
+        {
+          id: 'cc-placeholder',
+          appId: 'claude-code',
+          label: '本机已登录会话',
+          email: null,
+          status: 'ready',
+          quotas: [],
+          tags: ['占位标签'],
+          note: '来自占位槽备注',
+          createdAt: '2026-11-26T00:00:00Z',
+          updatedAt: '2026-11-26T00:00:00Z',
+        },
+      ],
+    };
+    writeFileSync(vaultPath, ss.encryptString(JSON.stringify(legacyState)));
+
+    // 1. ensureLoaded() immediately compacts historical Antigravity & Codex duplicates, preserves cross-app Gemini CLI,
+    //    and rewrites groups[].accountKeys without duplicates
+    const mgr = createWorkbenchAccountManager({
+      platform: 'windows',
+      homeDir,
+      appDataDir: tmp,
+      filePath: vaultPath,
+      safeStorage: ss,
+      environmentModeProvider: () => 'own_network',
+    });
+
+    const agList = mgr.list('antigravity');
+    assert.equal(agList.accounts.length, 1);
+    assert.equal(agList.accounts[0].id, 'ag-active', 'Active slot must win deterministic election');
+    assert.equal(agList.activeByApp.antigravity, 'ag-active');
+    assert.deepEqual(agList.accounts[0].tags, ['激活标签', '老标签', '失效槽标签']);
+    assert.equal(agList.accounts[0].note, '保留老备注');
+    assert.equal(agList.accounts[0].plan, 'ULTRA');
+    assert.equal(agList.accounts[0].quotas.length, 1);
+    assert.equal(agList.accounts[0].quotaState, 'synced');
+    assert.equal(agList.accounts[0].switchHistory.length, 3);
+
+    // Cross-app Gemini CLI with identical email stays untouched
+    const gemList = mgr.list('gemini-cli');
+    assert.equal(gemList.accounts.length, 1);
+    assert.equal(gemList.accounts[0].id, 'gem-main');
+
+    // Codex: ready 'cx-ready' beats newer invalid 'cx-invalid' while activeByApp stays 'cx-other'
+    const cxList = mgr.list('codex');
+    assert.equal(cxList.accounts.length, 2);
+    const cxWinner = cxList.accounts.find(a => a.email === 'cx@dingtu.test');
+    assert.equal(cxWinner.id, 'cx-ready');
+    assert.deepEqual(cxWinner.tags, ['健康槽', '来自失效槽']);
+    assert.equal(cxList.activeByApp.codex, 'cx-other');
+
+    // Groups accountKeys rewritten and deduplicated ('ag-old' & 'ag-bad' -> single 'ag-active'; 'cx-invalid' -> 'cx-ready')
+    const grpBeforeHydrate = mgr.list().groups.find(g => g.id === 'grp-prod');
+    assert.deepEqual(grpBeforeHydrate.accountKeys, [
+      'antigravity:ag-active',
+      'gemini-cli:gem-main',
+      'codex:cx-ready',
+      'claude-code:cc-placeholder',
+    ]);
+
+    // 2. When ~/.claude.json appears later and hydratePlaceholderIdentities() resolves 'cc-placeholder' -> 'hydrated@dingtu.test',
+    //    it MUST automatically compact 'cc-placeholder' into 'cc-real', merge tags/note, rewrite group key, and persist to disk!
+    writeFileSync(path.join(homeDir, '.claude.json'), JSON.stringify({
+      oauthAccount: { emailAddress: 'hydrated@dingtu.test' },
+    }), 'utf8');
+    const ccAfterHydrate = mgr.list('claude-code');
+    assert.equal(ccAfterHydrate.accounts.length, 1);
+    assert.equal(ccAfterHydrate.accounts[0].id, 'cc-real');
+    assert.deepEqual(ccAfterHydrate.accounts[0].tags, ['已存在', '占位标签']);
+    assert.equal(ccAfterHydrate.accounts[0].note, '来自占位槽备注');
+    const grpAfterHydrate = ccAfterHydrate.groups.find(g => g.id === 'grp-prod');
+    assert.deepEqual(grpAfterHydrate.accountKeys, [
+      'antigravity:ag-active',
+      'gemini-cli:gem-main',
+      'codex:cx-ready',
+      'claude-code:cc-real',
+    ]);
+
+    // 3. Reloading a fresh manager from disk confirms compacted vault + rescued refreshToken were persisted!
+    const diskState = JSON.parse(ss.decryptString(readFileSync(vaultPath)));
+    assert.equal(diskState.accounts.filter(a => a.appId === 'antigravity').length, 1);
+    assert.equal(diskState.accounts.find(a => a.appId === 'antigravity')?.refreshToken, '1//0rescued-refresh-token');
+    assert.equal(diskState.accounts.filter(a => a.appId === 'claude-code').length, 1);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('exportJson 3-mode (sanitized/credentials/cockpit) enforces confirmation gate, exports snapshot/meta credentials, and importJson losslessly imports credentials + Cockpit flat & full backup wrappers', () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-export-modes-'));
+  try {
+    const ss = fakeSafeStorage();
+    const vaultPath = path.join(tmp, 'vault-src.bin');
+    const vaultDestPath = path.join(tmp, 'vault-dest.bin');
+    const agJwt = makeJwt({ email: 'ag-export@dingtu.test', sub: 'ag-exp-sub' });
+    const codexSnapBuf = Buffer.from(JSON.stringify({
+      tokens: {
+        refresh_token: 'rt-from-codex-snapshot',
+        access_token: 'at-from-codex-snapshot',
+        id_token: makeJwt({ email: 'codex-snap@dingtu.test', sub: 'cx-snap' }),
+      },
+    }), 'utf8');
+
+    // Seed source vault with Antigravity (full creds + one without refresh_token), Codex (creds inside snapshot),
+    // Claude Desktop (sessionCookie), and Meta Muse (viewerId)
+    writeFileSync(vaultPath, ss.encryptString(JSON.stringify({
+      version: 1,
+      activeByApp: { antigravity: 'ag-full', codex: 'cx-snap', 'claude-desktop': 'cd-cookie', metamuse: 'muse-1' },
+      accounts: [
+        {
+          id: 'ag-full',
+          appId: 'antigravity',
+          label: 'ag-export@dingtu.test',
+          email: 'ag-export@dingtu.test',
+          plan: 'ULTRA',
+          status: 'ready',
+          quotaState: 'synced',
+          quotas: [],
+          tags: ['导出测试', '主力'],
+          note: '完整迁出账号',
+          oauthToken: 'ag-secret-access-token',
+          refreshToken: '1//0ag-secret-refresh-token',
+          idToken: agJwt,
+          tokenExpiry: '2026-12-31T00:00:00.000Z',
+          projectId: 'proj-ag-999',
+          extraMeta: {},
+        },
+        {
+          id: 'ag-no-rt',
+          appId: 'antigravity',
+          label: 'ag-nort@dingtu.test',
+          email: 'ag-nort@dingtu.test',
+          plan: 'FREE',
+          status: 'ready',
+          quotaState: 'session_only',
+          quotas: [],
+          tags: [],
+          note: '',
+          oauthToken: null,
+          refreshToken: null,
+          extraMeta: {},
+        },
+        {
+          id: 'cx-snap',
+          appId: 'codex',
+          label: 'codex-snap@dingtu.test',
+          email: 'codex-snap@dingtu.test',
+          plan: 'PRO',
+          status: 'ready',
+          quotaState: 'local_detected',
+          quotas: [],
+          tags: ['快照提取'],
+          note: '从snapshot提取',
+          oauthToken: null,
+          refreshToken: null,
+          snapshot: { kind: 'file', targetPath: '/tmp/auth.json', payloadBase64: codexSnapBuf.toString('base64') },
+          extraMeta: {},
+        },
+        {
+          id: 'cd-cookie',
+          appId: 'claude-desktop',
+          label: 'cd@dingtu.test',
+          email: 'cd@dingtu.test',
+          plan: 'MAX',
+          status: 'ready',
+          quotaState: 'local_detected',
+          quotas: [],
+          tags: [],
+          note: 'Cookie会话',
+          oauthToken: 'sk-ant-sid01-export-secret',
+          extraMeta: { sessionCookie: 'sk-ant-sid01-export-secret' },
+        },
+        {
+          id: 'cd-empty',
+          appId: 'claude-desktop',
+          label: 'cd-empty@dingtu.test',
+          email: 'cd-empty@dingtu.test',
+          status: 'ready',
+          quotas: [],
+          extraMeta: {},
+        },
+        {
+          id: 'muse-1',
+          appId: 'metamuse',
+          label: 'Meta Muse · ID 77665544',
+          email: null,
+          plan: 'FREE',
+          status: 'ready',
+          quotas: [],
+          extraMeta: { viewerId: '77665544', sessionCookie: 'muse_sid_secret_7766' },
+        },
+      ],
+    })));
+
+    const srcMgr = createWorkbenchAccountManager({
+      platform: 'windows',
+      homeDir: tmp,
+      appDataDir: tmp,
+      filePath: vaultPath,
+      safeStorage: ss,
+      environmentModeProvider: () => 'own_network',
+    });
+
+    // 1. Default sanitized export stays backward-compatible and leaks ZERO secrets
+    const sanitized = srcMgr.exportJson({ appId: 'antigravity' });
+    assert.equal(sanitized.mode, 'sanitized');
+    assert.equal(sanitized.count, 2);
+    assert.equal(sanitized.skippedCount, 0);
+    const sanitizedParsed = JSON.parse(sanitized.jsonText);
+    assert.equal(sanitizedParsed.kind, 'dingtu-accounts-sanitized');
+    assert.doesNotMatch(sanitized.jsonText, /1\/\/0ag-secret-refresh-token|ag-secret-access-token|ag-exp-sub/);
+
+    // 2. Unconfirmed sensitive exports fail closed with SENSITIVE_EXPORT_UNCONFIRMED
+    assert.throws(
+      () => srcMgr.exportJson({ appId: 'antigravity', mode: 'credentials' }),
+      { code: 'SENSITIVE_EXPORT_UNCONFIRMED' },
+    );
+    assert.throws(
+      () => srcMgr.exportJson({ appId: 'antigravity', mode: 'cockpit', confirmSensitiveExport: false }),
+      { code: 'SENSITIVE_EXPORT_UNCONFIRMED' },
+    );
+    assert.throws(
+      () => srcMgr.exportJson({ appId: 'antigravity', mode: 'invalid-mode', confirmSensitiveExport: true }),
+      { code: 'EXPORT_MODE_INVALID' },
+    );
+
+    // 3. Confirmed 'credentials' mode exports full migration payload including snapshot & extraMeta credentials
+    const credsAll = srcMgr.exportJson({ mode: 'credentials', confirmSensitiveExport: true });
+    assert.equal(credsAll.mode, 'credentials');
+    assert.equal(credsAll.count, 6);
+    assert.equal(credsAll.skippedCount, 0);
+    const credsParsed = JSON.parse(credsAll.jsonText);
+    assert.equal(credsParsed.kind, 'dingtu-accounts-credentials');
+    const agExp = credsParsed.accounts.find(a => a.id === 'ag-full');
+    assert.equal(agExp.refresh_token, '1//0ag-secret-refresh-token');
+    assert.equal(agExp.access_token, 'ag-secret-access-token');
+    assert.equal(agExp.id_token, agJwt);
+    assert.equal(agExp.token_expiry, '2026-12-31T00:00:00.000Z');
+    assert.equal(agExp.project_id, 'proj-ag-999');
+    const cxExp = credsParsed.accounts.find(a => a.id === 'cx-snap');
+    assert.equal(cxExp.refresh_token, 'rt-from-codex-snapshot');
+    assert.equal(cxExp.access_token, 'at-from-codex-snapshot');
+    const cdExp = credsParsed.accounts.find(a => a.id === 'cd-cookie');
+    assert.equal(cdExp.session_key, 'sk-ant-sid01-export-secret');
+    const museExp = credsParsed.accounts.find(a => a.id === 'muse-1');
+    assert.equal(museExp.viewer_id, '77665544');
+    assert.equal(museExp.session_key, 'muse_sid_secret_7766');
+
+    // 4. Lossless round-trip into a brand-new vault via importJson (and projectAccount still leaks zero secrets)
+    const destMgr = createWorkbenchAccountManager({
+      platform: 'windows',
+      homeDir: tmp,
+      appDataDir: tmp,
+      filePath: vaultDestPath,
+      safeStorage: ss,
+      environmentModeProvider: () => 'own_network',
+    });
+    destMgr.importJson({ appId: 'antigravity', jsonText: credsAll.jsonText });
+    destMgr.importJson({ appId: 'codex', jsonText: credsAll.jsonText });
+    destMgr.importJson({ appId: 'claude-desktop', jsonText: credsAll.jsonText });
+    destMgr.importJson({ appId: 'metamuse', jsonText: credsAll.jsonText });
+
+    const destDisk = JSON.parse(ss.decryptString(readFileSync(vaultDestPath)));
+    const destAg = destDisk.accounts.find(a => a.appId === 'antigravity' && a.email === 'ag-export@dingtu.test');
+    assert.equal(destAg.refreshToken, '1//0ag-secret-refresh-token');
+    assert.equal(destAg.oauthToken, 'ag-secret-access-token');
+    assert.equal(destAg.idToken, agJwt);
+    assert.equal(destAg.tokenExpiry, '2026-12-31T00:00:00.000Z');
+    assert.equal(destAg.projectId, 'proj-ag-999');
+    assert.deepEqual(destAg.tags, ['导出测试', '主力']);
+    assert.equal(destAg.note, '完整迁出账号');
+    const destCx = destDisk.accounts.find(a => a.appId === 'codex' && a.email === 'codex-snap@dingtu.test');
+    assert.equal(destCx.refreshToken, 'rt-from-codex-snapshot');
+    assert.equal(destCx.oauthToken, 'at-from-codex-snapshot');
+    const destCd = destDisk.accounts.find(a => a.appId === 'claude-desktop' && a.email === 'cd@dingtu.test');
+    assert.equal(destCd.extraMeta.sessionCookie, 'sk-ant-sid01-export-secret');
+    const destMuse = destDisk.accounts.find(a => a.appId === 'metamuse');
+    assert.equal(destMuse.extraMeta.viewerId, '77665544');
+    // Projection must stay 100% sanitized
+    assert.doesNotMatch(JSON.stringify(destMgr.list()), /1\/\/0ag-secret-refresh-token|rt-from-codex-snapshot|sk-ant-sid01-export-secret|muse_sid_secret_7766/);
+
+    // 5. Confirmed 'cockpit' mode exports top-level arrays and skips credential-less entries cleanly
+    const cockpitAg = srcMgr.exportJson({ appId: 'antigravity', mode: 'cockpit', confirmSensitiveExport: true });
+    assert.equal(cockpitAg.mode, 'cockpit');
+    assert.equal(cockpitAg.count, 1);
+    assert.equal(cockpitAg.skippedCount, 1);
+    assert.deepEqual(JSON.parse(cockpitAg.jsonText), [
+      { email: 'ag-export@dingtu.test', refresh_token: '1//0ag-secret-refresh-token' },
+    ]);
+
+    const cockpitCd = srcMgr.exportJson({ appId: 'claude-desktop', mode: 'cockpit', confirmSensitiveExport: true });
+    assert.equal(cockpitCd.count, 1);
+    assert.equal(cockpitCd.skippedCount, 1);
+    assert.deepEqual(JSON.parse(cockpitCd.jsonText), [
+      { email: 'cd@dingtu.test', session_key: 'sk-ant-sid01-export-secret' },
+    ]);
+
+    // 6. importJson supports Cockpit full backup wrapper (accounts.platforms.<key>.exported_data, both array and JSON string)
+    const cockpitBackup = JSON.stringify({
+      version: '2.0',
+      accounts: {
+        platforms: {
+          antigravity_ide: {
+            exported_data: [
+              { email: 'cockpit-ag@dingtu.test', refresh_token: '1//0cockpit-backup-rt' },
+            ],
+          },
+          'github-copilot': {
+            exported_data: JSON.stringify([
+              { email: 'cop-backup@dingtu.test', access_token: 'gho_cockpit_backup_tok' },
+            ]),
+          },
+        },
+      },
+    });
+    const impCockpitAg = destMgr.importJson({ appId: 'antigravity', jsonText: cockpitBackup });
+    assert.equal(impCockpitAg.importedCount, 1);
+    assert.ok(impCockpitAg.accounts.some(a => a.email === 'cockpit-ag@dingtu.test'));
+    const impCockpitCop = destMgr.importJson({ appId: 'copilot', jsonText: cockpitBackup });
+    assert.equal(impCockpitCop.importedCount, 1);
+    assert.ok(impCockpitCop.accounts.some(a => a.email === 'cop-backup@dingtu.test'));
+    assert.throws(
+      () => destMgr.importJson({ appId: 'windsurf', jsonText: cockpitBackup }),
+      { code: 'JSON_IMPORT_INVALID' },
+    );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('refreshQuota executes strictly serially (concurrency = 1) with isolated per-account Keep-Alive agent lifecycle', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-quota-serial-'));
+  try {
+    const ss = fakeSafeStorage();
+    const vaultPath = path.join(tmp, 'accounts.bin');
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let modelsCalls = 0;
+    const lifecycleEvents = [];
+    const createdAgents = [];
+
+    const mgr = createWorkbenchAccountManager({
+      platform: 'windows',
+      homeDir: tmp,
+      appDataDir: tmp,
+      filePath: vaultPath,
+      safeStorage: ss,
+      environmentModeProvider: () => 'safe_tunnel',
+      proxyUrlProvider: () => 'http://127.0.0.1:17899',
+      createProxyAgentImpl: (proxyUrl, opts) => {
+        const idx = createdAgents.length + 1;
+        const rec = { idx, proxyUrl, opts, destroyed: false };
+        createdAgents.push(rec);
+        lifecycleEvents.push(`create:${idx}`);
+        return {
+          destroy() {
+            rec.destroyed = true;
+            lifecycleEvents.push(`destroy:${idx}`);
+          },
+        };
+      },
+      now: () => Date.parse('2026-11-29T12:00:00Z'),
+      fetchImpl: async (url, init = {}) => {
+        const tok = String(init?.headers?.Authorization || '').replace(/^Bearer\s+/i, '');
+        if (url.includes('v1internal:loadCodeAssist')) {
+          inFlight += 1;
+          if (inFlight > maxInFlight) maxInFlight = inFlight;
+          lifecycleEvents.push(`load:${tok}`);
+          await new Promise(r => setTimeout(r, 25));
+          inFlight -= 1;
+          return { ok: true, status: 200, text: async () => JSON.stringify({ paidTier: { id: 'pro' } }) };
+        }
+        if (url.includes('v1internal:fetchAvailableModels')) {
+          modelsCalls += 1;
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({
+              models: {
+                'gemini-4-carbon': { displayName: 'Gemini 4 Carbon', quotaInfo: { remainingFraction: 0.0, resetTime: '2026-12-05T00:00:00Z' } },
+                'gemini-pro': { displayName: 'Gemini Pro', quotaInfo: { remainingFraction: 0.85, resetTime: '2026-11-29T15:00:00Z' } },
+                'gpt-oss-120b-medium': { displayName: 'GPT-OSS 120B (Medium)', quotaInfo: { remainingFraction: 0.5, resetTime: '2026-12-05T00:00:00Z' } },
+              },
+            }),
+          };
+        }
+        if (url.includes('v1internal:retrieveUserQuotaSummary')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({
+              groups: [{
+                buckets: [
+                  { bucketId: 'gemini-5h', remainingFraction: 0.85, resetTime: '2026-11-29T15:00:00Z' },
+                  { bucketId: 'gemini-weekly', remainingFraction: 0.9, resetTime: '2026-12-05T00:00:00Z' },
+                  { bucketId: '3p-5h', remainingFraction: 1.0, resetTime: '2026-11-29T15:00:00Z' },
+                  { bucketId: '3p-weekly', remainingFraction: 0.6, resetTime: '2026-12-05T00:00:00Z' },
+                  { bucketId: 'gemini-argon-wtu-weekly', remainingFraction: 0.4, resetTime: '2026-12-05T00:00:00Z' },
+                  { bucketId: 'gemini-carbon-wtu-weekly', remainingFraction: 0.0, resetTime: '2026-12-05T00:00:00Z' },
+                ],
+              }],
+            }),
+          };
+        }
+        return { ok: false, status: 404, text: async () => '{}' };
+      },
+    });
+
+    for (let i = 1; i <= 4; i += 1) {
+      mgr.upsertAuthorizedAccount({
+        appId: 'antigravity',
+        alias: `ag-${i}`,
+        email: `ag${i}@dingtu.test`,
+        label: `ag${i}@dingtu.test`,
+        oauthToken: `tok-ag-${i}`,
+        tokenExpiry: '2026-11-29T18:00:00Z',
+        source: 'oauth',
+      });
+    }
+
+    const res = await mgr.refreshQuota({ appId: 'antigravity' });
+    assert.equal(res.refreshedCount, 4);
+    assert.equal(res.accounts.filter(a => a.quotaState === 'synced').length, 4);
+    assert.equal(maxInFlight, 1, `Expected strict serial concurrency 1 across 4 accounts, got ${maxInFlight}`);
+    assert.equal(modelsCalls, 0, 'Summary-first must skip fetchAvailableModels when core 4 + Row-3 Carbon already present');
+    assert.equal(createdAgents.length, 4, 'Expected 1 isolated Keep-Alive agent per account');
+    assert.ok(createdAgents.every(a => a.proxyUrl === 'http://127.0.0.1:17899' && a.opts?.maxSockets === 2 && a.opts?.maxFreeSockets === 1 && a.destroyed));
+    assert.deepEqual(lifecycleEvents, [
+      'create:1', 'load:tok-ag-1', 'destroy:1',
+      'create:2', 'load:tok-ag-2', 'destroy:2',
+      'create:3', 'load:tok-ag-3', 'destroy:3',
+      'create:4', 'load:tok-ag-4', 'destroy:4',
+    ]);
+    // Verify 3-row compact projection persisted in vault (incl. 0% Carbon, zero Argon, zero full-model scan)
+    const first = res.accounts[0];
+    assert.deepEqual(first.quotas.map(q => [q.id, q.remainingPct]), [
+      ['gemini-5h', 85],
+      ['gemini-weekly', 90],
+      ['claude-5h', 100],
+      ['claude-weekly', 60],
+      ['gemini-carbon-wtu-weekly', 0],
+    ]);
+    assert.deepEqual(first.modelQuotas, []);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Cockpit multi-agent parity: Codex additional_rate_limits/spend_control, Claude limits[]/extra_usage, Cursor team/unlimited/desktop fallback, Windsurf quota/centi-credits, and Kiro bonuses[]/overage/profileArn', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-wb-cockpit-6agents-'));
+  try {
+    const nowMs = Date.parse('2026-11-29T12:00:00Z');
+    const seen = { codexAcctHdr: null, kiroProfileArn: null, cursorFallbackHit: false };
+    const codexJwtWithAccount = makeJwt({
+      email: 'cx-spark@dingtu.test',
+      'https://api.openai.com/auth': { chatgpt_account_id: 'acct-jwt-999' },
+    });
+
+    const mgr = createWorkbenchAccountManager({
+      platform: 'windows',
+      filePath: path.join(tmp, 'vault.bin'),
+      safeStorage: fakeSafeStorage(true),
+      homeDir: path.join(tmp, 'home'),
+      appDataDir: path.join(tmp, 'appdata'),
+      now: () => nowMs,
+      environmentModeProvider: () => 'own_network',
+      fetchImpl: async (url, init = {}) => {
+        // 1. Codex wham/usage with additional_rate_limits, secondary code_review, spend_control & string credits
+        if (url.includes('chatgpt.com/backend-api/wham/usage')) {
+          seen.codexAcctHdr = init.headers?.['ChatGPT-Account-Id'] || null;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              plan_type: 'pro',
+              rate_limit: {
+                primary_window: { used_percent: 20, limit_window_seconds: 18000, reset_after_seconds: 3600 },
+                secondary_window: { used_percent: 35, limit_window_seconds: 604800, reset_at: Math.floor(nowMs / 1000) + 86400 },
+              },
+              code_review_rate_limit: {
+                secondary_window: { used_percent: 15, reset_after_seconds: 7200 },
+              },
+              additional_rate_limits: [
+                {
+                  limit_name: 'gpt-5.3-codex-spark',
+                  metered_feature: 'codex_spark',
+                  rate_limit: {
+                    allowed: true,
+                    limit_reached: false,
+                    primary_window: { used_percent: 45, limit_window_seconds: 18000, reset_at: Math.floor(nowMs / 1000) + 1800 },
+                    secondary_window: { used_percent: 10, limit_window_seconds: 604800, reset_at: Math.floor(nowMs / 1000) + 86400 * 3 },
+                  },
+                },
+              ],
+              spend_control: {
+                individual_limit: { limit: 200, used: 50, remaining_percent: 75, reset_after_seconds: 864000 },
+              },
+              credits: { balance: '42.50', unlimited: false },
+            }),
+          };
+        }
+
+        // 2. Claude Code /api/oauth/usage with newer `limits[]` (incl. surface-scoped to ignore) + `extra_usage`
+        if (url.includes('api.anthropic.com/api/oauth/usage')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              five_hour: { utilization: 99, resets_at: '2026-11-29T17:00:00Z' },
+              seven_day: { utilization: 98, resets_at: '2026-12-06T00:00:00Z' },
+              limits: [
+                { kind: 'session', group: 'session', percent: 10, resets_at: '2026-11-29T16:00:00Z', scope: { surface: 'claude_code' } },
+                { kind: 'session', group: 'session', percent: 30, resets_at: '2026-11-29T17:00:00Z', scope: {} },
+                { kind: 'weekly', group: 'weekly', percent: 40, resets_at: '2026-12-06T00:00:00Z', scope: {} },
+                { kind: 'weekly_scoped', group: 'weekly', percent: 25, resets_at: '2026-12-06T00:00:00Z', scope: { model: { display_name: 'Claude Sonnet 4.5' } } },
+                { kind: 'weekly_scoped', group: 'weekly', percent: 60, resets_at: '2026-12-06T00:00:00Z', scope: { model: { display_name: 'Claude Opus 4' } } },
+              ],
+              extra_usage: {
+                is_enabled: true,
+                utilization: 20,
+                used_credits: 1000,
+                monthly_limit: 5000,
+                resets_at: '2026-12-01T00:00:00Z',
+              },
+            }),
+          };
+        }
+
+        // 3. Cursor usage-summary (team limit + desktop GetCurrentPeriodUsage fallback for weekly unified plan)
+        if (url.includes('cursor.com/api/usage-summary')) {
+          if (String(init.headers?.Authorization || '').includes('cur-desktop-tok')) {
+            return { ok: false, status: 401, json: async () => ({ error: 'cookie expired' }) };
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              membershipType: 'pro_plus',
+              limitType: 'team',
+              individualUsage: { plan: { totalPercentUsed: 32, autoPercentUsed: 18 } },
+              teamUsage: { onDemand: { used: 1250, limit: 5000 } },
+              billingCycleEnd: '2026-12-01T00:00:00Z',
+            }),
+          };
+        }
+        if (url.includes('api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage')) {
+          seen.cursorFallbackHit = true;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              membershipType: 'unified_ultra',
+              planUsage: { totalPercentUsed: 40 },
+              planInfo: { includedUsagePeriod: 'INCLUDED_USAGE_PERIOD_WEEKLY', includedUsageResetsAt: '2026-12-04T00:00:00Z' },
+              isUnlimited: true,
+            }),
+          };
+        }
+
+        // 4. Windsurf GetUserStatus: quota mode vs centi-credit mode
+        if (url.includes('GetUserStatus')) {
+          const body = JSON.parse(String(init.body || '{}'));
+          if (body?.metadata?.apiKey === 'ws-quota-key') {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                userStatus: {
+                  email: 'ws-quota@dingtu.test',
+                  planStatus: {
+                    billingStrategy: 'BILLING_STRATEGY_QUOTA',
+                    dailyQuotaRemainingPercent: 72,
+                    weeklyQuotaRemainingPercent: 58,
+                    dailyQuotaResetAtUnix: Math.floor(nowMs / 1000) + 3600,
+                    weeklyQuotaResetAtUnix: Math.floor(nowMs / 1000) + 86400 * 4,
+                    overageBalanceMicros: 15_500_000,
+                    planInfo: { teamsTier: 8, hideDailyQuota: false, hideWeeklyQuota: false },
+                  },
+                },
+              }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              userStatus: {
+                email: 'ws-centi@dingtu.test',
+                planStatus: {
+                  planInfo: { planName: 'Pro', monthlyPromptCredits: 50000, monthlyFlexCreditPurchaseAmount: 20000 },
+                  availablePromptCredits: 50000,
+                  usedPromptCredits: 12500,
+                  availableFlexCredits: 20000,
+                  usedFlexCredits: 5000,
+                  planEnd: '2026-12-01T00:00:00Z',
+                },
+              },
+            }),
+          };
+        }
+
+        // 5. Kiro Social refreshToken (returns profileArn) + GetUsageLimits (bonuses[] + expired filter + overage)
+        if (url.includes('auth.desktop.kiro.dev/refreshToken')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              accessToken: 'kiro-fresh-tok',
+              refreshToken: 'kiro-fresh-ref',
+              expiresIn: 3600,
+              profileArn: 'arn:aws:codewhisperer:us-east-1:123456:profile/NEWPROF',
+            }),
+          };
+        }
+        if (url.includes('codewhisperer.us-east-1.amazonaws.com')) {
+          const body = JSON.parse(String(init.body || '{}'));
+          seen.kiroProfileArn = body.profileArn || null;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              subscriptionInfo: { subscriptionName: 'KIRO PRO+' },
+              nextDateReset: Math.floor(nowMs / 1000) + 86400 * 10,
+              usageBreakdownList: [
+                {
+                  resourceType: 'CREDIT',
+                  displayName: 'Prompt Credits',
+                  usageLimitWithPrecision: 500,
+                  currentUsageWithPrecision: 100,
+                  freeTrialInfo: {
+                    usageLimitWithPrecision: 50,
+                    currentUsageWithPrecision: 10,
+                    freeTrialExpiry: Math.floor(nowMs / 1000) + 86400 * 5,
+                  },
+                  bonuses: [
+                    { usageLimit: 100, currentUsage: 20, expiresAt: Math.floor(nowMs / 1000) + 86400 * 2, status: 'ACTIVE' },
+                    { usageLimit: 999, currentUsage: 0, daysRemaining: 0, status: 'ACTIVE' },
+                    { usageLimit: 888, currentUsage: 0, expiresAt: Math.floor(nowMs / 1000) - 60, status: 'EXPIRED' },
+                  ],
+                  overageStatus: 'ENABLED',
+                  overageCap: 200,
+                  currentOverages: 40,
+                },
+              ],
+            }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+
+    // 1) Codex
+    mgr.upsertAuthorizedAccount({
+      appId: 'codex',
+      alias: 'cx-spark',
+      email: 'cx-spark@dingtu.test',
+      label: 'cx-spark@dingtu.test',
+      oauthToken: codexJwtWithAccount,
+      source: 'oauth',
+    });
+    const cxRes = await mgr.refreshQuota({ appId: 'codex', accountId: 'cx-spark' });
+    const cx = cxRes.accounts.find(a => a.id === 'cx-spark');
+    assert.equal(seen.codexAcctHdr, 'acct-jwt-999', 'Codex must extract ChatGPT-Account-Id fallback from JWT');
+    assert.deepEqual(cx.quotas.map(q => [q.id, q.label, q.remainingPct]), [
+      ['primary_window', '5h 限额', 80],
+      ['secondary_window', '周限额', 65],
+      ['code_review', '代码审查', 85],
+      ['additional:0:primary', 'GPT 5.3 Codex Spark · 5h', 55],
+      ['additional:0:secondary', 'GPT 5.3 Codex Spark · 周', 90],
+      ['codex-spend-limit', '月度额度', 75],
+    ]);
+    assert.deepEqual(cx.credits, [{ type: 'CODEX_CREDITS', amount: '42.5' }]);
+
+    // 2) Claude Code (`limits[]` ignoring surface-scoped + `extra_usage`)
+    mgr.upsertAuthorizedAccount({
+      appId: 'claude-code',
+      alias: 'cc-limits',
+      email: 'cc-limits@dingtu.test',
+      label: 'cc-limits@dingtu.test',
+      oauthToken: 'cc-tok-limits',
+      source: 'oauth',
+    });
+    const ccRes = await mgr.refreshQuota({ appId: 'claude-code', accountId: 'cc-limits' });
+    const cc = ccRes.accounts.find(a => a.id === 'cc-limits');
+    assert.deepEqual(cc.quotas.map(q => [q.id, q.remainingPct, q.usedText]), [
+      ['five_hour', 70, '70% 剩余'],
+      ['seven_day', 60, '60% 剩余'],
+      ['seven_day_opus', 40, '40% 剩余'],
+      ['seven_day_sonnet', 75, '75% 剩余'],
+      ['extra_usage', 80, '$10.00/$50.00'],
+    ]);
+
+    // 3) Cursor (Team On-Demand + Desktop GetCurrentPeriodUsage fallback with Weekly + Unlimited)
+    mgr.upsertAuthorizedAccount({
+      appId: 'cursor',
+      alias: 'cur-team',
+      email: 'cur-team@dingtu.test',
+      label: 'cur-team@dingtu.test',
+      extraMeta: { sessionCookie: 'user_team::tok' },
+      source: 'manual',
+    });
+    mgr.upsertAuthorizedAccount({
+      appId: 'cursor',
+      alias: 'cur-weekly',
+      email: 'cur-weekly@dingtu.test',
+      label: 'cur-weekly@dingtu.test',
+      oauthToken: 'cur-desktop-tok',
+      source: 'manual',
+    });
+    const curRes = await mgr.refreshQuota({ appId: 'cursor' });
+    const curTeam = curRes.accounts.find(a => a.id === 'cur-team');
+    assert.equal(curTeam.plan, 'PRO+');
+    assert.deepEqual(curTeam.quotas.map(q => [q.id, q.label, q.remainingPct, q.usedText]), [
+      ['cursor-total', 'Total Usage', 68, '68%'],
+      ['cursor-auto', 'Auto + Composer', 82, '82%'],
+      ['cursor-ondemand', 'Team On-Demand', 75, '$12.50/$50.00'],
+    ]);
+    const curWeekly = curRes.accounts.find(a => a.id === 'cur-weekly');
+    assert.equal(seen.cursorFallbackHit, true);
+    assert.equal(curWeekly.plan, 'X ULTRA');
+    assert.deepEqual(curWeekly.quotas.map(q => [q.id, q.label, q.remainingPct, q.usedText]), [
+      ['cursor-total', 'Weekly Usage', 60, '60%'],
+      ['cursor-ondemand', 'On-Demand', 100, '无限'],
+    ]);
+
+    // 4) Windsurf (Quota billing strategy vs centi-credit scaling)
+    mgr.upsertAuthorizedAccount({ appId: 'windsurf', alias: 'ws-q', email: 'ws-quota@dingtu.test', label: 'ws-quota@dingtu.test', oauthToken: 'ws-quota-key', source: 'manual' });
+    mgr.upsertAuthorizedAccount({ appId: 'windsurf', alias: 'ws-c', email: 'ws-centi@dingtu.test', label: 'ws-centi@dingtu.test', oauthToken: 'ws-centi-key', source: 'manual' });
+    const wsRes = await mgr.refreshQuota({ appId: 'windsurf' });
+    const wsQ = wsRes.accounts.find(a => a.id === 'ws-q');
+    assert.equal(wsQ.plan, 'Pro Ultimate');
+    assert.deepEqual(wsQ.quotas.map(q => [q.id, q.remainingPct, q.usedText]), [
+      ['windsurf-daily', 72, '72%'],
+      ['windsurf-weekly', 58, '58%'],
+      ['windsurf-overage', 100, '$15.50'],
+    ]);
+    const wsC = wsRes.accounts.find(a => a.id === 'ws-c');
+    assert.deepEqual(wsC.quotas.map(q => [q.id, q.remainingPct, q.usedText]), [
+      ['windsurf-prompt', 75, '375/500'],
+      ['windsurf-flex', 75, '150/200'],
+    ]);
+
+    // 5) Kiro (social refresh persists profileArn + aggregates freeTrialInfo & active bonuses[] + filters expired + overage)
+    mgr.upsertAuthorizedAccount({
+      appId: 'kiro',
+      alias: 'kiro-social',
+      email: 'kiro@dingtu.test',
+      label: 'kiro@dingtu.test',
+      oauthToken: '',
+      refreshToken: 'kiro-ref-old',
+      tokenExpiry: new Date(nowMs - 10_000).toISOString(),
+      extraMeta: { authMethod: 'social', region: 'us-east-1' },
+      source: 'oauth',
+    });
+    const kiroRes = await mgr.refreshQuota({ appId: 'kiro', accountId: 'kiro-social' });
+    const kiro = kiroRes.accounts.find(a => a.id === 'kiro-social');
+    assert.equal(seen.kiroProfileArn, 'arn:aws:codewhisperer:us-east-1:123456:profile/NEWPROF');
+    assert.equal(kiro.plan, 'KIRO PRO+');
+    assert.deepEqual(kiro.quotas.map(q => [q.id, q.remainingPct, q.usedText]), [
+      ['kiro-credit', 80, '400/500'],
+      ['kiro-bonus', 80, '120/150'],
+      ['kiro-overage', 80, '160/200'],
+    ]);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Per-account isolated Keep-Alive agent lifecycle extends across multi-step non-Antigravity agents (Codex, Claude Code, Claude Web, Kiro)', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-wb-keepalive-multi-'));
+  try {
+    const nowMs = Date.parse('2026-11-29T12:00:00Z');
+    const createdAgents = [];
+    const lifecycleEvents = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+
+    const mgr = createWorkbenchAccountManager({
+      platform: 'windows',
+      filePath: path.join(tmp, 'vault.bin'),
+      safeStorage: fakeSafeStorage(true),
+      homeDir: path.join(tmp, 'home'),
+      appDataDir: path.join(tmp, 'appdata'),
+      now: () => nowMs,
+      environmentModeProvider: () => 'safe_tunnel',
+      proxyUrlProvider: () => 'http://127.0.0.1:17899',
+      createProxyAgentImpl: (proxyUrl, opts) => {
+        const idx = createdAgents.length + 1;
+        const agent = {
+          idx,
+          proxyUrl,
+          opts,
+          destroyed: false,
+          destroy() {
+            this.destroyed = true;
+            lifecycleEvents.push(`destroy:${idx}`);
+          },
+        };
+        createdAgents.push(agent);
+        lifecycleEvents.push(`create:${idx}`);
+        return agent;
+      },
+      fetchImpl: async url => {
+        inFlight += 1;
+        if (inFlight > maxInFlight) maxInFlight = inFlight;
+        await new Promise(resolve => setTimeout(resolve, 4));
+        try {
+          if (url.includes('auth.openai.com/oauth/token')) {
+            lifecycleEvents.push('codex:refresh');
+            return { ok: true, status: 200, json: async () => ({ access_token: 'cx-new', refresh_token: 'cx-ref-2', expires_in: 3600 }) };
+          }
+          if (url.includes('chatgpt.com/backend-api/wham/usage')) {
+            lifecycleEvents.push('codex:usage');
+            return { ok: true, status: 200, json: async () => ({ plan_type: 'pro', rate_limit: { primary_window: { used_percent: 10, reset_after_seconds: 600 } } }) };
+          }
+          if (url.includes('console.anthropic.com/v1/oauth/token')) {
+            lifecycleEvents.push('cc:refresh');
+            return { ok: true, status: 200, json: async () => ({ access_token: 'cc-new', refresh_token: 'cc-ref-2', expires_in: 3600 }) };
+          }
+          if (url.includes('api.anthropic.com/api/oauth/usage')) {
+            lifecycleEvents.push('cc:usage');
+            return { ok: true, status: 200, json: async () => ({ five_hour: { utilization: 20, resets_at: '2026-11-29T17:00:00Z' } }) };
+          }
+          if (url.includes('claude.ai/api/bootstrap')) {
+            lifecycleEvents.push('cweb:bootstrap');
+            return { ok: true, status: 200, json: async () => ({ account: { email_address: 'cweb@dingtu.test' } }) };
+          }
+          if (url.includes('claude.ai/api/organizations') && !url.includes('/usage')) {
+            lifecycleEvents.push('cweb:orgs');
+            return { ok: true, status: 200, json: async () => ([{ uuid: 'org-ka', rate_limit_tier: 'default_claude_max_20x' }]) };
+          }
+          if (url.includes('claude.ai/api/organizations/org-ka/usage')) {
+            lifecycleEvents.push('cweb:usage');
+            return { ok: true, status: 200, json: async () => ({ five_hour: { utilization: 15, resets_at: '2026-11-29T17:00:00Z' } }) };
+          }
+          if (url.includes('auth.desktop.kiro.dev/refreshToken')) {
+            lifecycleEvents.push('kiro:refresh');
+            return { ok: true, status: 200, json: async () => ({ accessToken: 'kiro-new', expiresIn: 3600, profileArn: 'arn:test' }) };
+          }
+          if (url.includes('codewhisperer.us-east-1.amazonaws.com')) {
+            lifecycleEvents.push('kiro:usage');
+            return { ok: true, status: 200, json: async () => ({ usageBreakdownList: [{ displayName: 'Vibe', usageLimit: 100, currentUsage: 10 }] }) };
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    });
+
+    mgr.upsertAuthorizedAccount({
+      appId: 'codex',
+      alias: 'cx-ka',
+      email: 'cx@dingtu.test',
+      label: 'cx@dingtu.test',
+      oauthToken: '',
+      refreshToken: 'cx-ref-1',
+      tokenExpiry: new Date(nowMs - 1000).toISOString(),
+      source: 'oauth',
+    });
+    mgr.upsertAuthorizedAccount({
+      appId: 'claude-code',
+      alias: 'cc-ka',
+      email: 'cc@dingtu.test',
+      label: 'cc@dingtu.test',
+      oauthToken: '',
+      refreshToken: 'cc-ref-1',
+      tokenExpiry: new Date(nowMs - 1000).toISOString(),
+      source: 'oauth',
+    });
+    mgr.upsertAuthorizedAccount({
+      appId: 'claude-desktop',
+      alias: 'cweb-ka',
+      label: '已授权会话',
+      extraMeta: { sessionCookie: 'sk-ant-sid01-ka' },
+      source: 'isolated-container',
+    });
+    mgr.upsertAuthorizedAccount({
+      appId: 'kiro',
+      alias: 'kiro-ka',
+      email: 'kiro@dingtu.test',
+      label: 'kiro@dingtu.test',
+      oauthToken: '',
+      refreshToken: 'kiro-ref-1',
+      tokenExpiry: new Date(nowMs - 1000).toISOString(),
+      extraMeta: { authMethod: 'social', region: 'us-east-1' },
+      source: 'oauth',
+    });
+
+    const res = await mgr.refreshQuota();
+    assert.equal(res.refreshedCount, 4);
+    assert.equal(maxInFlight, 1, 'Multi-agent refresh must stay strictly serial');
+    assert.equal(createdAgents.length, 4, 'Each multi-step account must receive 1 isolated Keep-Alive agent');
+    assert.ok(createdAgents.every(a => a.proxyUrl === 'http://127.0.0.1:17899' && a.opts?.maxSockets === 2 && a.opts?.maxFreeSockets === 1 && a.destroyed));
+    assert.equal(res.accounts.find(a => a.id === 'cweb-ka').plan, 'MAX');
+    assert.deepEqual(lifecycleEvents, [
+      'create:1', 'codex:refresh', 'codex:usage', 'destroy:1',
+      'create:2', 'cc:refresh', 'cc:usage', 'destroy:2',
+      'create:3', 'cweb:bootstrap', 'cweb:orgs', 'cweb:usage', 'destroy:3',
+      'create:4', 'kiro:refresh', 'kiro:usage', 'destroy:4',
+    ]);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('M2: macOS Claude Code switchAccount backs up Keychain, writes updated claudeAiOauth via /usr/bin/security preserving mcpOAuth, and falls back to file on Keychain write failure', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-m2-switch-'));
+  try {
+    const homeDir = path.join(tmp, 'home');
+    mkdirSync(path.join(homeDir, '.claude'), { recursive: true });
+    writeFileSync(path.join(homeDir, '.claude.json'), JSON.stringify({
+      oauthAccount: { emailAddress: 'old-mac@dingtu.test', accountUuid: 'old-uuid' },
+      theme: 'dark',
+    }));
+
+    let keychainJson = JSON.stringify({
+      claudeAiOauth: {
+        accessToken: 'sk-ant-oat01-old-mac',
+        refreshToken: 'sk-ant-ort01-old-mac',
+        expiresAt: Date.now() + 3600_000,
+        subscriptionType: 'pro',
+      },
+      mcpOAuth: { serverA: { token: 'keep-me-intact' } },
+    });
+    let failWrites = false;
+    const secCalls = [];
+    const execMacKeychain = (bin, args, opts) => {
+      secCalls.push({ bin, args, opts });
+      assert.equal(bin, '/usr/bin/security');
+      assert.equal(opts.shell, false);
+      if (args[0] === 'find-generic-password') {
+        if (!keychainJson) throw new Error('errSecItemNotFound');
+        return keychainJson;
+      }
+      if (args[0] === 'add-generic-password') {
+        if (failWrites) throw new Error('errSecAuthFailed');
+        const wIdx = args.indexOf('-w');
+        keychainJson = args[wIdx + 1];
+        return '';
+      }
+      throw new Error(`unexpected security op: ${args[0]}`);
+    };
+
+    const mgr = createWorkbenchAccountManager({
+      platform: 'macos',
+      homeDir,
+      appDataDir: path.join(tmp, 'appsupport'),
+      filePath: path.join(tmp, 'vault.bin'),
+      safeStorage: fakeSafeStorage(),
+      environmentModeProvider: () => 'own_network',
+      execMacKeychain,
+      launcher: { inspect: async () => ({ status: 'installed', path: '/usr/local/bin/claude' }) },
+    });
+
+    // 1. Import active macOS Keychain account first, then switch to target -> backs up previous Keychain snapshot in vault,
+    //    writes updated claudeAiOauth preserving mcpOAuth AND ~/.claude.json, and can switch cleanly back!
+    const imported = await mgr.importLocal({ appId: 'claude-code', silent: true });
+    const oldMacAcct = imported.accounts.find(a => a.appId === 'claude-code' && a.email === 'old-mac@dingtu.test');
+    assert.ok(oldMacAcct, 'active macOS Keychain account must be imported');
+
+    mgr.upsertAuthorizedAccount({
+      appId: 'claude-code',
+      alias: 'cc-mac-new',
+      email: 'new-mac@dingtu.test',
+      label: 'new-mac@dingtu.test',
+      plan: 'MAX',
+      oauthToken: 'sk-ant-oat01-new-mac',
+      refreshToken: 'sk-ant-ort01-new-mac',
+      tokenExpiry: new Date(Date.now() + 7200_000).toISOString(),
+      source: 'oauth',
+      extraMeta: { accountUuid: 'new-uuid-2', orgName: 'Mac Org' },
+    });
+
+    const sw1 = await mgr.switchAccount({ appId: 'claude-code', accountId: 'cc-mac-new' });
+    assert.equal(sw1.switchedLocalFile, true);
+    const updatedKeychain = JSON.parse(keychainJson);
+    assert.equal(updatedKeychain.claudeAiOauth.accessToken, 'sk-ant-oat01-new-mac');
+    assert.equal(updatedKeychain.claudeAiOauth.refreshToken, 'sk-ant-ort01-new-mac');
+    assert.deepEqual(updatedKeychain.mcpOAuth, { serverA: { token: 'keep-me-intact' } }, 'must preserve unrelated Keychain fields like mcpOAuth');
+    const claudeMeta = JSON.parse(readFileSync(path.join(homeDir, '.claude.json'), 'utf8'));
+    assert.equal(claudeMeta.oauthAccount.emailAddress, 'new-mac@dingtu.test');
+    assert.equal(claudeMeta.theme, 'dark');
+
+    // Switch BACK to oldMacAcct -> restores backed-up Keychain credentials cleanly while preserving mcpOAuth!
+    const swBack = await mgr.switchAccount({ appId: 'claude-code', accountId: oldMacAcct.id });
+    assert.equal(swBack.switchedLocalFile, true);
+    const restoredKeychain = JSON.parse(keychainJson);
+    assert.equal(restoredKeychain.claudeAiOauth.accessToken, 'sk-ant-oat01-old-mac');
+    assert.deepEqual(restoredKeychain.mcpOAuth, { serverA: { token: 'keep-me-intact' } });
+    const restoredMeta = JSON.parse(readFileSync(path.join(homeDir, '.claude.json'), 'utf8'));
+    assert.equal(restoredMeta.oauthAccount.emailAddress, 'old-mac@dingtu.test');
+
+    // 2. If Keychain write fails (e.g. locked keychain), falls back gracefully to ~/.claude/.credentials.json
+    failWrites = true;
+    mgr.upsertAuthorizedAccount({
+      appId: 'claude-code',
+      alias: 'cc-mac-fallback',
+      email: 'fallback-mac@dingtu.test',
+      label: 'fallback-mac@dingtu.test',
+      plan: 'PRO',
+      oauthToken: 'sk-ant-oat01-fallback-mac',
+      refreshToken: 'sk-ant-ort01-fallback-mac',
+      source: 'oauth',
+    });
+    const sw2 = await mgr.switchAccount({ appId: 'claude-code', accountId: 'cc-mac-fallback' });
+    assert.equal(sw2.switchedLocalFile, true);
+    const fallbackFile = JSON.parse(readFileSync(path.join(homeDir, '.claude', '.credentials.json'), 'utf8'));
+    assert.equal(fallbackFile.claudeAiOauth.accessToken, 'sk-ant-oat01-fallback-mac');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('refreshQuota loadCodeAssist=200 + retrieveUserQuotaSummary=403 VALIDATION_REQUIRED marks URL fresh for <45s 0ms openVerification and re-probes cleanly once stale', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-verify-summary403-'));
+  try {
+    let fakeNow = Date.parse('2026-11-30T15:00:00Z');
+    let summarySeq = 0;
+    const seenUrls = [];
+    const browserOpens = [];
+    const ss = fakeSafeStorage();
+    const mgr = createWorkbenchAccountManager({
+      platform: 'windows',
+      homeDir: tmp,
+      appDataDir: tmp,
+      filePath: path.join(tmp, 'vault.bin'),
+      safeStorage: ss,
+      now: () => fakeNow,
+      environmentModeProvider: () => 'own_network',
+      verifyProfileRootDir: path.join(tmp, 'verify-profiles'),
+      openVerificationBrowser: async opts => {
+        browserOpens.push(opts);
+        return { browser: 'chrome', proxied: true, fallback: false, close() {} };
+      },
+      fetchImpl: async url => {
+        seenUrls.push(url);
+        if (url.startsWith('https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ cloudaicompanionProject: 'proj-403', currentTier: { id: 'free-tier' } }),
+          };
+        }
+        if (url.startsWith('https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary')) {
+          summarySeq += 1;
+          return {
+            ok: false,
+            status: 403,
+            text: async () => JSON.stringify({
+              error: {
+                code: 403,
+                message: 'Verify your account to continue.',
+                details: [{
+                  reason: 'VALIDATION_REQUIRED',
+                  metadata: {
+                    validation_url: `https://accounts.google.com/v3/signin/continue?plt=summary-seq-${summarySeq}`,
+                  },
+                }],
+              },
+            }),
+          };
+        }
+        if (url.startsWith('https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels')) {
+          return { ok: true, status: 200, text: async () => JSON.stringify({ models: {} }) };
+        }
+        throw new Error(`Must NOT poll secondary endpoints on definitive summary 403: ${url}`);
+      },
+    });
+
+    mgr.upsertAuthorizedAccount({
+      appId: 'antigravity',
+      alias: 'ag-sum-403',
+      email: 'sum403@dingtu.test',
+      label: 'sum403@dingtu.test',
+      oauthToken: 'ag-tok-sum403',
+      refreshToken: '1//0g-refresh-sum403',
+      tokenExpiry: new Date(fakeNow + 3600_000).toISOString(),
+      source: 'oauth',
+    });
+
+    // 1. refreshQuota detects VALIDATION_REQUIRED via loadCodeAssist=200 + retrieveUserQuotaSummary=403
+    const refreshed = await mgr.refreshQuota({ appId: 'antigravity', accountId: 'ag-sum-403' });
+    assert.equal(refreshed.accounts[0].status, 'verification_required');
+    assert.equal(refreshed.accounts[0].verificationUrl, 'https://accounts.google.com/v3/signin/continue?plt=summary-seq-1');
+    const callsAfterRefresh = seenUrls.length;
+
+    // 2. Clicking Verify 3 seconds later skips network probes and opens immediately in 0ms!
+    fakeNow += 3_000;
+    const fastRes = await mgr.openVerification({ appId: 'antigravity', accountId: 'ag-sum-403' });
+    assert.equal(fastRes.opened, true);
+    assert.equal(fastRes.source, 'fresh_cache');
+    assert.equal(fastRes.url, 'https://accounts.google.com/v3/signin/continue?plt=summary-seq-1');
+    assert.equal(seenUrls.length, callsAfterRefresh, 'openVerification within 45s must not repeat network probe');
+
+    // 3. Another refreshQuota + waiting 46s (>45s window) expires freshness and triggers live single-endpoint
+    //    loadCodeAssist=200 + retrieveUserQuotaSummary=403 probe to mint summary-seq-3!
+    await mgr.refreshQuota({ appId: 'antigravity', accountId: 'ag-sum-403' });
+    fakeNow += 46_000;
+    const staleBeforeCount = seenUrls.length;
+    const liveRes = await mgr.openVerification({ appId: 'antigravity', accountId: 'ag-sum-403' });
+    assert.equal(liveRes.opened, true);
+    assert.equal(liveRes.source, 'live_probe');
+    assert.equal(liveRes.url, 'https://accounts.google.com/v3/signin/continue?plt=summary-seq-3');
+    assert.deepEqual(seenUrls.slice(staleBeforeCount), [
+      'https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist',
+      'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary',
+    ]);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Layer 1/2 Google Verify: lock-free Preferences & state detection, ServiceLogin length fallback, OAuth verifyProfileKey continuity, orphan cleanup, composer setting, and autoRefreshTarget', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-verify-two-layer-'));
+  try {
+    const ss = fakeSafeStorage();
+    const vaultPath = path.join(tmp, 'accounts.bin');
+    const verifyRoot = path.join(tmp, 'verify-profiles');
+    mkdirSync(verifyRoot, { recursive: true });
+
+    // 1. Lock-free detectProfileGoogleWebSession never touches Network/Cookies SQLite
+    const coldDir = path.join(verifyRoot, 'aaaaaaaaaaaaaaaaaaaaaaaa');
+    mkdirSync(path.join(coldDir, 'Default', 'Network'), { recursive: true });
+    writeFileSync(path.join(coldDir, 'Default', 'Preferences'), JSON.stringify({ account_info: [] }));
+    writeFileSync(path.join(coldDir, 'Default', 'Network', 'Cookies'), 'LOCKED_OR_GARBAGE_SQLITE');
+    assert.equal(detectProfileGoogleWebSession(coldDir), false);
+
+    const prefsDir = path.join(verifyRoot, 'bbbbbbbbbbbbbbbbbbbbbbbb');
+    mkdirSync(path.join(prefsDir, 'Default'), { recursive: true });
+    writeFileSync(path.join(prefsDir, 'Default', 'Preferences'), JSON.stringify({ account_info: [{ email: 'ok@gmail.com' }] }));
+    assert.equal(detectProfileGoogleWebSession(prefsDir), true);
+
+    const dictDir = path.join(verifyRoot, 'cccccccccccccccccccccccc');
+    mkdirSync(path.join(dictDir, 'Default'), { recursive: true });
+    writeFileSync(path.join(dictDir, 'Default', 'Preferences'), JSON.stringify({ signin: { web_signin_accounts_start_time_dict: { '1': '1700' } } }));
+    assert.equal(detectProfileGoogleWebSession(dictDir), true);
+
+    const stateDir = path.join(verifyRoot, 'dddddddddddddddddddddddd');
+    assert.equal(writeProfileGoogleWebSessionState(stateDir, { nowIso: '2026-12-01T00:00:00.000Z' }), true);
+    const writtenState = JSON.parse(readFileSync(path.join(stateDir, VERIFY_PROFILE_STATE_FILE), 'utf8'));
+    assert.deepEqual(writtenState, { version: 1, googleWebSessionObservedAt: '2026-12-01T00:00:00.000Z' });
+    assert.equal(detectProfileGoogleWebSession(stateDir), true);
+
+    // 2. buildVerificationLaunchUrl wrapping & 2048-char graceful downgrade
+    const shortVerify = 'https://accounts.google.com/v3/signin/continue?plt=tok123&continue=https%3A%2F%2Fantigravity.google%2F';
+    const wrapped = buildVerificationLaunchUrl(shortVerify, { hasGoogleWebSession: false, email: 'alice@gmail.com' });
+    assert.equal(wrapped.preAuthWrapped, true);
+    assert.ok(wrapped.url.startsWith('https://accounts.google.com/ServiceLogin?continue='));
+    assert.ok(wrapped.url.includes('&Email=alice%40gmail.com'));
+    assert.equal(buildVerificationLaunchUrl(shortVerify, { hasGoogleWebSession: true, email: 'alice@gmail.com' }).preAuthWrapped, false);
+    assert.equal(buildVerificationLaunchUrl('https://goo.gle/ag-verify', { hasGoogleWebSession: false, email: 'alice@gmail.com' }).preAuthWrapped, false);
+    assert.equal(buildVerificationLaunchUrl('https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fantigravity.google%2F', { hasGoogleWebSession: false }).preAuthWrapped, false);
+
+    // Long URL where adding &Email= exceeds 2048 -> strips Email cleanly; over 2048 even without Email -> raw target
+    const longPlt = 'a'.repeat(1910);
+    const borderUrl = `https://accounts.google.com/v3/signin/continue?plt=${longPlt}`;
+    const downgraded = buildVerificationLaunchUrl(borderUrl, { hasGoogleWebSession: false, email: 'very-long-address@example.com' });
+    assert.equal(downgraded.preAuthWrapped, true);
+    assert.ok(!downgraded.url.includes('&Email='));
+    assert.ok(downgraded.url.length <= 2048);
+
+    const tooLongForWrap = `https://accounts.google.com/v3/signin/continue?plt=${'b'.repeat(1960)}`;
+    const fallbackRaw = buildVerificationLaunchUrl(tooLongForWrap, { hasGoogleWebSession: false, email: 'a@b.com' });
+    assert.equal(fallbackRaw.preAuthWrapped, false);
+    assert.equal(fallbackRaw.url, tooLongForWrap);
+
+    // 3. resolveOAuthProfile, verifyProfileKey binding/merge override, orphan dir cleanup, settings, autoRefreshTarget
+    const mgr = createWorkbenchAccountManager({
+      platform: 'windows',
+      homeDir: tmp,
+      appDataDir: tmp,
+      filePath: vaultPath,
+      safeStorage: ss,
+      verifyProfileRootDir: verifyRoot,
+    });
+
+    const newOauthProf = mgr.resolveOAuthProfile({ appId: 'antigravity', alias: 'ag-new' });
+    assert.ok(VERIFY_PROFILE_KEY_PATTERN.test(newOauthProf.key));
+    assert.equal(newOauthProf.isExistingAccount, false);
+
+    mgr.upsertAuthorizedAccount({
+      appId: 'antigravity',
+      alias: 'ag-new',
+      email: 'persist@gmail.com',
+      oauthToken: 'tok-1',
+      refreshToken: '1//0g-1',
+      status: 'ready',
+      verifyProfileKey: newOauthProf.key,
+    });
+    const existingProf = mgr.resolveOAuthProfile({ appId: 'antigravity', alias: 'ag-new' });
+    assert.equal(existingProf.isExistingAccount, true);
+    assert.equal(existingProf.key, newOauthProf.key);
+    assert.equal(mgr.getVerifyProfileDir({ appId: 'antigravity', alias: 'ag-new' }), newOauthProf.dir);
+
+    // Reauth merging by email switches binding to newer verifyProfileKey
+    const newerKey = '111122223333444455556666';
+    const newerDir = path.join(verifyRoot, newerKey);
+    mkdirSync(newerDir, { recursive: true });
+    writeFileSync(path.join(newerDir, 'marker.txt'), 'ok');
+    mgr.upsertAuthorizedAccount({
+      appId: 'antigravity',
+      alias: 'ag-reauth-slot',
+      email: 'persist@gmail.com',
+      oauthToken: 'tok-2',
+      refreshToken: '1//0g-2',
+      status: 'ready',
+      verifyProfileKey: newerKey,
+    });
+    assert.equal(mgr.getVerifyProfileDir({ appId: 'antigravity', alias: 'ag-new' }), newerDir);
+
+    // Share check: if another account shares newerKey, removing one does NOT delete newerDir; removing last cleans it
+    mgr.add({ appId: 'gemini-cli', alias: 'gc-share', email: 'gc@gmail.com' });
+    mgr.upsertAuthorizedAccount({
+      appId: 'gemini-cli',
+      alias: 'gc-share',
+      email: 'gc@gmail.com',
+      status: 'ready',
+      verifyProfileKey: newerKey,
+    });
+    mgr.remove({ appId: 'antigravity', accountId: 'ag-new' });
+    assert.equal(existsSync(newerDir), true, 'Shared verify profile dir must not be deleted while still referenced');
+    mgr.batchRemove({ appId: 'gemini-cli', accountIds: ['gc-share'] });
+    assert.equal(existsSync(newerDir), false, 'Orphan verify profile dir must be removed once last owner is deleted');
+
+    // Settings default & persistence + getAutoRefreshTarget/getLastQuotaRefreshAt
+    assert.equal(mgr.settingsGet().antigravityComposerCapsule, false);
+    const updatedSet = mgr.settingsUpdate({ antigravityComposerCapsule: true, autoRefreshMinutes: 5 });
+    assert.equal(updatedSet.antigravityComposerCapsule, true);
+    assert.equal(updatedSet.autoRefreshMinutes, 5);
+    mgr.add({ appId: 'codex', alias: 'cx-1', email: 'cx@dingtu.test' });
+    assert.deepEqual(mgr.getAutoRefreshTarget(), { appId: 'codex', accountId: 'cx-1' });
+    assert.equal(mgr.getLastQuotaRefreshAt(), 0);
+    assert.equal(mgr.isQuotaRefreshInFlight(), false);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

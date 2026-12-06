@@ -35,7 +35,7 @@ const readArgs = (kind, args) => {
  * factory must be the fixed-path control client; no renderer object is passed
  * into this module. The store is an OS-backed device-session store.
  */
-export function createDeviceAuthHost({ platform, appVersion = '0.2.4', deviceName = '定途桌面端', store, createClient, openExternal, onSessionInvalid, onSessionRefreshed, onAudit, onTelemetryEvent = null, onLatencySample = null, startLoopback = startPkceLoopback, now = Date.now, keyPair, callbackTimeoutMs, tunnelMinAccessTtlMs = 180_000 } = {}) {
+export function createDeviceAuthHost({ platform, appVersion = '0.2.5', deviceName = '定途桌面端', store, createClient, openExternal, onSessionInvalid, onSessionRefreshed, onAudit, onTelemetryEvent = null, onLatencySample = null, startLoopback = startPkceLoopback, now = Date.now, keyPair, callbackTimeoutMs, tunnelMinAccessTtlMs = 180_000 } = {}) {
   if (!platforms.has(platform) || typeof appVersion !== 'string' || !appVersion || typeof deviceName !== 'string' || !deviceName.trim() || !store || typeof store.load !== 'function' || typeof store.save !== 'function' || typeof store.clear !== 'function' || typeof store.available !== 'function' || typeof createClient !== 'function' || typeof openExternal !== 'function') throw fail('DEVICE_AUTH_CONFIGURATION_INVALID');
   if ((onSessionInvalid !== undefined && typeof onSessionInvalid !== 'function')
       || (onSessionRefreshed !== undefined && typeof onSessionRefreshed !== 'function')

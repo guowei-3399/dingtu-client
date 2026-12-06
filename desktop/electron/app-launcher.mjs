@@ -1,5 +1,6 @@
 import { spawn as defaultSpawn, execFile as defaultExecFile } from 'node:child_process';
 import { existsSync as defaultExists, mkdirSync as defaultMkdir } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { LOCAL_PROXY } from './runtime-contract.mjs';
 
@@ -18,7 +19,7 @@ const safeBaseEnv = new Set([
   'CODEX_HOME', 'NO_COLOR', 'CI', 'TERM_PROGRAM',
 ]);
 const safeAugmentationEnvKeys = new Set([
-  'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'no_proxy', 'WS_PROXY', 'WSS_PROXY', 'NODE_USE_ENV_PROXY',
+  'HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'NO_PROXY', 'no_proxy', 'WS_PROXY', 'WSS_PROXY', 'NODE_USE_ENV_PROXY',
   'CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'GROK_HOME', 'GEMINI_CLI_HOME', 'XDG_CONFIG_HOME',
   'ANTHROPIC_BASE_URL', 'OPENAI_BASE_URL', 'GOOGLE_GEMINI_BASE_URL', 'XAI_BASE_URL',
 ]);
@@ -119,6 +120,40 @@ function windowsStandardPaths(name, baseEnv = {}) {
     pushLocal('AnthropicClaude', 'Claude.exe');
   }
   return candidates;
+}
+
+function posixStandardPaths(name, baseEnv = {}) {
+  const home = typeof baseEnv?.HOME === 'string' && baseEnv.HOME.trim()
+    ? baseEnv.HOME.trim()
+    : (baseEnv === process.env ? os.homedir() : '');
+  const lower = String(name || '').toLowerCase();
+  const candidates = [];
+  if (lower === 'agy') {
+    if (home) candidates.push(path.posix.join(home, '.local', 'bin', 'agy'));
+    candidates.push('/opt/homebrew/bin/agy', '/usr/local/bin/agy');
+  } else if (lower === 'claude') {
+    if (home) candidates.push(path.posix.join(home, '.local', 'bin', 'claude'));
+  }
+  return candidates;
+}
+
+function resolveInteractiveCwd(baseEnv, targetPlatform, existsFn) {
+  const raw = targetPlatform === 'win32'
+    ? (typeof baseEnv?.USERPROFILE === 'string' && baseEnv.USERPROFILE.trim()
+      ? baseEnv.USERPROFILE.trim()
+      : (baseEnv === process.env ? os.homedir() : ''))
+    : (typeof baseEnv?.HOME === 'string' && baseEnv.HOME.trim()
+      ? baseEnv.HOME.trim()
+      : (baseEnv === process.env ? os.homedir() : ''));
+  if (!raw || /[\r\n\u0000]/.test(raw)) return null;
+  try {
+    if (existsFn(raw)) return raw;
+  } catch {}
+  return null;
+}
+
+function posixSingleQuote(value) {
+  return `'${String(value ?? '').replace(/'/g, `'\\''`)}'`;
 }
 
 export function pickBestWindowsExecutable(stdout) {
@@ -310,6 +345,15 @@ export function createAppLauncher({ spawn = defaultSpawn, execFile = defaultExec
         detectedMeta.delete(app.id);
         return { status: 'installed', path: found, command: argv[0] };
       }
+      if (platform !== 'win32') {
+        for (const candidatePath of posixStandardPaths(name, env)) {
+          if (exists(candidatePath)) {
+            detectedPaths.set(app.id, candidatePath);
+            detectedMeta.delete(app.id);
+            return { status: 'installed', path: candidatePath, command: candidatePath };
+          }
+        }
+      }
     }
     return { status: 'not-installed' };
   }
@@ -320,10 +364,18 @@ export function createAppLauncher({ spawn = defaultSpawn, execFile = defaultExec
     return Object.freeze({ appId: app.id, adapter: template.adapter, activation: template.adapter === 'electron-launch' ? 'restart-required' : 'immediate', command: argv[0], args, envKeys: Object.freeze(Object.keys(templateEnv)), injection });
   }
   function resolveExecutableCommand(rawCommand, detectNames = []) {
-    if (platform !== 'win32' || pathLike(rawCommand)) return rawCommand;
+    if (pathLike(rawCommand)) return rawCommand;
     const namesToProbe = [rawCommand, ...(Array.isArray(detectNames) ? detectNames : [])];
+    if (platform === 'win32') {
+      for (const candidateName of namesToProbe) {
+        for (const fullPath of windowsStandardPaths(candidateName, env)) {
+          if (exists(fullPath)) return fullPath;
+        }
+      }
+      return rawCommand;
+    }
     for (const candidateName of namesToProbe) {
-      for (const fullPath of windowsStandardPaths(candidateName, env)) {
+      for (const fullPath of posixStandardPaths(candidateName, env)) {
         if (exists(fullPath)) return fullPath;
       }
     }
@@ -358,8 +410,19 @@ export function createAppLauncher({ spawn = defaultSpawn, execFile = defaultExec
       }
     }
     const mergedEnv = resolveEnvironment(templateEnv, env);
-    if (Array.isArray(augmentation?.stripEnvKeys)) {
-      for (const key of augmentation.stripEnvKeys) delete mergedEnv[key];
+    const stripKeys = Array.isArray(augmentation?.stripEnvKeys)
+      ? [...new Set(augmentation.stripEnvKeys.filter(key => typeof key === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(key)))]
+      : [];
+    if (stripKeys.length) {
+      for (const key of stripKeys) {
+        delete mergedEnv[key];
+        if (platform === 'win32') {
+          const lower = key.toLowerCase();
+          for (const existing of Object.keys(mergedEnv)) {
+            if (existing.toLowerCase() === lower) delete mergedEnv[existing];
+          }
+        }
+      }
     }
     if (augmentation?.envPatch && typeof augmentation.envPatch === 'object') {
       for (const [key, value] of Object.entries(augmentation.envPatch)) {
@@ -388,6 +451,8 @@ export function createAppLauncher({ spawn = defaultSpawn, execFile = defaultExec
     if (platform === 'win32' && template.adapter === 'env-launch' && augmentation?.interactiveTerminal !== false) {
       const safeTitle = `定途 · ${String(app.name || app.id).replace(/[\r\n\u0000]/g, '').slice(0, 48)}`;
       const allArgs = [...baseArgs, ...extraArgs];
+      const launchCwd = resolveInteractiveCwd(env, 'win32', exists);
+      const stripStatements = stripKeys.map(key => `Remove-Item Env:${key} -ErrorAction SilentlyContinue`);
       const envStatements = Object.keys(mergedEnv)
         .filter(key => safeAugmentationEnvKeys.has(key))
         .map(key => `$env:${key} = ${psSingleQuote(mergedEnv[key])}`);
@@ -399,25 +464,64 @@ export function createAppLauncher({ spawn = defaultSpawn, execFile = defaultExec
         : `& ${psSingleQuote(executable)}`;
       const script = [
         `$Host.UI.RawUI.WindowTitle = ${psSingleQuote(safeTitle)}`,
+        ...(launchCwd ? [`Set-Location -LiteralPath ${psSingleQuote(launchCwd)} -ErrorAction SilentlyContinue`] : []),
+        ...stripStatements,
         ...envStatements,
         `Write-Host ${psSingleQuote(statusHint)} -ForegroundColor Cyan`,
         invokeLine,
       ].join('\n');
       const encoded = Buffer.from(script, 'utf16le').toString('base64');
-      const wtCandidate = env.LOCALAPPDATA ? path.win32.join(env.LOCALAPPDATA, 'Microsoft', 'WindowsApps', 'wt.exe') : '';
-      const useWt = Boolean(wtCandidate && exists(wtCandidate));
-      const termCmd = useWt ? wtCandidate : 'powershell.exe';
-      const termArgs = useWt
-        ? ['-w', 'new', 'new-tab', '--title', safeTitle, 'powershell.exe', '-NoLogo', '-NoExit', '-EncodedCommand', encoded]
-        : ['-NoLogo', '-NoExit', '-EncodedCommand', encoded];
-      const child = spawnSafe(termCmd, termArgs, {
+      // On Windows, spawning powershell.exe directly with detached:true + stdio:'ignore' creates a
+      // DETACHED_PROCESS with NUL stdio where PowerShell 5.1 exits silently (code 0) without running
+      // -EncodedCommand, wt.exe App Execution Alias fails fs.existsSync and silently exits under
+      // elevated/Administrator tokens, and `cmd.exe /c start ""` with detached:true or default libuv
+      // quote-escaping (`\"\"`) also fails to spawn PowerShell. Using `cmd.exe /c start "" powershell.exe
+      // -NoLogo -NoExit -EncodedCommand <base64>` with `detached: false`, `windowsHide: true`, and
+      // `windowsVerbatimArguments: true` opens a real unredirected interactive console (hosted by
+      // Windows Terminal on Win11 when set as default terminal, or ConHost otherwise) that outlives
+      // cmd.exe independently, while keeping all dynamic values strictly inside Base64 UTF-16LE.
+      const child = spawnSafe(
+        'cmd.exe',
+        ['/c', 'start', '""', 'powershell.exe', '-NoLogo', '-NoExit', '-EncodedCommand', encoded],
+        {
+          shell: false,
+          windowsHide: true,
+          windowsVerbatimArguments: true,
+          detached: false,
+          ...(launchCwd ? { cwd: launchCwd } : {}),
+          env: mergedEnv,
+          stdio: 'ignore',
+        },
+      );
+      try { child.unref?.(); } catch {}
+      try { child.dingtuShellActivated = true; } catch {}
+      return child;
+    }
+
+    if (platform === 'darwin' && template.adapter === 'env-launch' && augmentation?.interactiveTerminal !== false) {
+      const allArgs = [...baseArgs, ...extraArgs];
+      const launchCwd = resolveInteractiveCwd(env, 'darwin', exists);
+      const envPrefix = Object.keys(mergedEnv)
+        .filter(key => safeAugmentationEnvKeys.has(key))
+        .map(key => `${key}=${posixSingleQuote(mergedEnv[key])}`)
+        .join(' ');
+      const execCmd = [posixSingleQuote(executable), ...allArgs.map(posixSingleQuote)].join(' ');
+      const shellCmd = [
+        ...(launchCwd ? [`cd -- ${posixSingleQuote(launchCwd)}`] : []),
+        ...(stripKeys.length ? [`unset ${stripKeys.join(' ')}`] : []),
+        envPrefix ? `${envPrefix} ${execCmd}` : execCmd,
+      ].join(' && ');
+      const appleEscaped = shellCmd.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      const appleScript = `tell application "Terminal"\nactivate\ndo script "${appleEscaped}"\nend tell`;
+      const child = spawnSafe('osascript', ['-e', appleScript], {
         shell: false,
-        windowsHide: false,
+        windowsHide: true,
         detached: true,
         env: mergedEnv,
         stdio: 'ignore',
       });
       try { child.unref?.(); } catch {}
+      try { child.dingtuShellActivated = true; } catch {}
       return child;
     }
 

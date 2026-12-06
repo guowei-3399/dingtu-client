@@ -1515,7 +1515,7 @@ try {
   // Check Antigravity account-grid & version pill
   await page.locator('#pinned-app-rail [data-open-workspace="antigravity"]').click();
   await page.waitForSelector('.account-grid .account-card', { timeout: 5000 });
-  assert.match(await page.locator('.cockpit-version-pill').innerText(), /v0\.2\.4/);
+  assert.match(await page.locator('.cockpit-version-pill').innerText(), /v0\.2\.5/);
   assertionsPassed += 1;
 
   for (const tier of responsiveTiers) {
@@ -1579,7 +1579,7 @@ try {
     return {
       mainWidth: mainEl ? Math.round(mainEl.getBoundingClientRect().width) : 0,
       noOverflow: document.documentElement.scrollWidth <= window.innerWidth,
-      aboutVersion: document.body.innerText.includes('v0.2.4'),
+      aboutVersion: document.body.innerText.includes('v0.2.5'),
       hasTwoColumnsSideBySide: Boolean(leftRect && rightRect && rightRect.left > leftRect.left + 100 && Math.abs(leftRect.top - rightRect.top) < 40),
       metricCards,
       copyBtns,
@@ -1753,8 +1753,8 @@ try {
             platform: 'windows',
             name: 'Windows',
             available: true,
-            status: 'v0.2.5',
-            release: { href: '/downloads/dingtu-desktop-0.2.5-abcd1234-win-x64-portable.exe', version: '0.2.5', sizeLabel: '115.0 MB', sha256: 'a'.repeat(64), buttonLabel: '下载便携测试版' },
+            status: 'v0.2.6',
+            release: { href: '/downloads/dingtu-desktop-0.2.6-abcd1234-win-x64-portable.exe', version: '0.2.6', sizeLabel: '115.0 MB', sha256: 'a'.repeat(64), buttonLabel: '下载便携测试版' },
           }],
         },
       },
@@ -1946,7 +1946,7 @@ try {
     return loadPublicSiteConfig({ silent: false });
   });
   await v134Page.locator('#force-upgrade-overlay').waitFor({ state: 'visible', timeout: 4000 });
-  assert.match(await v134Page.locator('#force-upgrade-overlay').innerText(), /v0\.2\.4.*v0\.3\.0/);
+  assert.match(await v134Page.locator('#force-upgrade-overlay').innerText(), /v0\.2\.5.*v0\.3\.0/);
   await v134Page.locator('#force-upgrade-overlay [data-action="open-release-download"]').click();
   await v134Page.waitForFunction(() => window.v134Control.downloadOpenCalls === 1, { timeout: 3000 });
   // Restore minimumVersion so overlay closes before testing structured revocation card
@@ -1974,8 +1974,526 @@ try {
   const revCardText = await v134Page.locator('.revocation-card').first().innerText();
   assert.match(revCardText, /另一台设备登录/);
   assert.match(revCardText, /Android · Pixel 9/);
+
+  // C6: Prominent THIRD_PARTY_TUN_HIJACK critical warning banner + connection status pill when connected, auto-clearing on probe recovery
+  await v134Page.evaluate(() => {
+    revocationState = null;
+    workbench.envMode = 'safe_tunnel';
+    state.status = 'connected';
+    workbench.localConflictHint = { code: 'THIRD_PARTY_TUN_HIJACK', clientToOriginMs: 1 };
+    workbench.dismissedConflictHintKey = '';
+    go('home');
+  });
+  const tunBanner = v134Page.locator('[data-priority-banner="local_tun_conflict"]');
+  await tunBanner.waitFor({ state: 'visible', timeout: 4000 });
+  assert.equal(await tunBanner.getAttribute('role'), 'alert');
+  assert.match((await tunBanner.getAttribute('class')) || '', /\btone-critical\b/);
+  const tunBannerText = await tunBanner.innerText();
+  assert.match(tunBannerText, /检测到本机开启了第三方 TUN 虚拟网卡（如 Clash TUN）正在劫持定途连接/);
+  assert.match(tunBannerText, /入口握手仅 1ms.*TUN/);
+  await v134Page.locator('[data-local-tun-hijack-pill="true"]').waitFor({ state: 'visible', timeout: 4000 });
+  // Auto-clears both banner & pill when subsequent exit probes recover (localConflictHint -> null)
+  await v134Page.evaluate(() => {
+    workbench.localConflictHint = null;
+    render();
+  });
+  await v134Page.waitForFunction(() => !document.querySelector('[data-priority-banner="local_tun_conflict"]') && !document.querySelector('[data-local-tun-hijack-pill="true"]'), { timeout: 3000 });
+  // Manual dismiss also hides banner while hint persists
+  await v134Page.evaluate(() => {
+    workbench.localConflictHint = { code: 'THIRD_PARTY_TUN_HIJACK', clientToOriginMs: 1 };
+    workbench.dismissedConflictHintKey = '';
+    renderPriorityBannersAndOverlays();
+  });
+  await tunBanner.waitFor({ state: 'visible', timeout: 4000 });
+  await v134Page.locator('[data-action="dismiss-local-conflict-hint"]').click();
+  await v134Page.waitForFunction(() => !document.querySelector('[data-priority-banner="local_tun_conflict"]'), { timeout: 3000 });
+  await v134Page.evaluate(() => { workbench.localConflictHint = null; render(); });
+
+  // R4: Non-blocking host_proxy_conflict warning banner (Clash TUN + system proxy 127.0.0.1:7897) & Verify auth tip
+  await v134Page.evaluate(() => {
+    workbench.hostConflict = {
+      thirdPartyTunDetected: true,
+      thirdPartyTunInterfaces: ['Meta'],
+      fakeIpDetected: true,
+      systemProxyDetected: true,
+      systemProxyEndpoint: '127.0.0.1:7897',
+      suspectedClash: true,
+      physicalInterfaceDetected: true,
+    };
+    workbench.dismissedHostConflictKey = '';
+    renderPriorityBannersAndOverlays();
+  });
+  await v134Page.locator('[data-priority-banner="host_proxy_conflict"]').waitFor({ state: 'visible', timeout: 4000 });
+  const hostBannerText = await v134Page.locator('[data-priority-banner="host_proxy_conflict"]').innerText();
+  assert.match(hostBannerText, /127\.0\.0\.1:7897/);
+  assert.match(hostBannerText, /Antigravity/);
+  assert.match(hostBannerText, /127\.0\.0\.1:17899/);
+  await v134Page.locator('[data-action="dismiss-host-conflict-banner"]').click();
+  await v134Page.waitForFunction(() => !document.querySelector('[data-priority-banner="host_proxy_conflict"]'), { timeout: 3000 });
+
+  // Layer 1 in-app Verify closure card rendering + manual paste URL flow (both verification_required and ready cards)
+  const verifyUiCheck = await v134Page.evaluate(async () => {
+    const verifyHtml = renderQuotaMiniGrid({
+      id: 'ag-unverified',
+      appId: 'antigravity',
+      status: 'verification_required',
+      verificationUrl: 'https://accounts.google.com/v3/signin/challenge',
+      lastError: 'Antigravity 账号需要完成验证（Verify）后才能继续使用，请在定途隔离浏览器中完成核验',
+      quotas: [],
+    }, 'antigravity');
+    const badgeHtml = accountStatusBadgeHtml({ status: 'verification_required' });
+    // Simulate openAccountVerification receiving needsManualUrl:true (never falsely claims opened!)
+    const origAccounts = globalThis.NoyaDesktop.accounts;
+    const sentPayloads = [];
+    globalThis.NoyaDesktop.accounts = {
+      invoke: async (op, args) => {
+        sentPayloads.push({ op, args });
+        if (op === 'accounts.openVerification' && !args?.manualUrl) {
+          return { ok: true, value: { opened: false, needsManualUrl: true, reason: 'VALIDATION_URL_UNAVAILABLE' } };
+        }
+        if (op === 'accounts.openVerification' && args?.manualUrl) {
+          return { ok: true, value: { opened: true, needsManualUrl: false, proxied: true, fallback: false, url: args.manualUrl } };
+        }
+        return origAccounts.invoke(op, args);
+      },
+    };
+    await openAccountVerification('antigravity', 'ag-unverified');
+    const expandedAfterUnavailable = Boolean(workbench.manualVerifyExpanded['antigravity:ag-unverified']);
+    const toastAfterUnavailable = document.getElementById('toast')?.textContent || '';
+    const manualBoxHtml = renderManualVerifyBoxHtml('antigravity', { id: 'ag-unverified' });
+    await openAccountVerification('antigravity', 'ag-unverified', 'https://goo.gle/ag-verify-manual');
+    const expandedAfterManual = Boolean(workbench.manualVerifyExpanded['antigravity:ag-unverified']);
+    const toastAfterManual = document.getElementById('toast')?.textContent || '';
+    globalThis.NoyaDesktop.accounts = origAccounts;
+    return {
+      verifyHtml,
+      badgeHtml,
+      expandedAfterUnavailable,
+      toastAfterUnavailable,
+      manualBoxHtml,
+      expandedAfterManual,
+      toastAfterManual,
+      sentPayloads,
+    };
+  });
+  assert.match(verifyUiCheck.badgeHtml, /需验证 Verify/);
+  assert.match(verifyUiCheck.verifyHtml, /data-host-proxy-auth-tip="verify"/);
+  assert.match(verifyUiCheck.verifyHtml, /data-verify-recovery-hint/);
+  assert.match(verifyUiCheck.verifyHtml, /accounts\.google\.com/);
+  assert.match(verifyUiCheck.verifyHtml, /data-action="open-account-verify"/);
+  assert.match(verifyUiCheck.verifyHtml, /data-action="toggle-manual-verify-input"/);
+  assert.match(verifyUiCheck.verifyHtml, /data-action="complete-account-verify"/);
+  assert.match(verifyUiCheck.verifyHtml, /data-action="reauth-account-oauth"/);
+  assert.equal(verifyUiCheck.expandedAfterUnavailable, true, 'needsManualUrl:true must auto-expand inline manual paste box');
+  assert.match(verifyUiCheck.toastAfterUnavailable, /上游未直接返回验证链接.*粘贴/);
+  assert.doesNotMatch(verifyUiCheck.toastAfterUnavailable, /已在定途隔离浏览器.*打开/);
+  assert.match(verifyUiCheck.manualBoxHtml, /data-action="submit-manual-verify-url"/);
+  assert.equal(verifyUiCheck.expandedAfterManual, false, 'Successful manual open clears inline paste box');
+  assert.match(verifyUiCheck.toastAfterManual, /已在定途隔离浏览器.*打开验证页/);
+  assert.equal(verifyUiCheck.sentPayloads[1]?.args?.manualUrl, 'https://goo.gle/ag-verify-manual');
+
+  // 3-mode Export JSON native dialog: default sanitized, credentials + cockpit notice toggle, filename & reset on close
+  const exportDialogCheck = await v134Page.evaluate(async () => {
+    const origAccounts = globalThis.NoyaDesktop.accounts;
+    const origUser = authState.user;
+    authState.user = { id: 'usr_export_test', email: 'export-test@dingtu.test', customerType: 'enterprise' };
+    const exportCalls = [];
+    const downloaded = [];
+    const origCreateObjectURL = URL.createObjectURL;
+    const origClick = HTMLAnchorElement.prototype.click;
+    URL.createObjectURL = () => 'blob:dingtu-export-test';
+    HTMLAnchorElement.prototype.click = function () {
+      if (this.download) downloaded.push(this.download);
+    };
+    globalThis.NoyaDesktop.accounts = {
+      invoke: async (op, args) => {
+        if (op === 'accounts.exportJson') {
+          exportCalls.push(args);
+          return {
+            ok: true,
+            value: {
+              count: 2,
+              skippedCount: args.mode === 'cockpit' ? 1 : 0,
+              mode: args.mode || 'sanitized',
+              jsonText: args.mode === 'cockpit' ? '[{"email":"a@b.com","refresh_token":"1//0x"}]' : '{"accounts":[]}',
+            },
+          };
+        }
+        return origAccounts.invoke(op, args);
+      },
+    };
+
+    try {
+      const dlg = document.getElementById('export-accounts-dialog');
+      const form = document.getElementById('export-accounts-form');
+      const notice = document.getElementById('export-sensitive-notice');
+
+      // 1. Open dialog -> defaults to sanitized, sensitive notice hidden
+      openExportAccountsDialog('antigravity');
+      const openInitial = dlg.open;
+      const defaultMode = form.querySelector('input[name="exportMode"]:checked')?.value;
+      const noticeHiddenInitial = notice.hidden;
+
+      // 2. Switch to credentials -> notice becomes visible, submit sends confirmSensitiveExport:true and closes + resets
+      const credRadio = form.querySelector('input[name="exportMode"][value="credentials"]');
+      credRadio.checked = true;
+      credRadio.dispatchEvent(new Event('change', { bubbles: true }));
+      const noticeHiddenCred = notice.hidden;
+      const noticeText = notice.textContent.trim();
+      await submitExportAccountsForm(form);
+      const closedAfterCred = !dlg.open;
+      const modeResetAfterCred = form.querySelector('input[name="exportMode"]:checked')?.value;
+
+      // 3. Reopen for single account -> reset to sanitized, switch to cockpit -> submits with accountIds + confirmSensitiveExport:true
+      openExportAccountsDialog('antigravity', ['main']);
+      const noticeHiddenReopen = notice.hidden;
+      const cockpitRadio = form.querySelector('input[name="exportMode"][value="cockpit"]');
+      cockpitRadio.checked = true;
+      cockpitRadio.dispatchEvent(new Event('change', { bubbles: true }));
+      const noticeHiddenCockpit = notice.hidden;
+      await submitExportAccountsForm(form);
+      const toastAfterCockpit = document.getElementById('toast')?.textContent || '';
+      const modeResetAfterCockpit = form.querySelector('input[name="exportMode"]:checked')?.value;
+
+      return {
+        openInitial,
+        defaultMode,
+        noticeHiddenInitial,
+        noticeHiddenCred,
+        noticeText,
+        closedAfterCred,
+        modeResetAfterCred,
+        noticeHiddenReopen,
+        noticeHiddenCockpit,
+        toastAfterCockpit,
+        modeResetAfterCockpit,
+        exportCalls,
+        downloaded,
+      };
+    } finally {
+      authState.user = origUser;
+      globalThis.NoyaDesktop.accounts = origAccounts;
+      URL.createObjectURL = origCreateObjectURL;
+      HTMLAnchorElement.prototype.click = origClick;
+    }
+  });
+  assert.equal(exportDialogCheck.openInitial, true);
+  assert.equal(exportDialogCheck.defaultMode, 'sanitized');
+  assert.equal(exportDialogCheck.noticeHiddenInitial, true);
+  assert.equal(exportDialogCheck.noticeHiddenCred, false);
+  assert.match(exportDialogCheck.noticeText, /含明文账号凭据/);
+  assert.equal(exportDialogCheck.closedAfterCred, true);
+  assert.equal(exportDialogCheck.modeResetAfterCred, 'sanitized');
+  assert.equal(exportDialogCheck.noticeHiddenReopen, true);
+  assert.equal(exportDialogCheck.noticeHiddenCockpit, false);
+  assert.equal(exportDialogCheck.modeResetAfterCockpit, 'sanitized');
+  assert.deepEqual(exportDialogCheck.exportCalls, [
+    { appId: 'antigravity', mode: 'credentials', confirmSensitiveExport: true },
+    { appId: 'antigravity', accountIds: ['main'], mode: 'cockpit', confirmSensitiveExport: true },
+  ]);
+  assert.deepEqual(exportDialogCheck.downloaded, [
+    'dingtu-antigravity-accounts-credentials.json',
+    'dingtu-antigravity-cockpit-export.json',
+  ]);
+  assert.match(exportDialogCheck.toastAfterCockpit, /Cockpit.*跳过 1 条/);
+
+  // Auto-refresh timer targets ONLY the current active account (never full all-account scan) and guards re-entrancy
+  const activeAutoRefreshCheck = await v134Page.evaluate(async () => {
+    const origAccounts = globalThis.NoyaDesktop.accounts;
+    const origUser = authState.user;
+    const origPage = state.page;
+    const origStatus = state.status;
+    const origActiveWorkspace = state.activeWorkspaceApp;
+    const origList = workbench.accounts;
+    const origActiveByApp = workbench.activeByApp;
+    const origRefreshing = workbench.refreshingQuota;
+
+    authState.user = { id: 'usr_ar', email: 'ar@dingtu.test', customerType: 'enterprise' };
+    state.status = 'connected';
+    state.activeWorkspaceApp = 'antigravity';
+    workbench.accounts = [
+      { id: 'main', appId: 'antigravity', email: 'a1@dingtu.test', status: 'ready', isActive: true, quotas: [] },
+      { id: 'ag-2', appId: 'antigravity', email: 'a2@dingtu.test', status: 'ready', isActive: false, quotas: [] },
+      { id: 'cx-1', appId: 'codex', email: 'c1@dingtu.test', status: 'ready', isActive: true, quotas: [] },
+    ];
+    workbench.activeByApp = { antigravity: 'main', codex: 'cx-1' };
+    workbench.refreshingQuota = false;
+
+    const refreshPayloads = [];
+    globalThis.NoyaDesktop.accounts = {
+      invoke: async (op, args) => {
+        if (op === 'accounts.refreshQuota') {
+          refreshPayloads.push(args);
+          return { ok: true, value: { refreshedCount: 1 } };
+        }
+        return origAccounts.invoke(op, args);
+      },
+    };
+
+    try {
+      const fired = runScheduledAutoRefreshTick();
+      await new Promise(r => setTimeout(r, 30));
+      // Guarded when already refreshing
+      workbench.refreshingQuota = true;
+      const skippedBusy = runScheduledAutoRefreshTick();
+      // Guarded when disconnected in tunnel mode
+      workbench.refreshingQuota = false;
+      state.status = 'disconnected';
+      const skippedDisconnected = runScheduledAutoRefreshTick();
+      return { fired, skippedBusy, skippedDisconnected, refreshPayloads };
+    } finally {
+      authState.user = origUser;
+      state.page = origPage;
+      state.status = origStatus;
+      state.activeWorkspaceApp = origActiveWorkspace;
+      workbench.accounts = origList;
+      workbench.activeByApp = origActiveByApp;
+      workbench.refreshingQuota = origRefreshing;
+      globalThis.NoyaDesktop.accounts = origAccounts;
+    }
+  });
+  assert.equal(activeAutoRefreshCheck.fired, true);
+  assert.equal(activeAutoRefreshCheck.skippedBusy, false);
+  assert.equal(activeAutoRefreshCheck.skippedDisconnected, false);
+  assert.deepEqual(activeAutoRefreshCheck.refreshPayloads, [{ appId: 'antigravity', accountId: 'main' }]);
+
+  // Compact 3-row Antigravity quota layout verification in renderer (zero <details> full-model dump):
+  // 1) Paid new account (has 5h + 0% Carbon + retired Argon): 4 fixed core slots (missing slot -> '—') + 0% Carbon span-2 = 3 rows, zero Argon, zero <details>
+  // 2) Paid old account (has 5h + GPT-OSS + random model noise, no Carbon): 4 fixed core slots + GPT-OSS span-2 = 3 rows, drops noise, zero <details>
+  // 3) Free account (no 5h): 2 fixed core slots (Gemini · Weekly, Claude · Weekly), zero <details>
+  const compactThreeRowCheck = await v134Page.evaluate(() => {
+    const parseHtml = html => {
+      const box = document.createElement('div');
+      box.innerHTML = html;
+      return box;
+    };
+
+    const paidBox = parseHtml(renderQuotaMiniGrid({
+      id: 'ag-paid',
+      appId: 'antigravity',
+      status: 'ready',
+      quotaState: 'synced',
+      quotas: [
+        { id: 'gemini-5h', label: 'Gemini · 5h', remainingPct: 80, resetAt: '2026-11-29T15:00:00Z' },
+        { id: 'gemini-weekly', label: 'Gemini · Weekly', remainingPct: 0, resetAt: '2026-12-05T00:00:00Z' },
+        { id: 'claude-weekly', label: 'Claude · Weekly', remainingPct: 40, resetAt: '2026-12-05T00:00:00Z' },
+        { id: 'gemini-argon-wtu-weekly', label: 'Gemini 4 Argon (Weekly)', remainingPct: 65, resetAt: '2026-12-05T00:00:00Z' },
+        { id: 'gemini-carbon-wtu-weekly', label: 'Gemini 4 Carbon (Weekly)', remainingPct: 0, resetAt: '2026-12-05T00:00:00Z' },
+      ],
+    }, 'antigravity'));
+    const paidSlots = [...paidBox.querySelectorAll('.quota-mini-grid .quota-mini-card')].map(el => ({
+      slot: el.dataset.quotaSlot,
+      label: el.querySelector('.quota-mini-head span')?.textContent?.trim(),
+      val: el.querySelector('.quota-mini-head strong')?.textContent?.trim(),
+      span2: el.classList.contains('span-2'),
+    }));
+    const paidHasDetails = paidBox.querySelectorAll('.antigravity-model-quota-details').length > 0;
+
+    const oldBox = parseHtml(renderQuotaMiniGrid({
+      id: 'ag-old',
+      appId: 'antigravity',
+      status: 'ready',
+      quotaState: 'synced',
+      quotas: [
+        { id: 'gemini-5h', label: 'Gemini · 5h', remainingPct: 90, resetAt: '2026-11-29T15:00:00Z' },
+        { id: 'argon:weekly', label: 'Gemini 4 Argon (Weekly)', remainingPct: 70, resetAt: '2026-12-05T00:00:00Z' },
+        { id: 'gemini-3.1-pro', label: 'Gemini 3.1 Pro', remainingPct: 80, resetAt: '2026-12-05T00:00:00Z' },
+        { id: 'gpt-oss-120b-medium', label: 'GPT-OSS 120B (Medium)', remainingPct: 50, resetAt: '2026-12-05T00:00:00Z' },
+      ],
+    }, 'antigravity'));
+    const oldSlots = [...oldBox.querySelectorAll('.quota-mini-grid .quota-mini-card')].map(el => ({
+      slot: el.dataset.quotaSlot,
+      val: el.querySelector('.quota-mini-head strong')?.textContent?.trim(),
+      span2: el.classList.contains('span-2'),
+    }));
+    const oldHasDetails = oldBox.querySelectorAll('.antigravity-model-quota-details').length > 0;
+
+    const freeBox = parseHtml(renderQuotaMiniGrid({
+      id: 'ag-free',
+      appId: 'antigravity',
+      status: 'ready',
+      quotaState: 'synced',
+      quotas: [
+        { id: 'gemini-weekly', label: 'Gemini · Weekly', remainingPct: 100, resetAt: '2026-12-05T00:00:00Z' },
+      ],
+    }, 'antigravity'));
+    const freeSlots = [...freeBox.querySelectorAll('.quota-mini-grid .quota-mini-card')].map(el => ({
+      slot: el.dataset.quotaSlot,
+      val: el.querySelector('.quota-mini-head strong')?.textContent?.trim(),
+    }));
+    const freeHasDetails = freeBox.querySelectorAll('.antigravity-model-quota-details').length > 0;
+
+    // Codex additional_rate_limits (e.g. Spark 5h) must NOT hijack core 5h slot when primary_window is missing.
+    const codexAdditionalBox = parseHtml(renderQuotaMiniGrid({
+      id: 'cx-spark-ui',
+      appId: 'codex',
+      status: 'ready',
+      quotaState: 'synced',
+      quotas: [
+        { id: 'secondary_window', label: '周限额', remainingPct: 65, resetAt: '2026-12-05T00:00:00Z' },
+        { id: 'additional:0:primary', label: 'GPT 5.3 Codex Spark · 5h', remainingPct: 55, resetAt: '2026-11-29T15:00:00Z' },
+      ],
+    }, 'codex'));
+    const codexAdditionalSlots = [...codexAdditionalBox.querySelectorAll('.quota-mini-grid .quota-mini-card')].map(el => ({
+      slot: el.dataset.quotaSlot,
+      label: el.querySelector('.quota-mini-head span')?.textContent?.trim(),
+      val: el.querySelector('.quota-mini-head strong')?.textContent?.trim(),
+    }));
+
+    return { paidSlots, paidHasDetails, oldSlots, oldHasDetails, freeSlots, freeHasDetails, codexAdditionalSlots };
+  });
+  assert.deepEqual(compactThreeRowCheck.paidSlots, [
+    { slot: 'gemini-5h', label: 'Gemini · 5h', val: '80%', span2: false },
+    { slot: 'gemini-weekly', label: 'Gemini · Weekly', val: '0%', span2: false },
+    { slot: 'claude-5h', label: 'Claude · 5h', val: '—', span2: false },
+    { slot: 'claude-weekly', label: 'Claude · Weekly', val: '40%', span2: false },
+    { slot: 'gemini-carbon-wtu-weekly', label: 'Gemini 4 Carbon (Weekly)', val: '0%', span2: true },
+  ]);
+  assert.equal(compactThreeRowCheck.paidHasDetails, false);
+  assert.deepEqual(compactThreeRowCheck.oldSlots, [
+    { slot: 'gemini-5h', val: '90%', span2: false },
+    { slot: 'gemini-weekly', val: '—', span2: false },
+    { slot: 'claude-5h', val: '—', span2: false },
+    { slot: 'claude-weekly', val: '—', span2: false },
+    { slot: 'gpt-oss-120b-medium', val: '50%', span2: true },
+  ]);
+  assert.equal(compactThreeRowCheck.oldHasDetails, false);
+  assert.deepEqual(compactThreeRowCheck.freeSlots, [
+    { slot: 'gemini-weekly', val: '100%' },
+    { slot: 'claude-weekly', val: '—' },
+  ]);
+  assert.equal(compactThreeRowCheck.freeHasDetails, false);
+  assert.deepEqual(compactThreeRowCheck.codexAdditionalSlots, [
+    { slot: 'primary_window', label: '5h 限额', val: '—' },
+    { slot: 'secondary_window', label: '周限额', val: '65%' },
+    { slot: 'additional:0:primary', label: 'GPT 5.3 Codex Spark · 5h', val: '55%' },
+  ]);
+
+  // Verify next-batch desktop closures in browser E2E:
+  // 1) Multi-select "导出选中 (N)" button + top export icon respects checked accountIds & concise scope label;
+  // 2) Wall-clock scheduleAutoRefresh() keeps due timestamp across syncDesktopWorkbench refreshes without double-firing;
+  // 3) Settings Antigravity composer capsule toggle defaults false and updates accounts.settingsUpdate.
+  const desktopClosureE2E = await v134Page.evaluate(async () => {
+    const origAccounts = globalThis.NoyaDesktop.accounts;
+    const origUser = authState.user;
+    const origPage = state.page;
+    const origStatus = state.status;
+    const origSelectedIds = [...(state.selectedAccountIds || [])];
+    const origList = [...(workbench.accounts || [])];
+    const origActiveByApp = { ...(workbench.activeByApp || {}) };
+    const origCapsule = workbench.antigravityComposerCapsule;
+    const origMins = state.autoRefreshMinutes;
+
+    const settingsUpdates = [];
+    const exportedReqs = [];
+    authState.user = { id: 'usr_closure_e2e', email: 'closure@dingtu.test', customerType: 'enterprise' };
+    state.status = 'connected';
+    workbench.antigravityComposerCapsule = false;
+    state.activeWorkspaceApp = 'antigravity';
+    state.selectedApp = 'antigravity';
+    state.page = 'connection';
+    state.libraryExpanded = false;
+    state.workspaceTab = 'accounts';
+    workbench.accounts = [
+      { id: 'main', appId: 'antigravity', email: 'ag1@dingtu.test', status: 'ready', isActive: true, quotas: [] },
+      { id: 'ag-2', appId: 'antigravity', email: 'ag2@dingtu.test', status: 'ready', isActive: false, quotas: [] },
+      { id: 'ag-3', appId: 'antigravity', email: 'ag3@dingtu.test', status: 'ready', isActive: false, quotas: [] },
+      { id: 'ag-4', appId: 'antigravity', email: 'ag4@dingtu.test', status: 'ready', isActive: false, quotas: [] },
+    ];
+    workbench.activeByApp = { antigravity: 'main' };
+    state.selectedAccountIds = ['main', 'ag-3', 'stale-other-id'];
+    render();
+
+    const exportSelectedBtnText = document.querySelector('[data-action="export-selected-accounts"]')?.textContent?.trim() || '';
+    const batchRemoveBtnText = document.querySelector('[data-action="batch-remove-accounts"]')?.textContent?.trim() || '';
+
+    globalThis.NoyaDesktop.accounts = {
+      invoke: async (op, args) => {
+        if (op === 'accounts.exportJson') {
+          exportedReqs.push(args);
+          return { ok: true, value: { count: (args.accountIds || []).length, skippedCount: 0, mode: args.mode || 'sanitized', jsonText: '{"accounts":[]}' } };
+        }
+        if (op === 'accounts.settingsUpdate') {
+          settingsUpdates.push(args);
+          return { ok: true, value: { autoRefreshMinutes: state.autoRefreshMinutes, webContainerEngine: workbench.webContainerEngine, antigravityComposerCapsule: Boolean(args.antigravityComposerCapsule) } };
+        }
+        return origAccounts.invoke(op, args);
+      },
+    };
+
+    try {
+      // 1a. Clicking selection bar "导出选中 (2)" opens modal with clean multi-select scope
+      document.querySelector('[data-action="export-selected-accounts"]')?.click();
+      const scopeAfterSelectedBtn = document.getElementById('export-accounts-scope')?.textContent?.trim() || '';
+      const dlg = document.getElementById('export-accounts-dialog');
+      await submitExportAccountsForm(document.getElementById('export-accounts-form'));
+      if (dlg?.open) dlg.close();
+
+      // 1b. Clicking top toolbar export icon with 4 checked accounts uses checked IDs and summarizes '> 3'
+      state.selectedAccountIds = ['main', 'ag-2', 'ag-3', 'ag-4'];
+      render();
+      const topExportTitle = document.querySelector('[data-action="export-app-accounts"]')?.getAttribute('title') || '';
+      document.querySelector('[data-action="export-app-accounts"]')?.click();
+      const scopeAfter4 = document.getElementById('export-accounts-scope')?.textContent?.trim() || '';
+      await submitExportAccountsForm(document.getElementById('export-accounts-form'));
+      if (dlg?.open) dlg.close();
+
+      // 2. Wall-clock scheduleAutoRefresh() preserves autoRefreshNextDueAt on repeated non-reset calls
+      state.autoRefreshMinutes = 5;
+      scheduleAutoRefresh({ reset: true });
+      const due1 = autoRefreshNextDueAt;
+      await new Promise(r => setTimeout(r, 20));
+      scheduleAutoRefresh();
+      const due2 = autoRefreshNextDueAt;
+
+      // 3. Settings capsule switch toggle calls accounts.settingsUpdate({ antigravityComposerCapsule: true })
+      state.page = 'settings';
+      render();
+      const swBefore = document.querySelector('[data-action="toggle-antigravity-composer-capsule"]')?.getAttribute('aria-checked');
+      await toggleAntigravityComposerCapsule();
+      const swAfter = document.querySelector('[data-action="toggle-antigravity-composer-capsule"]')?.getAttribute('aria-checked');
+
+      return {
+        exportSelectedBtnText,
+        batchRemoveBtnText,
+        scopeAfterSelectedBtn,
+        topExportTitle,
+        scopeAfter4,
+        exportedReqs,
+        dueUnchanged: due1 > 0 && due1 === due2,
+        swBefore,
+        swAfter,
+        settingsUpdates,
+      };
+    } finally {
+      state.autoRefreshMinutes = origMins;
+      scheduleAutoRefresh({ reset: true });
+      authState.user = origUser;
+      state.page = origPage;
+      state.status = origStatus;
+      state.selectedAccountIds = origSelectedIds;
+      workbench.accounts = origList;
+      workbench.activeByApp = origActiveByApp;
+      workbench.antigravityComposerCapsule = origCapsule;
+      globalThis.NoyaDesktop.accounts = origAccounts;
+      render();
+    }
+  });
+  assert.equal(desktopClosureE2E.exportSelectedBtnText, '导出选中 (2)');
+  assert.equal(desktopClosureE2E.batchRemoveBtnText, '删除选中 (2)');
+  assert.match(desktopClosureE2E.scopeAfterSelectedBtn, /已勾选的 2 个账号/);
+  assert.doesNotMatch(desktopClosureE2E.scopeAfterSelectedBtn, /stale-other-id/);
+  assert.equal(desktopClosureE2E.topExportTitle, '导出已选 4 个账号 JSON');
+  assert.match(desktopClosureE2E.scopeAfter4, /等 4 个/);
+  assert.deepEqual(desktopClosureE2E.exportedReqs[0], { appId: 'antigravity', accountIds: ['main', 'ag-3'], mode: 'sanitized' });
+  assert.deepEqual(desktopClosureE2E.exportedReqs[1], { appId: 'antigravity', accountIds: ['main', 'ag-2', 'ag-3', 'ag-4'], mode: 'sanitized' });
+  assert.equal(desktopClosureE2E.dueUnchanged, true, 'scheduleAutoRefresh without reset must not clear countdown due time');
+  assert.equal(desktopClosureE2E.swBefore, 'false');
+  assert.equal(desktopClosureE2E.swAfter, 'true');
+  assert.deepEqual(desktopClosureE2E.settingsUpdates, [{ antigravityComposerCapsule: true }]);
+
   assert.deepEqual(v134Errors, []);
-  assertionsPassed += 20;
+  assertionsPassed += 70;
   await v134Ctx.close();
 
   console.log(JSON.stringify({ assertionsPassed, fixture: 'dingtu-v2-cockpit-e2e', ok: true }));

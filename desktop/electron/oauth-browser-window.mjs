@@ -121,13 +121,29 @@ export function createInAppAuthBrowser({
     throw fail('BROWSER_CONFIGURATION_INVALID', '内置授权浏览器配置无效。');
   }
 
+  function resolveProxyPolicy({ proxyPolicy, useSafeTunnelProxy }) {
+    if (proxyPolicy !== undefined && proxyPolicy !== null) {
+      if (!['tunnel', 'direct', 'system'].includes(proxyPolicy)) {
+        throw fail('BROWSER_CONFIGURATION_INVALID', '内置授权窗口代理策略无效。');
+      }
+      return proxyPolicy;
+    }
+    if (useSafeTunnelProxy === false) return 'direct';
+    return isTunnelEnvironmentMode(environmentModeProvider()) ? 'tunnel' : 'system';
+  }
+
   async function createBasicSession({
     appId = 'oauth',
     partitionPrefix = 'dingtu-oauth',
-    useSafeTunnelProxy = true,
+    proxyPolicy = undefined,
+    useSafeTunnelProxy = undefined,
     allowedLoopbackOrigins = [],
     onObserveRequestHeaders = null,
   } = {}) {
+    const resolvedPolicy = resolveProxyPolicy({ proxyPolicy, useSafeTunnelProxy });
+    if (resolvedPolicy === 'tunnel' && proxyReadyProvider() !== true) {
+      throw fail('LOCAL_PROXY_NOT_READY', '本机 17899 安全代理尚未就绪，请先开启定途连接后再打开登录窗口。');
+    }
     const safeApp = String(appId || 'oauth').replace(/[^a-z0-9_-]/gi, '').slice(0, 24) || 'oauth';
     const partition = `${partitionPrefix}-${safeApp}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
     const authSession = session.fromPartition(partition);
@@ -136,11 +152,7 @@ export function createInAppAuthBrowser({
       ? allowedLoopbackOrigins
       : normalizeLoopbackOrigins(allowedLoopbackOrigins);
 
-    const proxied = Boolean(
-      useSafeTunnelProxy
-      && isTunnelEnvironmentMode(environmentModeProvider())
-      && proxyReadyProvider() === true,
-    );
+    const proxied = resolvedPolicy === 'tunnel' && proxyReadyProvider() === true;
 
     authSession.setUserAgent?.(cleanUa);
     authSession.setPermissionRequestHandler?.((_wc, _perm, callback) => callback(false));
@@ -164,12 +176,14 @@ export function createInAppAuthBrowser({
       });
     }
 
-    if (proxied) {
+    if (resolvedPolicy === 'tunnel') {
       await authSession.setProxy?.({
         mode: 'fixed_servers',
         proxyRules: 'http://127.0.0.1:17899',
         proxyBypassRules: '127.0.0.1;localhost;[::1]',
       });
+    } else if (resolvedPolicy === 'direct') {
+      await authSession.setProxy?.({ mode: 'direct' });
     } else {
       await authSession.setProxy?.({ mode: 'system' });
     }
@@ -250,7 +264,8 @@ export function createInAppAuthBrowser({
     url,
     title = 'OAuth 授权登录',
     allowedLoopbackOrigins = [],
-    useSafeTunnelProxy = true,
+    proxyPolicy = undefined,
+    useSafeTunnelProxy = undefined,
     onClosed = null,
   } = {}) {
     const loopbackSet = normalizeLoopbackOrigins(allowedLoopbackOrigins);
@@ -261,6 +276,7 @@ export function createInAppAuthBrowser({
     const { authSession, cleanUa, webPreferences } = await createBasicSession({
       appId,
       partitionPrefix: 'dingtu-oauth',
+      proxyPolicy,
       useSafeTunnelProxy,
       allowedLoopbackOrigins: loopbackSet,
     });
@@ -354,7 +370,7 @@ export function createInAppAuthBrowser({
     const { authSession, cleanUa, webPreferences } = await createBasicSession({
       appId,
       partitionPrefix: 'dingtu-weblogin',
-      useSafeTunnelProxy: true,
+      proxyPolicy: isTunnelEnvironmentMode(environmentModeProvider()) ? 'tunnel' : 'system',
       onObserveRequestHeaders: (reqUrl, reqHeaders) => {
         if (!urlMatchesTargetOrigin(reqUrl)) return;
         const tok = extractAuthTokenFromRequestHeaders(reqHeaders);

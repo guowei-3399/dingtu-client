@@ -30,6 +30,9 @@ export function computeUpstreamFingerprint(backendConfig) {
   const material = {
     outbound,
     bootstrapHosts: bootstrapServer?.predefined ?? null,
+    defaultInterface: typeof backendConfig?.route?.default_interface === 'string'
+      ? backendConfig.route.default_interface
+      : null,
   };
   return crypto.createHash('sha256').update(canonicalJson(material), 'utf8').digest('hex');
 }

@@ -110,7 +110,7 @@ contextBridge.exposeInMainWorld('NoyaDesktop', Object.freeze({
   } }),
   accounts: Object.freeze({
     invoke(operation, args = {}) {
-      if (typeof operation !== 'string' || !/^accounts\.(?:list|importLocal|add|switch|refreshQuota|remove|detectAll|oauthStart|oauthStatus|oauthCopyUrl|oauthCaptureNow|oauthFocusWindow|oauthSubmitCallback|oauthCancel|importToken|importJson|exportJson|updateMeta|batchRemove|groupsList|groupsSave|groupsRemove|groupsAssign|usageScan|usageSetDir|wakeupList|wakeupSave|wakeupToggle|wakeupRemove|wakeupRunNow|settingsGet|settingsUpdate|totpCompute|totpList|totpSave|totpRemove|totpImport|totpExport|totpMigrationPayload)$/.test(operation)
+      if (typeof operation !== 'string' || !/^accounts\.(?:list|importLocal|add|switch|refreshQuota|openVerification|completeVerification|remove|detectAll|oauthStart|oauthStatus|oauthCopyUrl|oauthCaptureNow|oauthFocusWindow|oauthSubmitCallback|oauthCancel|importToken|importJson|exportJson|updateMeta|batchRemove|groupsList|groupsSave|groupsRemove|groupsAssign|usageScan|usageSetDir|wakeupList|wakeupSave|wakeupToggle|wakeupRemove|wakeupRunNow|settingsGet|settingsUpdate|totpCompute|totpList|totpSave|totpRemove|totpImport|totpExport|totpMigrationPayload)$/.test(operation)
         || !args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Invalid Noya desktop accounts operation');
       return ipcRenderer.invoke('noya:desktop', { ...args, operation });
     },

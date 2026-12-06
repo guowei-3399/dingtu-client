@@ -130,8 +130,13 @@ test('local usage scanner scans Antigravity SQLite conversations, Codex JSONL, C
     assert.equal(second.newlyScanned, 0);
 
     const cx = await scanner.scanLocalUsage({ appId: 'codex', range: '30d' });
-    assert.equal(cx.totals.inputTokens, 3000);
+    // Codex input_tokens (3000) includes cached_input_tokens (2000) -> uncached input = 1000;
+    // output_tokens (700) includes reasoning_output_tokens (300) -> visible output = 400; total = 3700 (no double count).
+    assert.equal(cx.totals.inputTokens, 1000);
+    assert.equal(cx.totals.cacheReadTokens, 2000);
+    assert.equal(cx.totals.outputTokens, 400);
     assert.equal(cx.totals.thinkingTokens, 300);
+    assert.equal(cx.totals.totalTokens, 3700);
 
     const cc = await scanner.scanLocalUsage({ appId: 'claude-code', range: '30d' });
     assert.equal(cc.totals.inputTokens, 1500);
@@ -230,10 +235,13 @@ test('async buffer prefilter yields to event loop, avoids double counting multi-
     assert.ok(immediateTicks >= 1, `expected setImmediate to run during async scan, got ${immediateTicks}`);
     assert.equal(cx.totals.sessions, 2);
     assert.equal(cx.totals.turns, 2);
-    assert.equal(cx.totals.inputTokens, 1000);
+    // rollout-a: uncached=400-100=300, cache=100, visibleOut=50-25=25, think=25
+    // rollout-b: uncached=600-200=400, cache=200, visibleOut=80-20=60, think=20
+    assert.equal(cx.totals.inputTokens, 700);
     assert.equal(cx.totals.cacheReadTokens, 300);
-    assert.equal(cx.totals.outputTokens, 130);
+    assert.equal(cx.totals.outputTokens, 85);
     assert.equal(cx.totals.thinkingTokens, 45);
+    assert.equal(cx.totals.totalTokens, 1130);
 
     const cc = await scanner.scanLocalUsage({ appId: 'claude-code', range: '30d' });
     assert.equal(cc.totals.sessions, 1);
@@ -339,10 +347,96 @@ test('Antigravity scanner joins gen_metadata.idx via steps.metadata f20.f3 (not 
     ].join('\n'), 'utf8');
     const cxToday = await scanner.scanLocalUsage({ appId: 'codex', range: '1d' });
     assert.equal(cxToday.totals.turns, 1);
-    assert.equal(cxToday.totals.inputTokens, 900);
+    assert.equal(cxToday.totals.inputTokens, 200);
     assert.equal(cxToday.totals.thinkingTokens, 40);
-    assert.equal(cxToday.totals.outputTokens, 120);
+    assert.equal(cxToday.totals.outputTokens, 80);
     assert.equal(cxToday.totals.cacheReadTokens, 700);
+    assert.equal(cxToday.totals.totalTokens, 1020);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Codex parser prevents cached/reasoning double-counting, deduplicates repeated token_count heartbeats, and aligns telemetry buckets', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'dingtu-usage-codex-dedup-'));
+  try {
+    const nowMs = Date.now();
+    const t1 = new Date(nowMs - 60_000).toISOString();
+    const t2 = new Date(nowMs - 55_000).toISOString();
+    const t3 = new Date(nowMs - 30_000).toISOString();
+    const t4 = new Date(nowMs - 25_000).toISOString();
+    const codexDir = path.join(root, '.codex', 'sessions');
+    await fs.mkdir(codexDir, { recursive: true });
+    await fs.writeFile(path.join(codexDir, 'rollout-dedup.jsonl'), [
+      JSON.stringify({ timestamp: t1, type: 'session_meta', payload: { id: 'cx-dedup', cwd: 'd:\\singbox' } }),
+      JSON.stringify({ timestamp: t1, type: 'turn_context', payload: { model: 'gpt-5-codex' } }),
+      // Turn 1: rawInput=100000 (cached=98000 -> uncached=2000), rawOutput=1000 (reasoning=600 -> visible=400)
+      JSON.stringify({
+        timestamp: t1,
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          info: {
+            total_token_usage: { input_tokens: 100_000, cached_input_tokens: 98_000, output_tokens: 1_000, reasoning_output_tokens: 600 },
+            last_token_usage: { input_tokens: 100_000, cached_input_tokens: 98_000, output_tokens: 1_000, reasoning_output_tokens: 600 },
+          },
+        },
+      }),
+      // Duplicate heartbeat right after Turn 1 carrying identical total_token_usage & last_token_usage -> MUST be ignored!
+      JSON.stringify({
+        timestamp: t2,
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          info: {
+            total_token_usage: { input_tokens: 100_000, cached_input_tokens: 98_000, output_tokens: 1_000, reasoning_output_tokens: 600 },
+            last_token_usage: { input_tokens: 100_000, cached_input_tokens: 98_000, output_tokens: 1_000, reasoning_output_tokens: 600 },
+          },
+        },
+      }),
+      // Turn 2: cumulative total advances by +50000 input (+45000 cached -> +5000 uncached), +500 output (+200 reasoning -> +300 visible)
+      JSON.stringify({
+        timestamp: t3,
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          info: {
+            total_token_usage: { input_tokens: 150_000, cached_input_tokens: 143_000, output_tokens: 1_500, reasoning_output_tokens: 800 },
+            last_token_usage: { input_tokens: 50_000, cached_input_tokens: 45_000, output_tokens: 500, reasoning_output_tokens: 200 },
+          },
+        },
+      }),
+      // Another duplicate heartbeat for Turn 2 -> MUST be ignored!
+      JSON.stringify({
+        timestamp: t4,
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          info: {
+            total_token_usage: { input_tokens: 150_000, cached_input_tokens: 143_000, output_tokens: 1_500, reasoning_output_tokens: 800 },
+            last_token_usage: { input_tokens: 50_000, cached_input_tokens: 45_000, output_tokens: 500, reasoning_output_tokens: 200 },
+          },
+        },
+      }),
+    ].join('\n'), 'utf8');
+
+    const scanner = createLocalUsageScanner({ homeDir: root, appDataDir: root, now: () => nowMs });
+    const res = await scanner.scanLocalUsage({ appId: 'codex', range: '30d' });
+    assert.equal(res.totals.turns, 2, 'Duplicate token_count heartbeats must be deduplicated');
+    assert.equal(res.totals.inputTokens, 7_000);
+    assert.equal(res.totals.cacheReadTokens, 143_000);
+    assert.equal(res.totals.outputTokens, 700);
+    assert.equal(res.totals.thinkingTokens, 800);
+    assert.equal(res.totals.totalTokens, 151_500, 'Total must strictly equal final total_token_usage (150000 + 1500)');
+
+    const buckets = scanner.scanTelemetryBuckets({ appIds: ['codex'], days: 7 });
+    assert.equal(buckets.length, 1);
+    assert.equal(buckets[0].turns, 2);
+    assert.equal(buckets[0].inputTokens, 7_000);
+    assert.equal(buckets[0].cacheTokens, 143_000);
+    assert.equal(buckets[0].outputTokens, 700);
+    assert.equal(buckets[0].thinkingTokens, 800);
+    assert.equal(buckets[0].totalTokens, 151_500);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

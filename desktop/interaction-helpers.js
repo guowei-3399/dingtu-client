@@ -126,7 +126,7 @@
     return 0;
   }
 
-  function evaluateReleaseStatus({ currentVersion = '0.2.4', platform = 'windows', siteConfig = null } = {}) {
+  function evaluateReleaseStatus({ currentVersion = '0.2.5', platform = 'windows', siteConfig = null } = {}) {
     const releases = siteConfig?.releases || null;
     const minimumVersion = typeof releases?.minimumVersion === 'string' && releases.minimumVersion.trim()
       ? releases.minimumVersion.trim()
@@ -501,7 +501,7 @@
     bindingChangeNotice = null,
     entitlement = null,
     overview = null,
-    currentVersion = '0.2.4',
+    currentVersion = '0.2.5',
     platform = 'windows',
     nowMs = Date.now(),
   } = {}) {

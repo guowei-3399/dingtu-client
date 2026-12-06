@@ -5,7 +5,14 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { discoverCcSwitchDirs, discoverLocalAccounts } from './local-account-importers.mjs';
+import {
+  CLAUDE_CODE_KEYCHAIN_SERVICE,
+  discoverCcSwitchDirs,
+  discoverLocalAccounts,
+  parseMacKeychainSecret,
+  readClaudeCodeKeychainCredentials,
+  writeClaudeCodeKeychainCredentials,
+} from './local-account-importers.mjs';
 import { createWorkbenchAccountManager } from './workbench-accounts.mjs';
 
 function makeJwt(payload) {
@@ -277,7 +284,9 @@ test('local-account-importers discovers and deduplicates across native, Studio, 
     assert.equal(agAccounts.length, 4);
     assert.equal(agAccounts[0].email, 'ag-wincred@example.com');
     assert.equal(agAccounts[0].plan, 'ULTRA');
-    assert.ok(agAccounts[0].quotas.length >= 2);
+    assert.equal(agAccounts[0].quotas.length, 1);
+    assert.equal(agAccounts[0].quotas[0].label, 'Claude · 5h');
+    assert.deepEqual(agAccounts[0].modelQuotas, []);
     assert.equal(agAccounts[0].quotas.some(q => q.id.includes('tab_')), false);
     const stuAcc = agAccounts.find(a => a.email === 'ag-studio@example.com');
     assert.equal(stuAcc.plan, 'ULTRA');
@@ -415,6 +424,108 @@ test('silent importLocal self-heals legacy crossed Antigravity email/refreshToke
     assert.equal(synced.accounts.filter(a => a.appId === 'antigravity').length, 2);
     assert.ok(synced.accounts.some(a => a.email === 'wincred@example.com'));
     assert.ok(synced.accounts.some(a => a.email === 'studio@example.com'));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('M2: macOS Claude Code Keychain scanner uses strict /usr/bin/security argv (shell:false), decodes hex blobs, and falls back silently to ~/.claude/.credentials.json', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-m2-keychain-'));
+  try {
+    const homeDir = path.join(tmp, 'home');
+    mkdirSync(path.join(homeDir, '.claude'), { recursive: true });
+    writeFileSync(path.join(homeDir, '.claude.json'), JSON.stringify({
+      oauthAccount: {
+        emailAddress: 'mac-keychain@dingtu.test',
+        accountUuid: 'mac-uuid-1',
+        organizationName: 'Dingtu Mac Team',
+      },
+    }));
+
+    const keychainPayload = {
+      claudeAiOauth: {
+        accessToken: 'sk-ant-oat01-keychain-live',
+        refreshToken: 'sk-ant-ort01-keychain-refresh',
+        expiresAt: Date.now() + 3600_000,
+        subscriptionType: 'max',
+        rateLimitTier: 'default_claude_max_5x',
+      },
+      mcpOAuth: { kept: true },
+    };
+    // Simulate Apple's `security find-generic-password -w` hex output when JSON contains newlines
+    const hexBlob = Buffer.from(`${JSON.stringify(keychainPayload, null, 2)}\n`, 'utf8').toString('hex');
+    assert.equal(JSON.parse(parseMacKeychainSecret(hexBlob)).claudeAiOauth.accessToken, 'sk-ant-oat01-keychain-live');
+
+    const calls = [];
+    const execMacKeychain = (bin, args, opts) => {
+      calls.push({ bin, args, opts });
+      if (args[0] === 'find-generic-password') return hexBlob;
+      return '';
+    };
+
+    const found = await discoverLocalAccounts({
+      platform: 'macos',
+      homeDir,
+      appDataDir: path.join(tmp, 'appsupport'),
+      localAppDataDir: path.join(tmp, 'appsupport'),
+      scanPortableDrives: false,
+      execMacKeychain,
+    });
+    const claude = found.find(a => a.appId === 'claude-code');
+    assert.ok(claude, 'Claude Code account must be discovered from macOS Keychain');
+    assert.equal(claude.email, 'mac-keychain@dingtu.test');
+    assert.equal(claude.oauthToken, 'sk-ant-oat01-keychain-live');
+    assert.equal(claude.refreshToken, 'sk-ant-ort01-keychain-refresh');
+    assert.equal(claude.plan, 'max');
+    assert.equal(claude.source, 'local-import');
+    assert.equal(claude.extraMeta?.credentialStorage, 'macos-keychain');
+    assert.equal(claude.snapshot?.keychainBacked, true);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].bin, '/usr/bin/security');
+    assert.deepEqual(calls[0].args, ['find-generic-password', '-s', CLAUDE_CODE_KEYCHAIN_SERVICE, '-w']);
+    assert.equal(calls[0].opts.shell, false, 'must strictly enforce shell: false');
+
+    // Write helper must use add-generic-password -U with array args and shell: false
+    const wrote = writeClaudeCodeKeychainCredentials({
+      platform: 'darwin',
+      account: 'alice',
+      payloadObj: keychainPayload,
+      execMacKeychain,
+    });
+    assert.equal(wrote, true);
+    const writeCall = calls.at(-1);
+    assert.equal(writeCall.bin, '/usr/bin/security');
+    assert.deepEqual(writeCall.args.slice(0, 7), ['add-generic-password', '-U', '-s', CLAUDE_CODE_KEYCHAIN_SERVICE, '-a', 'alice', '-w']);
+    assert.equal(writeCall.opts.shell, false);
+    assert.equal(JSON.parse(writeCall.args[7]).mcpOAuth.kept, true);
+
+    // Non-macOS platform must never invoke /usr/bin/security
+    const beforeWinCalls = calls.length;
+    assert.equal(readClaudeCodeKeychainCredentials({ platform: 'windows', execMacKeychain }), null);
+    assert.equal(writeClaudeCodeKeychainCredentials({ platform: 'windows', payloadObj: keychainPayload, execMacKeychain }), false);
+    assert.equal(calls.length, beforeWinCalls);
+
+    // When Keychain lookup fails/throws, silently fall back to ~/.claude/.credentials.json
+    writeFileSync(path.join(homeDir, '.claude', '.credentials.json'), JSON.stringify({
+      claudeAiOauth: {
+        accessToken: 'sk-ant-oat01-file-fallback',
+        refreshToken: 'sk-ant-ort01-file-fallback',
+        expiresAt: Date.now() + 3600_000,
+        subscriptionType: 'pro',
+      },
+    }));
+    const fallbackFound = await discoverLocalAccounts({
+      platform: 'macos',
+      homeDir,
+      appDataDir: path.join(tmp, 'appsupport'),
+      localAppDataDir: path.join(tmp, 'appsupport'),
+      scanPortableDrives: false,
+      execMacKeychain: () => { throw new Error('errSecItemNotFound'); },
+    });
+    const fallbackClaude = fallbackFound.find(a => a.appId === 'claude-code');
+    assert.ok(fallbackClaude, 'must fall back to ~/.claude/.credentials.json when Keychain misses');
+    assert.equal(fallbackClaude.oauthToken, 'sk-ant-oat01-file-fallback');
+    assert.equal(fallbackClaude.plan, 'pro');
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

@@ -1,5 +1,6 @@
 import { Resolver, lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
+import { computeNetworkTopologyFingerprint } from './host-network-topology.mjs';
 import { resolvePhysicalHostDns } from './safe-environment.mjs';
 import { measureTcpConnectMs } from './telemetry-sync.mjs';
 
@@ -14,6 +15,7 @@ const allowedErrors = new Set([
   'PROXY_DNS_ERROR', 'PROXY_ACCESS_DENIED', 'PROXY_ROUTE_ERROR',
   'PROXY_SPAWN_ERROR', 'PROXY_LISTEN_TIMEOUT', 'PROXY_FRONTEND_EXITED',
   'NETWORK_ERROR', 'REQUEST_TIMEOUT',
+  'THIRD_PARTY_TUN_CONFLICT',
 ]);
 const fatalRenewalErrors = new Set([
   'ACCOUNT_DISABLED', 'DEVICE_LIMIT_REACHED', 'DEVICE_LIMIT_NOT_CONFIGURED',
@@ -21,6 +23,7 @@ const fatalRenewalErrors = new Set([
   'SUBSCRIPTION_DISABLED', 'INSUFFICIENT_SCOPE',
   'PROXY_BINARY_UNAVAILABLE', 'PROXY_CONFIG_INVALID', 'PROXY_CONFIG_WRITE_FAILED',
   'PROXY_CONTROL_FAILED',
+  'THIRD_PARTY_TUN_CONFLICT',
 ]);
 
 /**
@@ -119,6 +122,8 @@ export function createProductionProxyController({
   onOriginResolved = null,
   onBindingChanged = null,
   resolveHostIps = defaultResolveHostIps,
+  resolvePhysicalDns = () => resolvePhysicalHostDns(),
+  probeNetworkTopology = null,
   now = Date.now, schedule = setTimeout, cancelSchedule = clearTimeout,
   scheduleInterval = setInterval, cancelInterval = clearInterval, watchdogIntervalMs = 15_000,
   preRefreshAccessMs = 180_000, retryDelayMs = 3_000, retryBackoffMs = null, minRetryRemainingMs = 5_000,
@@ -135,6 +140,8 @@ export function createProductionProxyController({
   heartbeatIntervalMs = 45_000,
   heartbeatDebounceMs = 0,
   shutdownHeartbeatTimeoutMs = 800,
+  networkWatchIntervalMs = 3_000,
+  networkChangeDebounceMs = 800,
 } = {}) {
   if (typeof auth?.productionConfig !== 'function' || typeof proxy?.startConfig !== 'function'
       || typeof proxy?.stop !== 'function' || typeof proxy?.status !== 'function'
@@ -150,12 +157,20 @@ export function createProductionProxyController({
   let epoch = 0;
   let pending = false;
   let renewing = false;
+  let resumeReconnecting = false;
+  let lastLeaseExpiredStopAtMs = null;
   let queuedImmediateRenew = false;
+  let queuedForceNewBackend = false;
   let renewTimer = null;
   let hardDeadlineTimer = null;
   let watchdogTimer = null;
   let originProbeTimer = null;
   let originProbeInFlight = false;
+  let networkWatchTimer = null;
+  let networkChangeDebounceTimer = null;
+  let networkProbeInFlight = false;
+  let activeTopologyFingerprint = null;
+  let pendingTopologyFingerprint = null;
   let heartbeatTimer = null;
   let heartbeatDebounceTimer = null;
   let heartbeatInFlight = null;
@@ -171,7 +186,10 @@ export function createProductionProxyController({
   let consecutiveRenewalFailures = 0;
   let consecutiveOriginTcpTimeouts = 0;
   let consecutiveExitProbeFailures = 0;
+  let consecutiveHijackProbeFailures = 0;
+  let localConflictHint = null;
   let lastDataPlaneEofAt = null;
+  let lastHijackDataPlaneErrAt = null;
   let consecutiveEofBursts = 0;
   let lastEofBurstAt = null;
   let lastFastRenewAtMs = 0;
@@ -182,7 +200,15 @@ export function createProductionProxyController({
     'DATA_PLANE_UPSTREAM_RESET',
     'DATA_PLANE_UPSTREAM_REFUSED',
   ]);
+  const HIJACK_DATA_PLANE_ERROR_CODES = new Set([
+    'DATA_PLANE_UPSTREAM_EOF',
+    'DATA_PLANE_UPSTREAM_RESET',
+    'DATA_PLANE_UPSTREAM_REFUSED',
+    'DATA_PLANE_UPSTREAM_TIMEOUT',
+    'DATA_PLANE_UPSTREAM_TLS_ERROR',
+  ]);
   const cachedHostIps = new Map();
+  let cachedPhysicalDns = null;
   const audit = (event, details) => { try { onAudit(event, details); } catch {} };
   const emitTelemetry = payload => { try { onTelemetryEvent?.(payload); } catch {} };
   const emitLatency = sample => { try { onLatencySample?.(sample); } catch {} };
@@ -222,6 +248,19 @@ export function createProductionProxyController({
     const rawPort = Number(signedConfig?.outbounds?.[0]?.server_port);
     const originPort = Number.isSafeInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 443;
     const originNeedsDns = Boolean(originHost) && isIP(originHost) === 0;
+    const topology = typeof probeNetworkTopology === 'function'
+      ? await Promise.resolve(probeNetworkTopology({ forceRefresh: true })).catch(() => null)
+      : null;
+    const physicalInterface = typeof topology?.physicalInterface === 'string' && topology.physicalInterface.trim()
+      ? topology.physicalInterface.trim()
+      : null;
+    const physicalIpv4 = typeof topology?.physicalIpv4 === 'string' && topology.physicalIpv4.trim()
+      ? topology.physicalIpv4.trim()
+      : null;
+    const latestPhysicalDns = typeof resolvePhysicalDns === 'function' ? resolvePhysicalDns() : null;
+    if (typeof latestPhysicalDns === 'string' && latestPhysicalDns.trim()) {
+      cachedPhysicalDns = latestPhysicalDns.trim();
+    }
     const dnsT0 = now();
     const originIps = originHost ? await resolveHostIpsWithCache(originHost) : [];
     const dnsMs = originNeedsDns ? Math.max(0, now() - dnsT0) : null;
@@ -236,6 +275,10 @@ export function createProductionProxyController({
       originIp: originIps[0] || (isIP(originHost) !== 0 ? originHost : null),
       originPort,
       dnsMs,
+      physicalInterface,
+      physicalIpv4,
+      physicalDns: cachedPhysicalDns,
+      topologyFingerprint: computeNetworkTopologyFingerprint(topology, cachedPhysicalDns),
     };
   }
 
@@ -244,6 +287,9 @@ export function createProductionProxyController({
     if (hardDeadlineTimer !== null) { cancelSchedule(hardDeadlineTimer); hardDeadlineTimer = null; }
     if (watchdogTimer !== null) { cancelInterval(watchdogTimer); watchdogTimer = null; }
     if (originProbeTimer !== null) { cancelInterval(originProbeTimer); originProbeTimer = null; }
+    if (networkWatchTimer !== null) { cancelInterval(networkWatchTimer); networkWatchTimer = null; }
+    if (networkChangeDebounceTimer !== null) { cancelSchedule(networkChangeDebounceTimer); networkChangeDebounceTimer = null; }
+    pendingTopologyFingerprint = null;
   }
 
   function clearHeartbeatTimers() {
@@ -338,11 +384,16 @@ export function createProductionProxyController({
     heartbeatTimer?.unref?.();
   }
 
-  function resetDeadSlotSignals() {
+  function resetDeadSlotSignals({ preserveConflictHint = false } = {}) {
     consecutiveExitProbeFailures = 0;
     lastDataPlaneEofAt = null;
     consecutiveEofBursts = 0;
     lastEofBurstAt = null;
+    if (!preserveConflictHint) {
+      consecutiveHijackProbeFailures = 0;
+      localConflictHint = null;
+      lastHijackDataPlaneErrAt = null;
+    }
   }
 
   function resetRuntimeWatchers() {
@@ -350,16 +401,22 @@ export function createProductionProxyController({
     consecutiveRenewalFailures = 0;
     consecutiveOriginTcpTimeouts = 0;
     originProbeInFlight = false;
+    networkProbeInFlight = false;
+    activeTopologyFingerprint = null;
+    pendingTopologyFingerprint = null;
     stderrErrorTimestamps.length = 0;
     resetDeadSlotSignals();
   }
 
   function stop() {
     epoch++;
+    resumeReconnecting = false;
+    lastLeaseExpiredStopAtMs = null;
     clearTimers();
     clearHeartbeatTimers();
     renewing = false;
     queuedImmediateRenew = false;
+    queuedForceNewBackend = false;
     currentExpiresAtMs = null;
     renewAtMs = null;
     resetRuntimeWatchers();
@@ -367,12 +424,15 @@ export function createProductionProxyController({
     return proxy.stop();
   }
 
-  async function stopAndWait(timeoutMs = 2500) {
+  async function stopAndWait(timeoutMs = 2500, { keepResumeReconnect = false } = {}) {
     epoch++;
+    if (!keepResumeReconnect) resumeReconnecting = false;
+    lastLeaseExpiredStopAtMs = null;
     clearTimers();
     clearHeartbeatTimers();
     renewing = false;
     queuedImmediateRenew = false;
+    queuedForceNewBackend = false;
     currentExpiresAtMs = null;
     renewAtMs = null;
     resetRuntimeWatchers();
@@ -454,12 +514,14 @@ export function createProductionProxyController({
       hardDeadlineTimer = null;
       if (activeEpoch !== epoch || !proxy.isRunning()) return;
       if (currentExpiresAtMs !== null && now() >= currentExpiresAtMs) {
+        const expiredAt = now();
         audit('proxy_renewal_failed', { code: 'PROXY_CONFIG_UNAVAILABLE' });
         emitTelemetry({
           category: 'tunnel', action: 'lease_expired', stage: 'lease_renew',
           status: 'error', errorCode: 'PROXY_LEASE_EXPIRED', retryable: false,
         });
         stop();
+        lastLeaseExpiredStopAtMs = expiredAt;
       }
     }, ttl);
     hardDeadlineTimer?.unref?.();
@@ -485,6 +547,7 @@ export function createProductionProxyController({
             status: 'error', errorCode: 'PROXY_LEASE_EXPIRED', retryable: false,
           });
           stop();
+          lastLeaseExpiredStopAtMs = t;
           return;
         }
         if (renewAtMs !== null && t >= renewAtMs && !renewing && !pending) {
@@ -505,8 +568,81 @@ export function createProductionProxyController({
       }, originProbeIntervalMs);
       originProbeTimer?.unref?.();
     }
+    if (Number.isFinite(networkWatchIntervalMs) && networkWatchIntervalMs >= 200
+        && typeof scheduleInterval === 'function' && typeof probeNetworkTopology === 'function') {
+      networkWatchTimer = scheduleInterval(() => {
+        if (activeEpoch !== epoch || !proxy.isRunning() || pending || networkProbeInFlight) return;
+        if (proxy.status?.()?.state !== 'running') return;
+        void pollHostNetworkTopology(activeEpoch);
+      }, networkWatchIntervalMs);
+      networkWatchTimer?.unref?.();
+    }
     if (proxy.isRunning()) {
       ensureHeartbeatTimer(activeEpoch);
+    }
+  }
+
+  async function pollHostNetworkTopology(activeEpoch) {
+    if (networkProbeInFlight || activeEpoch !== epoch || !proxy.isRunning() || pending) return;
+    if (typeof probeNetworkTopology !== 'function') return;
+    networkProbeInFlight = true;
+    try {
+      const topology = await Promise.resolve(probeNetworkTopology({ forceRefresh: true })).catch(() => null);
+      if (activeEpoch !== epoch || !proxy.isRunning() || pending) return;
+      const latestDns = typeof resolvePhysicalDns === 'function' ? resolvePhysicalDns() : null;
+      const nextFp = computeNetworkTopologyFingerprint(topology, latestDns);
+      // Ignore transient disconnected gaps (no active physical NIC) while switching Wi-Fi / hotspot.
+      if (!nextFp) return;
+      if (!activeTopologyFingerprint) {
+        activeTopologyFingerprint = nextFp;
+        return;
+      }
+      if (nextFp === activeTopologyFingerprint) {
+        if (networkChangeDebounceTimer !== null) {
+          cancelSchedule(networkChangeDebounceTimer);
+          networkChangeDebounceTimer = null;
+        }
+        pendingTopologyFingerprint = null;
+        return;
+      }
+      if (pendingTopologyFingerprint === nextFp) return;
+      if (networkChangeDebounceTimer !== null) {
+        cancelSchedule(networkChangeDebounceTimer);
+        networkChangeDebounceTimer = null;
+      }
+      pendingTopologyFingerprint = nextFp;
+      const debounceMs = Number.isFinite(networkChangeDebounceMs) && networkChangeDebounceMs >= 0
+        ? Math.round(networkChangeDebounceMs)
+        : 800;
+      const triggerChangeRenew = () => {
+        networkChangeDebounceTimer = null;
+        if (activeEpoch !== epoch || !proxy.isRunning() || pending) {
+          pendingTopologyFingerprint = null;
+          return;
+        }
+        if (pendingTopologyFingerprint !== nextFp) return;
+        pendingTopologyFingerprint = null;
+        cachedPhysicalDns = null;
+        cachedHostIps.clear();
+        audit('proxy_network_topology_changed', { reason: 'host_network_changed' });
+        emitTelemetry({
+          category: 'tunnel',
+          action: 'host_network_changed_renew',
+          stage: 'lease_renew',
+          status: 'warn',
+          retryable: true,
+        });
+        if (renewTimer !== null) { cancelSchedule(renewTimer); renewTimer = null; }
+        void renew(activeEpoch, { forceNewBackend: true });
+      };
+      if (debounceMs === 0) {
+        triggerChangeRenew();
+      } else {
+        networkChangeDebounceTimer = schedule(triggerChangeRenew, debounceMs);
+        networkChangeDebounceTimer?.unref?.();
+      }
+    } finally {
+      networkProbeInFlight = false;
     }
   }
 
@@ -620,6 +756,9 @@ export function createProductionProxyController({
     if (UPSTREAM_EOF_ERROR_CODES.has(errorCode)) {
       lastDataPlaneEofAt = t;
     }
+    if (HIJACK_DATA_PLANE_ERROR_CODES.has(errorCode)) {
+      lastHijackDataPlaneErrAt = t;
+    }
     const action = 'backend_upstream_dial_error';
     emitTelemetry({
       category: 'tunnel',
@@ -651,8 +790,30 @@ export function createProductionProxyController({
     }
   }
 
-  function notifyExitProbeFailed() {
-    if (pending || renewing || !proxy.isRunning() || !activeOriginInfo) {
+  function observeLocalConflictProbeFailure(info = {}) {
+    const tcpMs = typeof info?.clientToOriginMs === 'number' && Number.isFinite(info.clientToOriginMs)
+      ? info.clientToOriginMs
+      : null;
+    if (info?.tcpOk === true && tcpMs !== null && tcpMs >= 0 && tcpMs <= 2) {
+      consecutiveHijackProbeFailures += 1;
+      const hasRecentHijackDataPlaneErr = lastHijackDataPlaneErrAt !== null && (now() - lastHijackDataPlaneErrAt) <= 60_000;
+      if (consecutiveHijackProbeFailures >= 2 || hasRecentHijackDataPlaneErr) {
+        localConflictHint = Object.freeze({
+          code: 'THIRD_PARTY_TUN_HIJACK',
+          clientToOriginMs: Math.max(0, Math.round(tcpMs)),
+        });
+      }
+    } else if (info?.tcpOk === false || (tcpMs !== null && tcpMs > 10)) {
+      consecutiveHijackProbeFailures = 0;
+    }
+  }
+
+  function notifyExitProbeFailed(info = {}) {
+    if (!proxy.isRunning()) {
+      return Promise.resolve({ slotAlive: null, triggered: false });
+    }
+    observeLocalConflictProbeFailure(info);
+    if (pending || renewing || !activeOriginInfo) {
       return Promise.resolve({ slotAlive: null, triggered: false });
     }
     consecutiveExitProbeFailures += 1;
@@ -669,6 +830,7 @@ export function createProductionProxyController({
     if (typeof proxy.reloadConfig !== 'function') return;
     if (proxy.status?.()?.state === 'starting') {
       queuedImmediateRenew = true;
+      if (forceNewBackend) queuedForceNewBackend = true;
       const remaining = currentExpiresAtMs !== null ? currentExpiresAtMs - now() : 0;
       if (remaining > minRetryRemainingMs) {
         if (renewTimer !== null) { cancelSchedule(renewTimer); renewTimer = null; }
@@ -676,7 +838,9 @@ export function createProductionProxyController({
         renewAtMs = now() + waitMs;
         renewTimer = schedule(() => {
           renewTimer = null;
-          void renew(activeEpoch);
+          const forceNext = queuedForceNewBackend || forceNewBackend;
+          queuedForceNewBackend = false;
+          void renew(activeEpoch, { forceNewBackend: forceNext });
         }, waitMs);
         renewTimer?.unref?.();
       }
@@ -684,6 +848,7 @@ export function createProductionProxyController({
     }
     if (renewing) {
       queuedImmediateRenew = true;
+      if (forceNewBackend) queuedForceNewBackend = true;
       return;
     }
     renewing = true;
@@ -732,12 +897,15 @@ export function createProductionProxyController({
       }
       consecutiveRenewalFailures = 0;
       consecutiveOriginTcpTimeouts = 0;
-      resetDeadSlotSignals();
+      resetDeadSlotSignals({ preserveConflictHint: true });
       activeOriginInfo = {
         originHost: originMeta.originHost || null,
         originIp: originMeta.originIp || null,
         originPort: originMeta.originPort || 443,
       };
+      if (originMeta.topologyFingerprint) {
+        activeTopologyFingerprint = originMeta.topologyFingerprint;
+      }
       emitOrigin({
         originHost: activeOriginInfo.originHost,
         originIp: activeOriginInfo.originIp,
@@ -783,7 +951,7 @@ export function createProductionProxyController({
         renewAtMs = now() + nextDelay;
         renewTimer = schedule(() => {
           renewTimer = null;
-          void renew(activeEpoch);
+          void renew(activeEpoch, { forceNewBackend });
         }, nextDelay);
         renewTimer?.unref?.();
         return;
@@ -806,11 +974,14 @@ export function createProductionProxyController({
     } finally {
       renewing = false;
       if (queuedImmediateRenew && activeEpoch === epoch && proxy.isRunning() && proxy.status?.()?.state !== 'starting') {
+        const forceNext = queuedForceNewBackend;
         queuedImmediateRenew = false;
+        queuedForceNewBackend = false;
         if (renewTimer !== null) { cancelSchedule(renewTimer); renewTimer = null; }
-        void renew(activeEpoch);
+        void renew(activeEpoch, { forceNewBackend: forceNext });
       } else if (activeEpoch !== epoch || !proxy.isRunning()) {
         queuedImmediateRenew = false;
+        queuedForceNewBackend = false;
       }
     }
   }
@@ -825,23 +996,79 @@ export function createProductionProxyController({
     void renew(epoch);
   }
 
+  async function reconnectAfterResumeExpiry() {
+    if (shuttingDown || resumeReconnecting) return;
+    resumeReconnecting = true;
+    audit('proxy_resume_auto_reconnect_started', {});
+    try {
+      await stopAndWait(2500, { keepResumeReconnect: true });
+      const postStopEpoch = epoch;
+      if (shuttingDown || !resumeReconnecting || postStopEpoch !== epoch) return;
+      if (typeof auth?.snapshot !== 'function' || auth.snapshot()?.status !== 'authenticated') return;
+      if (pending || proxy.isRunning()) return;
+      cachedPhysicalDns = null;
+      cachedHostIps.clear();
+      await start();
+      if (postStopEpoch === epoch && proxy.isRunning()) {
+        audit('proxy_resume_auto_reconnect_succeeded', {});
+        emitTelemetry({
+          category: 'tunnel', action: 'resume_auto_reconnect_succeeded', stage: 'core_start',
+          status: 'ok', retryable: false,
+        });
+      }
+    } catch (error) {
+      audit('proxy_resume_auto_reconnect_failed', {
+        code: error?.code || 'PROXY_CONFIG_UNAVAILABLE',
+        status: error?.status,
+        requestId: error?.requestId,
+      });
+    } finally {
+      resumeReconnecting = false;
+    }
+  }
+
   function notifySystemResume({ force = true } = {}) {
-    if (pending || !proxy.isRunning()) return;
+    if (pending || resumeReconnecting) return;
     if (typeof proxy.reloadConfig !== 'function') return;
     const t = now();
+    if (!proxy.isRunning()) {
+      const recentlyExpiredOnWake = lastLeaseExpiredStopAtMs !== null
+        && (t - lastLeaseExpiredStopAtMs) >= 0
+        && (t - lastLeaseExpiredStopAtMs) <= 10_000;
+      if (recentlyExpiredOnWake && !shuttingDown
+          && typeof auth?.snapshot === 'function'
+          && auth.snapshot()?.status === 'authenticated') {
+        lastLeaseExpiredStopAtMs = null;
+        void reconnectAfterResumeExpiry();
+      }
+      return;
+    }
     if (currentExpiresAtMs !== null && t >= currentExpiresAtMs) {
       audit('proxy_lease_expired', { code: 'PROXY_LEASE_EXPIRED' });
       emitTelemetry({
         category: 'tunnel', action: 'lease_expired_on_resume', stage: 'lease_renew',
-        status: 'error', errorCode: 'PROXY_LEASE_EXPIRED', retryable: false,
+        status: 'error', errorCode: 'PROXY_LEASE_EXPIRED', retryable: true,
       });
-      stop();
+      const canAutoReconnect = !shuttingDown
+        && typeof auth?.snapshot === 'function'
+        && auth.snapshot()?.status === 'authenticated';
+      if (canAutoReconnect) {
+        void reconnectAfterResumeExpiry();
+      } else {
+        stop();
+      }
       return;
     }
     if (!force && renewAtMs !== null && t < renewAtMs) return;
     audit('proxy_resume_renewal', {});
     if (renewTimer !== null) { cancelSchedule(renewTimer); renewTimer = null; }
-    void renew(epoch);
+    if (force) {
+      // System sleep invalidates router NAT mappings and can change Wi-Fi/DNS; clear DNS/IP caches
+      // and force a clean Backend B2 socket pool rather than reusing stale half-open TCP streams.
+      cachedPhysicalDns = null;
+      cachedHostIps.clear();
+    }
+    void renew(epoch, { forceNewBackend: Boolean(force) });
   }
 
   function notifyProxyStateChange(nextStatus) {
@@ -867,9 +1094,11 @@ export function createProductionProxyController({
       queueHeartbeat(nextState, { errorCode: code });
     }
     if (nextState === 'running' && queuedImmediateRenew && !pending && !renewing && proxy.isRunning()) {
+      const forceNext = queuedForceNewBackend;
       queuedImmediateRenew = false;
+      queuedForceNewBackend = false;
       if (renewTimer !== null) { cancelSchedule(renewTimer); renewTimer = null; }
-      void renew(epoch);
+      void renew(epoch, { forceNewBackend: forceNext });
       return;
     }
     if ((nextState === 'failed' || nextState === 'stopped') && currentExpiresAtMs !== null && !pending && !renewing) {
@@ -878,6 +1107,7 @@ export function createProductionProxyController({
       currentExpiresAtMs = null;
       renewAtMs = null;
       queuedImmediateRenew = false;
+      queuedForceNewBackend = false;
       resetRuntimeWatchers();
       if (nextState === 'failed') {
         const crashCode = nextStatus?.lastExitCategory || 'PROXY_FRONTEND_EXITED';
@@ -911,7 +1141,9 @@ export function createProductionProxyController({
     const startT0 = now();
     let preparedDnsMs = null;
     pending = true;
+    lastLeaseExpiredStopAtMs = null;
     queuedImmediateRenew = false;
+    queuedForceNewBackend = false;
     audit('proxy_start_requested', {});
     try {
       if (typeof auth.refreshIfExpiringWithin === 'function') {
@@ -949,6 +1181,7 @@ export function createProductionProxyController({
         originIp: originMeta.originIp || null,
         originPort: originMeta.originPort || 443,
       };
+      activeTopologyFingerprint = originMeta.topologyFingerprint || null;
       armLeaseTimers(envelope.expiresAt, startedEpoch);
       emitOrigin({
         originHost: activeOriginInfo.originHost,
@@ -963,13 +1196,18 @@ export function createProductionProxyController({
       stop();
       const code = allowedErrors.has(error?.code) ? error.code : 'PROXY_CONFIG_UNAVAILABLE';
       const durationMs = Math.max(0, now() - startT0);
-      const wrapped = fail(code, '连接配置暂不可用。');
+      const wrapped = fail(
+        code,
+        code === 'THIRD_PARTY_TUN_CONFLICT'
+          ? '检测到宿主机已开启第三方 TUN 代理冲突，请检查系统网络或切换接入方式。'
+          : '连接配置暂不可用。',
+      );
       wrapped.status = error?.status;
       wrapped.requestId = error?.requestId;
       audit('proxy_start_failed', wrapped);
       if (!error?._telemetryRecorded) {
         const failStage = code === 'PROXY_DNS_ERROR' ? 'dns_probe' : 'core_start';
-        const isWarn = code === 'PROXY_START_CANCELLED';
+        const isWarn = code === 'THIRD_PARTY_TUN_CONFLICT' || code === 'PROXY_START_CANCELLED';
         emitTelemetry({
           category: 'tunnel',
           action: `${failStage}_failed`,
@@ -996,9 +1234,11 @@ export function createProductionProxyController({
     } finally {
       pending = false;
       if (queuedImmediateRenew && startedEpoch === epoch && proxy.isRunning() && proxy.status?.()?.state !== 'starting') {
+        const forceNext = queuedForceNewBackend;
         queuedImmediateRenew = false;
+        queuedForceNewBackend = false;
         if (renewTimer !== null) { cancelSchedule(renewTimer); renewTimer = null; }
-        void renew(startedEpoch);
+        void renew(startedEpoch, { forceNewBackend: forceNext });
       }
     }
   }
@@ -1008,7 +1248,16 @@ export function createProductionProxyController({
     stop,
     stopAndWait,
     shutdownAndReport,
-    status: () => proxy.status(),
+    status: () => {
+      const base = proxy.status();
+      if (resumeReconnecting && base && base.state !== 'running') {
+        return { ...base, state: 'starting' };
+      }
+      if (base && base.state === 'running' && localConflictHint) {
+        return { ...base, localConflictHint };
+      }
+      return base;
+    },
     notifySessionRefreshed,
     notifySystemResume,
     notifyProxyStateChange,

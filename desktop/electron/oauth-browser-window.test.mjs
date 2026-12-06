@@ -203,19 +203,41 @@ test('openOAuthWindow isolates sessions, sets 17899 proxy with loopback bypass, 
   assert.equal(ses.clearedStorage, 1);
   assert.equal(userClosedCount, 0);
 
-  // System-proxy mode when useSafeTunnelProxy is false (Dingtu desktop PKCE login), plus user close triggers onClosed
+  // Direct mode (proxyPolicy:'direct' or legacy useSafeTunnelProxy:false for Dingtu desktop PKCE login)
+  // bypasses Windows/macOS system proxy (e.g. Clash 7897), plus user close triggers onClosed
   const authHandle = await browser.openOAuthWindow({
     appId: 'dingtu-auth',
     url: 'https://dingtu.noyapi.cn/api/v1/client/authorize',
     allowedLoopbackOrigins: ['http://127.0.0.1:49100'],
-    useSafeTunnelProxy: false,
+    proxyPolicy: 'direct',
     onClosed: () => { userClosedCount += 1; },
   });
   const authSes = [...env.sessions.values()][1];
-  assert.deepEqual(authSes.proxyCalls[0], { mode: 'system' });
+  assert.deepEqual(authSes.proxyCalls[0], { mode: 'direct' });
   env.windows[2].close();
   assert.equal(userClosedCount, 1);
   authHandle.close();
+
+  // Fail-closed in tunnel policy when proxyReady is false (never silently falls back to system proxy)
+  proxyReady = false;
+  await assert.rejects(
+    () => browser.openOAuthWindow({
+      appId: 'codex',
+      url: 'https://auth.openai.com/oauth/authorize',
+      proxyPolicy: 'tunnel',
+    }),
+    { code: 'LOCAL_PROXY_NOT_READY' },
+  );
+  await assert.rejects(
+    () => browser.openWebLoginWindow({
+      appId: 'claude',
+      url: 'https://claude.ai/login',
+      origins: ['https://claude.ai'],
+      cookieNames: ['sessionKey'],
+    }),
+    { code: 'LOCAL_PROXY_NOT_READY' },
+  );
+  proxyReady = true;
 });
 
 test('openWebLoginWindow enforces HTTPS-only guard and captures matching session cookie', async () => {

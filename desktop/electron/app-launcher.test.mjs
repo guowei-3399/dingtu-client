@@ -117,11 +117,12 @@ test('win32 detection resolves OpenAI.Codex MSIX via Shell AUMID (no WindowsApps
   const launcher = createAppLauncher({
     platform: 'win32',
     env: {
+      USERPROFILE: 'C:\\Users\\Demo',
       LOCALAPPDATA: 'C:\\Users\\Demo\\AppData\\Local',
       APPDATA: 'C:\\Users\\Demo\\AppData\\Roaming',
       PATH: 'C:\\Windows\\System32',
     },
-    exists: p => p === `${msixInstall}\\app\\ChatGPT.exe` || p === wtExe || p === 'C:\\Users\\Demo\\AppData\\Roaming\\npm\\codex.cmd' || p === agyExe,
+    exists: p => p === 'C:\\Users\\Demo' || p === `${msixInstall}\\app\\ChatGPT.exe` || p === wtExe || p === 'C:\\Users\\Demo\\AppData\\Roaming\\npm\\codex.cmd' || p === agyExe,
     execFile: (cmd, args, _opts, cb) => {
       if (cmd === 'powershell.exe' && args.join(' ').includes('OpenAI.Codex')) {
         cb(null, JSON.stringify({
@@ -171,14 +172,20 @@ test('win32 detection resolves OpenAI.Codex MSIX via Shell AUMID (no WindowsApps
   });
   codexCli.id = 'codex-cli';
   await launcher.detect(codexCli);
-  launcher.launchWithSafeContext(codexCli, { mode: 'safe_tunnel', envPatch: { HTTPS_PROXY: 'http://127.0.0.1:17899' } });
-  assert.equal(spawns[1].cmd, wtExe);
-  assert.equal(spawns[1].opts.windowsHide, false);
-  assert.equal(spawns[1].opts.detached, true);
+  const cliChild = launcher.launchWithSafeContext(codexCli, { mode: 'safe_tunnel', envPatch: { HTTPS_PROXY: 'http://127.0.0.1:17899', https_proxy: 'http://127.0.0.1:17899' } });
+  assert.equal(cliChild.dingtuShellActivated, true);
+  assert.equal(spawns[1].cmd, 'cmd.exe');
+  assert.deepEqual(spawns[1].args.slice(0, 6), ['/c', 'start', '""', 'powershell.exe', '-NoLogo', '-NoExit']);
+  assert.equal(spawns[1].opts.windowsHide, true);
+  assert.equal(spawns[1].opts.windowsVerbatimArguments, true);
+  assert.equal(spawns[1].opts.detached, false);
   assert.equal(spawns[1].opts.shell, false);
+  assert.equal(spawns[1].opts.cwd, 'C:\\Users\\Demo');
   const encIdx = spawns[1].args.indexOf('-EncodedCommand');
   assert.ok(encIdx > 0);
   const decodedPs = Buffer.from(spawns[1].args[encIdx + 1], 'base64').toString('utf16le');
+  assert.match(decodedPs, /Set-Location -LiteralPath 'C:\\Users\\Demo'/);
+  assert.match(decodedPs, /\$env:https_proxy = 'http:\/\/127\.0\.0\.1:17899'/);
   assert.match(decodedPs, /\$env:ALL_PROXY = 'socks5h:\/\/127\.0\.0\.1:17899'|socks5:\/\/127\.0\.0\.1:17899/);
   assert.match(decodedPs, /C:\\Users\\Demo\\AppData\\Roaming\\npm\\codex\.cmd/);
 
@@ -198,12 +205,64 @@ test('win32 detection resolves OpenAI.Codex MSIX via Shell AUMID (no WindowsApps
     template: {
       adapter: 'env-launch',
       detect: { kind: 'executable', names: ['agy.exe', 'agy.cmd', 'agy'] },
-      launch: { kind: 'exec', argv: ['agy'], env: { HTTP_PROXY: '{{local.http}}' } },
+      launch: { kind: 'exec', argv: ['agy'], env: { HTTP_PROXY: '{{local.http}}', ALL_PROXY: '{{local.socks5}}' } },
     },
   });
   agCli.id = 'antigravity-cli';
   const agCliDet = await launcher.detect(agCli);
   assert.equal(agCliDet.status, 'installed');
   assert.equal(agCliDet.path, agyExe);
+  const agChild = launcher.launchWithSafeContext(agCli, {
+    mode: 'safe_tunnel',
+    envPatch: { HTTP_PROXY: 'http://127.0.0.1:17899', http_proxy: 'http://127.0.0.1:17899', HTTPS_PROXY: 'http://127.0.0.1:17899', https_proxy: 'http://127.0.0.1:17899', NO_PROXY: '127.0.0.1,localhost,::1', no_proxy: '127.0.0.1,localhost,::1' },
+    stripEnvKeys: ['ALL_PROXY', 'all_proxy'],
+  });
+  assert.equal(agChild.dingtuShellActivated, true);
+  assert.equal(spawns.at(-1).cmd, 'cmd.exe');
+  const agEncIdx = spawns.at(-1).args.indexOf('-EncodedCommand');
+  const agDecoded = Buffer.from(spawns.at(-1).args[agEncIdx + 1], 'base64').toString('utf16le');
+  assert.match(agDecoded, /Set-Location -LiteralPath 'C:\\Users\\Demo'/);
+  assert.match(agDecoded, /Remove-Item Env:ALL_PROXY -ErrorAction SilentlyContinue/);
+  assert.match(agDecoded, /& 'C:\\Users\\Demo\\AppData\\Local\\agy\\bin\\agy\.exe'/);
+  assert.doesNotMatch(agDecoded, /\$env:ALL_PROXY/);
+});
+
+test('darwin detects ~/.local/bin/agy fallback and opens Terminal.app via osascript for env-launch CLIs', async () => {
+  const spawns = [];
+  const launcher = createAppLauncher({
+    platform: 'darwin',
+    env: { HOME: '/Users/demo', PATH: '/usr/bin:/bin' },
+    exists: p => p === '/Users/demo' || p === '/Users/demo/.local/bin/agy',
+    execFile: (_cmd, _args, _opts, cb) => cb(new Error('not found'), ''),
+    spawn: (cmd, args, opts) => {
+      spawns.push({ cmd, args, opts });
+      return { once() {}, unref() {} };
+    },
+  });
+  const agCli = app({
+    id: 'antigravity-cli',
+    template: {
+      adapter: 'env-launch',
+      detect: { kind: 'executable', names: ['agy'] },
+      launch: { kind: 'exec', argv: ['agy'], env: { HTTP_PROXY: '{{local.http}}' } },
+    },
+  });
+  agCli.id = 'antigravity-cli';
+  const det = await launcher.detect(agCli);
+  assert.equal(det.status, 'installed');
+  assert.equal(det.path, '/Users/demo/.local/bin/agy');
+  const child = launcher.launchWithSafeContext(agCli, {
+    mode: 'safe_tunnel',
+    envPatch: { HTTP_PROXY: 'http://127.0.0.1:17899', http_proxy: 'http://127.0.0.1:17899' },
+    stripEnvKeys: ['ALL_PROXY', 'all_proxy'],
+  });
+  assert.equal(child.dingtuShellActivated, true);
+  assert.equal(spawns.length, 1);
+  assert.equal(spawns[0].cmd, 'osascript');
+  assert.equal(spawns[0].opts.shell, false);
+  assert.match(spawns[0].args[1], /tell application "Terminal"/);
+  assert.match(spawns[0].args[1], /cd -- '\/Users\/demo'/);
+  assert.match(spawns[0].args[1], /unset ALL_PROXY all_proxy/);
+  assert.match(spawns[0].args[1], /\/Users\/demo\/\.local\/bin\/agy/);
 });
 

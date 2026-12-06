@@ -635,7 +635,9 @@ dialog#add-account-dialog{width:min(540px,calc(100% - 32px))}
   background: #ffffff; border-radius: 10px; padding: 8px 10px; border: 1px solid rgba(15, 23, 42, .05);
 }
 .quota-mini-grid .quota-mini-card.low { background: #fef2f2; border-color: #fecaca; }
+.quota-mini-grid .quota-mini-card.neutral { background: rgba(255, 255, 255, .72); border-style: dashed; border-color: rgba(148, 163, 184, .4); }
 .quota-mini-card.span-2 { grid-column: 1 / -1; }
+:root[data-theme=dark] .quota-mini-grid .quota-mini-card.neutral { background: rgba(30, 41, 59, .55); border-color: var(--line); }
 .quota-empty-dashed {
   border: 1px dashed #cbd5e1; border-radius: 10px; padding: 14px 12px;
   text-align: center; color: #94a3b8; font-size: 12.5px; background: rgba(255, 255, 255, .6);
@@ -643,6 +645,36 @@ dialog#add-account-dialog{width:min(540px,calc(100% - 32px))}
 .quota-error-dashed {
   border: 1px dashed #fca5a5; border-radius: 10px; padding: 10px 12px;
   text-align: center; color: #dc2626; font-size: 12.5px; background: #fef2f2;
+}
+.quota-verify-dashed {
+  border: 1px dashed #f59e0b; border-radius: 10px; padding: 10px 12px;
+  color: #92400e; font-size: 12px; background: #fffbeb;
+  display: flex; flex-direction: column; gap: 8px;
+}
+.quota-verify-dashed .verify-closure-copy {
+  margin: 0; line-height: 1.45; font-weight: 500;
+}
+.quota-verify-dashed .verify-closure-hint {
+  margin: 0; font-size: 11px; line-height: 1.45; opacity: 0.86;
+}
+.verify-closure-actions {
+  display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+}
+.manual-verify-box {
+  display: flex; flex-direction: column; gap: 6px;
+  margin-top: 6px; padding: 8px 10px; border-radius: 8px;
+  border: 1px solid var(--line); background: var(--panel);
+}
+.manual-verify-input {
+  width: 100%; padding: 6px 8px; border-radius: 7px;
+  border: 1px solid var(--line); background: var(--bg); color: var(--ink);
+  font-size: 11.5px; font-family: ui-monospace, Consolas, monospace;
+}
+.dock-action-btn.is-active {
+  background: var(--accent-soft); color: var(--accent-ink);
+}
+:root[data-theme=dark] .quota-verify-dashed {
+  background: rgba(245, 158, 11, .12); border-color: rgba(245, 158, 11, .45); color: #fcd34d;
 }
 .account-time-pill {
   display: inline-flex; align-items: center; gap: 6px; padding: 5px 12px;
@@ -1728,6 +1760,81 @@ dialog#add-account-dialog{width:min(540px,calc(100% - 32px))}
   display: block;
   color: var(--muted);
   font-size: 11.5px;
+}
+.host-proxy-auth-tip {
+  margin: 0;
+  padding: 7px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(217, 119, 6, 0.3);
+  background: rgba(245, 158, 11, 0.08);
+  color: var(--ink);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+:root[data-theme=dark] .host-proxy-auth-tip {
+  border-color: rgba(251, 191, 36, 0.35);
+  background: rgba(245, 158, 11, 0.14);
+}
+.export-mode-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.export-mode-option {
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  cursor: pointer;
+  transition: border-color .15s ease, background-color .15s ease;
+}
+.export-mode-option:has(input:checked) {
+  border-color: var(--accent, #2563eb);
+  background: rgba(37, 99, 235, 0.06);
+}
+.export-mode-option input[type=radio] {
+  width: auto !important;
+  margin-top: 3px;
+  flex-shrink: 0;
+}
+.export-mode-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.export-mode-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  line-height: 1.4;
+}
+.export-mode-desc {
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+.export-sensitive-notice {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(217, 119, 6, 0.35);
+  background: rgba(245, 158, 11, 0.09);
+  color: #92400e;
+  font-size: 12px;
+  line-height: 1.45;
+}
+:root[data-theme=dark] .export-mode-option:has(input:checked) {
+  background: rgba(59, 130, 246, 0.14);
+}
+:root[data-theme=dark] .export-sensitive-notice {
+  border-color: rgba(251, 191, 36, 0.4);
+  background: rgba(245, 158, 11, 0.14);
+  color: #fcd34d;
 }
 @media (max-width: 800px) {
   .priority-banners-host {
