@@ -31,6 +31,7 @@ test('environment mode supports safe_tunnel and own_network with clean tunnel/br
   assert.equal(backSafe.requiresTunnel, true);
   assert.deepEqual(events, [
     'close-browsers',
+    'stop-tunnel',
     ['environment_mode_changed', { from: 'own_network', to: 'safe_tunnel' }],
   ]);
 

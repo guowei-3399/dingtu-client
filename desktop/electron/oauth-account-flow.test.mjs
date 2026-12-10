@@ -20,6 +20,8 @@ import {
   createProxyKeepAliveAgent,
   detectAuthorizedWebSession,
   exchangeAntigravityCode,
+  exchangeCodexCode,
+  exchangeGeminiCliCode,
   extractAuthTokenFromRequestHeaders,
   extractCloudCodeValidationInfo,
   extractMetaMuseActionIdFromChunk,
@@ -2084,7 +2086,105 @@ test('Google OAuth flow allocates persistent profile dir, passes verifyProfileKe
     const stateObj = JSON.parse(readFileSync(path.join(okDir, '.dingtu-profile-state.json'), 'utf8'));
     assert.equal(stateObj.version, 1);
     assert.ok(Date.parse(stateObj.googleWebSessionObservedAt) > 0);
+
+    // 4. cancelAll() cancels all pending web & oauth flows and closes handles cleanly
+    let closedWebCount = 0;
+    const mgrMulti = createOAuthAccountFlowManager({
+      openOAuthWindow: async ({ url }) => {
+        browserOpens.push({ url, persistentUserDataDir: null });
+        return { close: () => { closedWebCount += 1; } };
+      },
+      openWebLoginWindow: async () => ({
+        ok: true,
+        close: () => { closedWebCount += 1; },
+        focus: () => true,
+        captureNow: async () => ({ captured: false }),
+      }),
+      environmentModeProvider: () => 'safe_tunnel',
+      proxyUrlProvider: () => 'http://127.0.0.1:17899',
+      onAccountAuthorized: async payload => payload,
+    });
+    const f1 = await mgrMulti.start({ appId: 'manus', alias: 'm1' });
+    const f2 = await mgrMulti.start({ appId: 'metamuse', alias: 'm2' });
+    const cancelledCount = mgrMulti.cancelAll({ reason: '网络环境已切换，已取消进行中的授权。' });
+    assert.equal(cancelledCount, 2);
+    assert.equal(mgrMulti.status({ flowId: f1.flowId }).status, 'cancelled');
+    assert.equal(mgrMulti.status({ flowId: f2.flowId }).status, 'cancelled');
+    assert.equal(closedWebCount, 2);
+    mgrMulti.dispose();
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('v1.55 upstream HTTP fail-closed rejects unproxied requests without allowDirect and sends authentic consistent User-Agents', async () => {
+  await assert.rejects(
+    httpRequestWithProxy({
+      url: 'https://oauth2.googleapis.com/token',
+      method: 'POST',
+      proxyUrl: null,
+      allowDirect: false,
+    }),
+    err => err?.code === 'LOCAL_PROXY_NOT_READY',
+  );
+
+  const seenUAs = [];
+  const captureFetch = async (url, init = {}) => {
+    seenUAs.push({ url: String(url), ua: init.headers?.['User-Agent'] || init.headers?.['user-agent'] || '' });
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ access_token: 'tok-1', refresh_token: 'rt-1', expires_in: 3600 }),
+    };
+  };
+
+  await exchangeAntigravityCode({ code: 'c1', redirectUri: 'http://127.0.0.1:1/cb', fetchImpl: captureFetch });
+  await exchangeGeminiCliCode({ code: 'c2', redirectUri: 'http://127.0.0.1:2/cb', codeVerifier: 'cv', fetchImpl: captureFetch });
+  await exchangeCodexCode({ code: 'c3', redirectUri: 'http://127.0.0.1:3/cb', codeVerifier: 'cv', fetchImpl: captureFetch });
+  await refreshClaudeCodeToken({ refreshToken: 'rt-cc', fetchImpl: captureFetch });
+
+  assert.equal(seenUAs.length, 4);
+  assert.match(seenUAs[0].ua, /^antigravity\//);
+  assert.match(seenUAs[1].ua, /^GeminiCLI\//);
+  assert.match(seenUAs[2].ua, /^codex_cli_rs\//);
+  assert.match(seenUAs[3].ua, /^claude-code\//);
+  for (const item of seenUAs) {
+    assert.doesNotMatch(item.ua, /vscode\/1\.X|DingtuDesktop|dingtu-workbench/i);
+  }
+});
+
+test('httpRequestWithProxy preserves explicit Accept-Language and defaults without exitGeo spoofing', async () => {
+  const seenLangs = [];
+  const captureFetch = async (_url, init = {}) => {
+    seenLangs.push(init.headers?.['Accept-Language'] ?? null);
+    return { ok: true, status: 200, text: async () => '{}' };
+  };
+
+  await httpRequestWithProxy({
+    url: 'https://oauth2.googleapis.com/token',
+    method: 'GET',
+    exitGeo: { countryCode: 'JP', timezone: 'Asia/Tokyo', locale: 'ja-JP' },
+    fetchImpl: captureFetch,
+  });
+  await httpRequestWithProxy({
+    url: 'https://oauth2.googleapis.com/token',
+    method: 'GET',
+    allowDirect: false,
+    fetchImpl: captureFetch,
+  });
+  await httpRequestWithProxy({
+    url: 'https://oauth2.googleapis.com/token',
+    method: 'GET',
+    allowDirect: true,
+    fetchImpl: captureFetch,
+  });
+  await httpRequestWithProxy({
+    url: 'https://oauth2.googleapis.com/token',
+    method: 'GET',
+    headers: { 'Accept-Language': 'fr-FR' },
+    exitGeo: { countryCode: 'JP', timezone: 'Asia/Tokyo', locale: 'ja-JP' },
+    fetchImpl: captureFetch,
+  });
+
+  assert.deepEqual(seenLangs, ['en-US,en;q=0.9', 'en-US,en;q=0.9', null, 'fr-FR']);
 });

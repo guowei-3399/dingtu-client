@@ -209,6 +209,7 @@ test('v1.17 renewal retries transient network blips before expiry and fails clos
     },
     proxy: {
       isRunning: () => running,
+      hasActiveRelay: () => running,
       status: () => ({ state: running ? 'running' : 'stopped' }),
       startConfig: async () => { running = true; return { state: 'running' }; },
       reloadConfig: async () => { calls.push(['reloadConfig']); return { state: 'running' }; },
@@ -283,6 +284,7 @@ test('v1.17 renewal fails closed on 401 SESSION_INVALID or when transient errors
     },
     proxy: {
       isRunning: () => running,
+      hasActiveRelay: () => running,
       status: () => ({ state: running ? 'running' : 'stopped' }),
       startConfig: async () => { running = true; return { state: 'running' }; },
       reloadConfig: async () => ({ state: 'running' }),
@@ -864,6 +866,7 @@ test('v1.31 shutdownAndReport stops forwarding immediately, sends bounded <=800m
     },
     proxy: {
       isRunning: () => running,
+      hasActiveRelay: () => running,
       status: () => ({ state: running ? 'running' : 'stopped' }),
       startConfig: async () => ({ state: 'running' }),
       stop: () => { stopCalls += 1; running = false; return { state: 'stopped' }; },
@@ -1481,4 +1484,279 @@ test('C5: system resume forces reload restart while valid, auto-reconnects after
   await flushAsync();
   assert.equal(running, false, 'manually stopped connection must NEVER auto-start on resume');
   assert.equal(startRelayCalls, 4);
+});
+
+test('v1.51 §41.5 proxy controller propagates environmentMode to auth & heartbeat and hot-cleans handles/state on safe_tunnel <-> own_network switches', async () => {
+  const { createEnvironmentModeController } = await import('./environment-mode.mjs');
+  let running = false;
+  let stopCalls = 0;
+  let startCalls = 0;
+  let authSeq = 0;
+  const authOptionsSeen = [];
+  const heartbeatPayloads = [];
+  let controllerRef = null;
+  const envController = createEnvironmentModeController({
+    initialMode: 'safe_tunnel',
+    stopTunnel: () => controllerRef?.stopAndWait?.(),
+  });
+
+  controllerRef = createProductionProxyController({
+    binary: 'bundled-sing-box',
+    configPath: 'runtime.json',
+    hasBinary: () => true,
+    loadTransport: () => ({ getConfig() {} }),
+    environmentModeProvider: () => envController.getMode(),
+    isElevatedProvider: async () => true,
+    resolveHostIps: async () => ['203.0.113.10'],
+    probeNetworkTopology: async () => ({
+      defaultInterface: 'eth0',
+      defaultIpv4: '192.168.1.10',
+      physicalDns: ['223.5.5.5'],
+      thirdPartyTun: { detected: false, interfaces: [] },
+    }),
+    managedProcessesProvider: () => ['codex.exe'],
+    auth: {
+      snapshot: () => ({ status: 'authenticated' }),
+      productionConfig: async (_transport, opts) => {
+        authOptionsSeen.push(opts);
+        const seq = ++authSeq;
+        return {
+          data_source: 'production',
+          config: {
+            inbounds: [{ type: 'mixed', listen: '127.0.0.1', listen_port: 17899 }],
+            outbounds: [{
+              type: 'vless',
+              tag: 'noya-device',
+              server: 'edge.noyapi.cn',
+              server_port: 28443,
+              uuid: '11111111-1111-4111-8111-111111111111',
+              flow: 'xtls-rprx-vision',
+              tls: { enabled: true, server_name: 'edge.noyapi.cn' },
+            }],
+            route: { final: 'noya-device' },
+          },
+          expiresAt: new Date(Date.now() + 600_000).toISOString(),
+          bindingRevision: `binding-${seq}`,
+          configRevision: `cfg-${String(seq).repeat(64).slice(0, 64)}`,
+        };
+      },
+      sendTunnelHeartbeat: async payload => {
+        heartbeatPayloads.push(payload);
+        return { ok: true };
+      },
+    },
+    proxy: {
+      isRunning: () => running,
+      hasActiveRelay: () => running,
+      status: () => ({ state: running ? 'running' : 'stopped' }),
+      startConfig: async () => { startCalls += 1; running = true; return { state: 'running' }; },
+      stop: () => { stopCalls += 1; running = false; return { state: 'stopped' }; },
+      stopAndWait: async () => { stopCalls += 1; running = false; return { state: 'stopped' }; },
+    },
+  });
+
+  // 1. Start in safe_tunnel -> requests environmentMode: 'safe_tunnel' & sends safe_tunnel heartbeat
+  await controllerRef.start();
+  controllerRef.notifyProxyStateChange({ state: 'running' });
+  await new Promise(r => setImmediate(r));
+  assert.equal(running, true);
+  assert.equal(startCalls, 1);
+  assert.equal(authOptionsSeen[0].environmentMode, 'safe_tunnel');
+  assert.equal(heartbeatPayloads.at(-1).environmentMode, 'safe_tunnel');
+
+  // 2. Switch safe_tunnel -> own_network: tears down old tunnel & clears old handle/config, switch back reconnects in safe_tunnel
+  await envController.setMode('own_network');
+  assert.equal(running, false);
+  assert.ok(stopCalls >= 1);
+
+  await envController.setMode('safe_tunnel');
+  await controllerRef.start();
+  controllerRef.notifyProxyStateChange({ state: 'running' });
+  await new Promise(r => setImmediate(r));
+  assert.equal(running, true);
+  assert.equal(startCalls, 2);
+  assert.equal(authOptionsSeen[1].environmentMode, 'safe_tunnel');
+  assert.equal(heartbeatPayloads.at(-1).environmentMode, 'safe_tunnel');
+
+  // Shutdown heartbeat also carries current environmentMode ('safe_tunnel')
+  await controllerRef.shutdownAndReport({ timeoutMs: 200 });
+  assert.equal(heartbeatPayloads.at(-1).localProxyState, 'stopped');
+  assert.equal(heartbeatPayloads.at(-1).environmentMode, 'safe_tunnel');
+
+  // 3. Switching mode mid-flight while productionConfig is awaiting MUST cancel and never reuse stale envelope
+  let staleEnv = 'safe_tunnel';
+  let staleStartCalls = 0;
+  let releaseMidFlight;
+  const midFlightCtrl = createProductionProxyController({
+    binary: 'bundled-sing-box',
+    configPath: 'runtime.json',
+    hasBinary: () => true,
+    loadTransport: () => ({ getConfig() {} }),
+    environmentModeProvider: () => staleEnv,
+    auth: {
+      productionConfig: async () => {
+        await new Promise(r => { releaseMidFlight = r; });
+        return {
+          data_source: 'production',
+          config: { outbounds: [{ type: 'http', tag: 'exit', server: '198.51.100.10', server_port: 3128 }] },
+          expiresAt: new Date(Date.now() + 600_000).toISOString(),
+        };
+      },
+    },
+    proxy: {
+      isRunning: () => false,
+      status: () => ({ state: 'stopped' }),
+      startConfig: async () => { staleStartCalls += 1; return { state: 'running' }; },
+      stop: () => ({ state: 'stopped' }),
+    },
+  });
+  const startPromise = midFlightCtrl.start();
+  await new Promise(r => setImmediate(r));
+  staleEnv = 'own_network';
+  releaseMidFlight();
+  await assert.rejects(startPromise, { code: 'PROXY_START_CANCELLED' });
+  assert.equal(staleStartCalls, 0, 'stale envelope obtained under old mode must never start proxy');
+});
+
+test('Track A A1/A2.1: serverNow aligns lease TTL/timers under skewed local clock and safe_tunnel reloads on thirdPartyTun without unresolved-route jitter', async () => {
+  const serverBaseMs = Date.parse('2026-12-02T12:00:00.000Z');
+  const localFastNow = serverBaseMs + 120_000; // Local clock is 2 minutes ahead of server UTC!
+  let currentTopology = {
+    physicalInterface: '以太网',
+    physicalIpv4: '192.168.1.4',
+    physicalSource: 'os_route',
+    thirdPartyTun: { detected: false, interfaces: [], fakeIpDetected: false },
+    systemProxy: { detected: false, endpoint: null, port: null, suspectedClash: false },
+  };
+  let currentDns = '223.5.5.5';
+  let running = false;
+  const startCalls = [];
+  const reloadCalls = [];
+  const timers = new Map();
+  const intervals = new Map();
+  let nextId = 1;
+
+  const signedVless = {
+    inbounds: [{ type: 'mixed', listen: '127.0.0.1', listen_port: 17899 }],
+    outbounds: [{
+      type: 'vless',
+      tag: 'noya-device',
+      server: '203.0.113.10',
+      server_port: 28443,
+      uuid: '11111111-1111-4111-8111-111111111111',
+      flow: 'xtls-rprx-vision',
+      tls: { enabled: true, server_name: 'edge.noyapi.cn' },
+    }],
+    route: { final: 'noya-device' },
+  };
+
+  const controller = createProductionProxyController({
+    binary: 'bundled-sing-box',
+    configPath: 'runtime.json',
+    hasBinary: () => true,
+    loadTransport: () => ({ getConfig() {} }),
+    environmentModeProvider: () => 'safe_tunnel',
+    now: () => localFastNow,
+    serverNow: () => serverBaseMs,
+    schedule: (fn, delay) => { const id = nextId++; timers.set(id, { fn, delay }); return id; },
+    cancelSchedule: id => timers.delete(id),
+    scheduleInterval: (fn, delay) => { const id = nextId++; intervals.set(id, { fn, delay }); return id; },
+    cancelInterval: id => intervals.delete(id),
+    probeNetworkTopology: async () => currentTopology,
+    resolvePhysicalDns: () => currentDns,
+    auth: {
+      snapshot: () => ({ status: 'authenticated' }),
+      productionConfig: async () => ({
+        data_source: 'production',
+        config: signedVless,
+        expiresAt: new Date(serverBaseMs + 60_000).toISOString(), // 60s server lease (would look expired to 2m-fast localFastNow!)
+        bindingRevision: 'binding-skew-lease',
+        configRevision: 'cfg-' + 'a'.repeat(64),
+      }),
+    },
+    proxy: {
+      isRunning: () => running,
+      status: () => ({ state: running ? 'running' : 'stopped' }),
+      startConfig: async input => {
+        startCalls.push(input);
+        running = true;
+        return { state: 'running' };
+      },
+      reloadConfig: async input => {
+        reloadCalls.push(input);
+        return { state: 'running' };
+      },
+      stop: () => { running = false; return { state: 'stopped' }; },
+    },
+  });
+
+  await controller.start();
+  assert.equal(running, true, 'aligned serverNow must prevent false lease expiry when local clock is ahead');
+  assert.equal(startCalls.length, 1);
+
+  const watchInterval = [...intervals.values()].find(i => i.delay === 3_000);
+  assert.ok(watchInterval);
+
+  // DNS noise alone or unresolved OS route (physicalSource: none) in safe_tunnel must NEVER trigger rebuilds
+  currentDns = '8.8.8.8';
+  watchInterval.fn();
+  await new Promise(r => setImmediate(r));
+  currentTopology = { ...currentTopology, physicalInterface: null, physicalIpv4: null, physicalSource: 'none' };
+  watchInterval.fn();
+  await new Promise(r => setImmediate(r));
+  assert.equal([...timers.values()].some(t => t.delay === 800), false, 'DNS noise and physicalSource:none must suppress debounce rebuild');
+
+  // Activating Clash TUN triggers one debounce reload
+  currentTopology = {
+    physicalInterface: '以太网',
+    physicalIpv4: '192.168.1.4',
+    physicalSource: 'os_route',
+    thirdPartyTun: { detected: true, interfaces: ['Meta'], fakeIpDetected: true },
+    systemProxy: { detected: true, endpoint: '127.0.0.1:7897', port: 7897, suspectedClash: true },
+  };
+  watchInterval.fn();
+  await new Promise(r => setImmediate(r));
+  const debounceEntry = [...timers.entries()].find(([, v]) => v.delay === 800);
+  assert.ok(debounceEntry, 'thirdPartyTun activation in safe_tunnel must trigger rebuild');
+  timers.delete(debounceEntry[0]);
+  debounceEntry[1].fn();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(reloadCalls.length, 1);
+
+  controller.stop();
+});
+
+test('shutdownAndReport awaits stopAndWait even when signed out', async () => {
+  let stopAndWaitResolved = false;
+  let running = true;
+  const proxy = {
+    isRunning: () => running,
+    status: () => ({ state: running ? 'running' : 'stopped' }),
+    startConfig: async () => { running = true; return { state: 'running' }; },
+    reloadConfig: async () => ({ state: 'running' }),
+    stop: () => { running = false; return { state: 'stopped' }; },
+    stopAndWait: async () => {
+      await new Promise(r => setTimeout(r, 30));
+      running = false;
+      stopAndWaitResolved = true;
+      return { state: 'stopped' };
+    },
+  };
+  const ctrl = createProductionProxyController({
+    binary: 'bundled-sing-box',
+    configPath: 'runtime.json',
+    hasBinary: () => true,
+    loadTransport: () => ({ getConfig() {} }),
+    auth: {
+      snapshot: () => ({ status: 'signed_out' }),
+      productionConfig: async () => ({}),
+      sendTunnelHeartbeat: async () => ({ ok: true }),
+    },
+    proxy,
+  });
+
+  const out = await ctrl.shutdownAndReport({ timeoutMs: 200, stopTimeoutMs: 500 });
+  assert.equal(out.reason, 'signed_out');
+  assert.equal(stopAndWaitResolved, true, 'shutdownAndReport must await stopAndWait even when signed_out');
+  assert.equal(running, false);
 });

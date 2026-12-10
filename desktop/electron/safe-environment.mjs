@@ -1,9 +1,10 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { getServers as getSystemDnsServers } from 'node:dns';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { isIP } from 'node:net';
 import path from 'node:path';
 import { LOCAL_PROXY } from './runtime-contract.mjs';
+
 
 const fail = (code, message) => Object.assign(new Error(message), { code });
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -99,6 +100,10 @@ export function normalizeExitGeoContext(input) {
   });
 }
 
+/**
+ * Encode a 2-letter ISO 3166-1 country code into Chromium's 16-bit integer `countryid_at_install`
+ * (`(c0 << 8) | c1`), e.g. `US` -> `21843`, `CN` -> `17230`, `JP` -> `19024`, `SG` -> `21319`.
+ */
 export function resolveInstanceProfileDir({ rootDir, scope, appId, instanceId }) {
   if (typeof rootDir !== 'string' || !rootDir.trim()) {
     throw fail('SAFE_ENV_PROFILE_DIR_INVALID', '实例隔离根目录无效。');
@@ -114,17 +119,55 @@ export function resolveInstanceProfileDir({ rootDir, scope, appId, instanceId })
   return path.join(rootDir, 'workbench-profiles', scopeDigest, appId, instanceId);
 }
 
-/**
- * Basic connectivity launch augmentation for the open-source edition:
- * injects 127.0.0.1:17899 proxy env/flags in 'safe_tunnel' mode, or clears
- * proxy env vars in 'own_network' mode, without OS/browser fingerprint spoofing.
- */
+export const OWN_NETWORK_PROXY_ENV_KEYS = Object.freeze([
+  'HTTP_PROXY',
+  'http_proxy',
+  'HTTPS_PROXY',
+  'https_proxy',
+  'ALL_PROXY',
+  'all_proxy',
+  'NO_PROXY',
+  'no_proxy',
+  'WS_PROXY',
+  'WSS_PROXY',
+  'NODE_USE_ENV_PROXY',
+]);
+
+const OWN_NETWORK_URL_PROXY_KEYS = Object.freeze([
+  'HTTP_PROXY',
+  'http_proxy',
+  'HTTPS_PROXY',
+  'https_proxy',
+  'ALL_PROXY',
+  'all_proxy',
+  'WS_PROXY',
+  'WSS_PROXY',
+]);
+
+const DINGTU_LOOPBACK_PROXY_SEGMENT_RE = new RegExp(
+  `^(?:(?:https?|socks5h?|socks4a?|socks|wss?):\\/\\/)?(?:[^/@\\s]+@)?(?:127\\.0\\.0\\.1|localhost|\\[::1\\]):${LOCAL_PROXY.port}(?:[/?#]|$)`,
+  'i',
+);
+
+export function isDingtuProxyEnvValue(value) {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  if (DINGTU_LOOPBACK_PROXY_SEGMENT_RE.test(trimmed)) return true;
+  return trimmed.split(';').some(part => {
+    const eq = part.indexOf('=');
+    const candidate = eq >= 0 ? part.slice(eq + 1).trim() : part.trim();
+    return DINGTU_LOOPBACK_PROXY_SEGMENT_RE.test(candidate);
+  });
+}
+
 export function buildSafeLaunchAugmentation({
   mode = 'safe_tunnel',
   adapter = 'env-launch',
   appId = '',
   profileDir = null,
   relayEndpoint = null,
+  hostEnv = process.env,
 } = {}) {
   if (!['safe_tunnel', 'own_network'].includes(mode)) {
     throw fail('SAFE_ENV_MODE_INVALID', '网络环境模式无效。');
@@ -132,6 +175,7 @@ export function buildSafeLaunchAugmentation({
   const extraArgs = [];
   const envPatch = {};
   const stripEnvKeys = [];
+  let stripDingtuProxyOnly = false;
 
   if (mode === 'safe_tunnel') {
     envPatch.HTTP_PROXY = LOCAL_PROXY.http;
@@ -144,7 +188,11 @@ export function buildSafeLaunchAugmentation({
       stripEnvKeys.push('ALL_PROXY', 'all_proxy');
     } else {
       envPatch.ALL_PROXY = REMOTE_SOCKS5H_PROXY;
+      envPatch.all_proxy = REMOTE_SOCKS5H_PROXY;
     }
+    // Strip stale WS_PROXY/WSS_PROXY inherited from host shell profiles; Node CLIs obtain
+    // proxy closure via HTTP(S)_PROXY/ALL_PROXY/NODE_USE_ENV_PROXY=1.
+    stripEnvKeys.push('WS_PROXY', 'WSS_PROXY');
     envPatch.NO_PROXY = `${LOCAL_PROXY.host},localhost,::1`;
     envPatch.no_proxy = `${LOCAL_PROXY.host},localhost,::1`;
     envPatch.NODE_USE_ENV_PROXY = '1';
@@ -153,8 +201,17 @@ export function buildSafeLaunchAugmentation({
       extraArgs.push(`--proxy-bypass-list=${LOCAL_PROXY.host};localhost;[::1]`);
     }
   } else {
-    // In own_network mode, never force 127.0.0.1:17899 proxy injection.
-    stripEnvKeys.push('HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy', 'NO_PROXY', 'no_proxy', 'WS_PROXY', 'WSS_PROXY', 'NODE_USE_ENV_PROXY');
+    // In own_network mode, strip ONLY proxy env vars pointing to Dingtu's own 17899 listener
+    // while preserving the user's host proxy env vars (e.g. Clash/VPN on 7890/7897).
+    stripDingtuProxyOnly = true;
+    const envObj = hostEnv && typeof hostEnv === 'object' ? hostEnv : {};
+    const urlKeySet = new Set(OWN_NETWORK_URL_PROXY_KEYS.map(k => k.toLowerCase()));
+    for (const [key, val] of Object.entries(envObj)) {
+      if (!urlKeySet.has(key.toLowerCase())) continue;
+      if (typeof val === 'string' && isDingtuProxyEnvValue(val)) {
+        stripEnvKeys.push(key);
+      }
+    }
   }
 
   if (profileDir) {
@@ -203,6 +260,7 @@ export function buildSafeLaunchAugmentation({
     extraArgs: Object.freeze(extraArgs),
     envPatch: Object.freeze(envPatch),
     stripEnvKeys: Object.freeze(stripEnvKeys),
+    stripDingtuProxyOnly,
     exitGeo: null,
   });
 }

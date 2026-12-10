@@ -4,7 +4,12 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { createWorkbenchAccountManager, generateTotpCode, SUPPORTED_WORKBENCH_APPS } from './workbench-accounts.mjs';
+import { computeJitteredRefreshIntervalMs, createWorkbenchAccountManager, generateTotpCode, SUPPORTED_WORKBENCH_APPS } from './workbench-accounts.mjs';
+import {
+  generateDeviceIdentity,
+  normalizeDeviceIdentity,
+  syncAntigravityDeviceIdentity,
+} from './antigravity-credential-helper.mjs';
 import {
   VERIFY_PROFILE_KEY_PATTERN,
   VERIFY_PROFILE_STATE_FILE,
@@ -2889,13 +2894,230 @@ test('Layer 1/2 Google Verify: lock-free Preferences & state detection, ServiceL
 
     // Settings default & persistence + getAutoRefreshTarget/getLastQuotaRefreshAt
     assert.equal(mgr.settingsGet().antigravityComposerCapsule, false);
-    const updatedSet = mgr.settingsUpdate({ antigravityComposerCapsule: true, autoRefreshMinutes: 5 });
+    assert.equal(mgr.settingsGet().codexComposerCapsule, false);
+    assert.equal(mgr.settingsGet().floatingQuotaCard, false);
+    const updatedSet = mgr.settingsUpdate({
+      antigravityComposerCapsule: true,
+      codexComposerCapsule: true,
+      floatingQuotaCard: true,
+      autoRefreshMinutes: 5,
+    });
     assert.equal(updatedSet.antigravityComposerCapsule, true);
+    assert.equal(updatedSet.codexComposerCapsule, true);
+    assert.equal(updatedSet.floatingQuotaCard, true);
     assert.equal(updatedSet.autoRefreshMinutes, 5);
     mgr.add({ appId: 'codex', alias: 'cx-1', email: 'cx@dingtu.test' });
     assert.deepEqual(mgr.getAutoRefreshTarget(), { appId: 'codex', accountId: 'cx-1' });
     assert.equal(mgr.getLastQuotaRefreshAt(), 0);
     assert.equal(mgr.isQuotaRefreshInFlight(), false);
+
+    // Canonical appId maps antigravity-cli to antigravity
+    mgr.add({ appId: 'antigravity-cli', alias: 'ag-cli-alias', email: 'ag-cli@dingtu.test' });
+    const agListAfterCli = mgr.list('antigravity');
+    assert.equal(agListAfterCli.accounts.some(a => a.id === 'ag-cli-alias'), true);
+
+    // Account recycle bin: soft-delete -> recycleList -> recycleRestore -> remove again -> recyclePurge
+    const removedRes = mgr.remove({ appId: 'antigravity', accountId: 'ag-cli-alias' });
+    assert.equal(removedRes.removed, true);
+    const recList1 = mgr.recycleList({ appId: 'antigravity' });
+    assert.equal(recList1.items.some(item => item.originalId === 'ag-cli-alias' && item.email === 'ag-cli@dingtu.test'), true);
+    const deletedEntry = recList1.items.find(item => item.originalId === 'ag-cli-alias');
+    const restored = mgr.recycleRestore({ deletedId: deletedEntry.deletedId });
+    assert.equal(restored.restored, true);
+    assert.equal(restored.account.email, 'ag-cli@dingtu.test');
+    assert.equal(mgr.recycleList({ appId: 'antigravity' }).items.some(item => item.deletedId === deletedEntry.deletedId), false);
+
+    mgr.remove({ appId: 'antigravity', accountId: restored.account.id });
+    const recList2 = mgr.recycleList({ appId: 'antigravity' });
+    const delId2 = recList2.items.find(item => item.email === 'ag-cli@dingtu.test')?.deletedId;
+    assert.ok(delId2);
+    const purgedOne = mgr.recyclePurge({ deletedId: delId2, appId: 'antigravity' });
+    assert.equal(purgedOne.purgedCount, 1);
+    assert.equal(purgedOne.items.some(item => item.deletedId === delId2), false);
+
+    // Codex pre-switch refreshes expired access token + verifies auth.json disk readback
+    let refreshTokenCalls = 0;
+    const codexMgr = createWorkbenchAccountManager({
+      platform: 'windows',
+      homeDir: tmp,
+      appDataDir: tmp,
+      filePath: path.join(tmp, 'vault-codex.enc'),
+      safeStorage: ss,
+      environmentModeProvider: () => 'own_network',
+      now: () => 1795326000000,
+      fetchImpl: async url => {
+        if (String(url).includes('oauth/token')) {
+          refreshTokenCalls += 1;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              access_token: makeJwt({ exp: 1795329600, email: 'expired-cx@dingtu.test' }),
+              refresh_token: 'rt-codex-fresh',
+              id_token: makeJwt({ exp: 1795329600, email: 'expired-cx@dingtu.test', 'https://api.openai.com/auth': { chatgpt_account_id: 'acct-cx-1' } }),
+              expires_in: 3600,
+            }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+    const expiredAccess = makeJwt({ exp: Math.floor(1795326000000 / 1000) - 600, email: 'expired-cx@dingtu.test' });
+    const expiredId = makeJwt({ exp: Math.floor(1795326000000 / 1000) - 600, email: 'expired-cx@dingtu.test', 'https://api.openai.com/auth': { chatgpt_account_id: 'acct-cx-1' } });
+    codexMgr.upsertAuthorizedAccount({
+      appId: 'codex',
+      alias: 'cx-expired',
+      email: 'expired-cx@dingtu.test',
+      oauthToken: expiredAccess,
+      refreshToken: 'rt-codex-old',
+      idToken: expiredId,
+      accountId: 'acct-cx-1',
+      tokenExpiry: new Date(1795325000000).toISOString(),
+      status: 'ready',
+    });
+    const switchedCx = await codexMgr.switchAccount({ appId: 'codex', accountId: 'cx-expired' });
+    assert.equal(switchedCx.activeAccountId, 'cx-expired');
+    assert.equal(refreshTokenCalls, 1);
+    const codexAuthDisk = JSON.parse(readFileSync(path.join(tmp, '.codex', 'auth.json'), 'utf8'));
+    assert.equal(codexAuthDisk.tokens.refresh_token, 'rt-codex-fresh');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('v1.55 governance & isolation: jitter bounds, verify circuit-breaker, activeAppId priority, deviceIdentity vault sync, and gemini-cli old:[]', async () => {
+  // 1. ±15% jitter bounds
+  assert.equal(computeJitteredRefreshIntervalMs(0), 0);
+  assert.equal(computeJitteredRefreshIntervalMs(10, () => 0), Math.round(10 * 60_000 * 0.85));
+  assert.equal(computeJitteredRefreshIntervalMs(10, () => 1), Math.round(10 * 60_000 * 1.15));
+  const midJitter = computeJitteredRefreshIntervalMs(5, () => 0.5);
+  assert.ok(midJitter >= Math.round(5 * 60_000 * 0.85) && midJitter <= Math.round(5 * 60_000 * 1.15));
+
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-v155-acct-'));
+  try {
+    const ss = fakeSafeStorage(true);
+    const homeDir = path.join(tmp, 'home');
+    const appDataDir = path.join(tmp, 'appdata');
+    mkdirSync(path.join(homeDir, '.gemini', 'antigravity'), { recursive: true });
+    mkdirSync(path.join(appDataDir, 'Antigravity', 'User', 'globalStorage'), { recursive: true });
+    writeFileSync(path.join(appDataDir, 'Antigravity', 'User', 'globalStorage', 'storage.json'), JSON.stringify({
+      theme: 'dark',
+      customFlag: true,
+    }, null, 2));
+
+    const mgr = createWorkbenchAccountManager({
+      platform: 'windows',
+      homeDir,
+      appDataDir,
+      filePath: path.join(tmp, 'vault.enc'),
+      safeStorage: ss,
+      environmentModeProvider: () => 'own_network',
+      execWindowsCred: async () => ({ ok: true, found: false }),
+      fetchImpl: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+    });
+
+    // 2. activeAppId prioritization & verification_required hard circuit-breaker
+    mgr.upsertAuthorizedAccount({
+      appId: 'antigravity',
+      alias: 'ag-v',
+      email: 'agv@dingtu.test',
+      oauthToken: 'at-agv',
+      refreshToken: '1//0agv',
+      status: 'verification_required',
+    });
+    mgr.upsertAuthorizedAccount({
+      appId: 'antigravity',
+      alias: 'ag-2',
+      email: 'ag2@dingtu.test',
+      oauthToken: 'at-ag2',
+      refreshToken: '1//0ag2',
+      status: 'ready',
+    });
+    mgr.add({ appId: 'codex', alias: 'cx-ready', email: 'cx@dingtu.test' });
+    writeFileSync(path.join(appDataDir, 'Antigravity', 'Preferences'), JSON.stringify({ theme: 'light', nested: { ok: 1 } }));
+    // Even if activeByApp points to ag-v (verification_required), getActiveAccountTarget & getAutoRefreshTarget must hard-exclude it!
+    await mgr.switchAccount({ appId: 'antigravity', accountId: 'ag-v' });
+    assert.equal(mgr.getActiveAccountTarget('antigravity'), null);
+    assert.deepEqual(mgr.getAutoRefreshTarget(), { appId: 'codex', accountId: 'cx-ready' });
+
+    // Switch antigravity active slot to ag-2 (ready), then toggle activeAppId between codex and antigravity
+    await mgr.switchAccount({ appId: 'antigravity', accountId: 'ag-2' });
+    assert.deepEqual(mgr.getActiveAccountTarget('antigravity'), { appId: 'antigravity', accountId: 'ag-2' });
+    mgr.settingsUpdate({ activeAppId: 'codex' });
+    assert.deepEqual(mgr.getAutoRefreshTarget(), { appId: 'codex', accountId: 'cx-ready' });
+    mgr.settingsUpdate({ activeAppId: 'antigravity' });
+    assert.deepEqual(mgr.getAutoRefreshTarget(), { appId: 'antigravity', accountId: 'ag-2' });
+
+    // 3. Per-account deviceIdentity persists across reload and syncs installation_id / machineid / storage.json / Preferences media salt on switch
+    const readIdsFromDisk = () => ({
+      installationId: readFileSync(path.join(homeDir, '.gemini', 'antigravity', 'installation_id'), 'utf8').trim(),
+      machineid: readFileSync(path.join(appDataDir, 'Antigravity', 'machineid'), 'utf8').trim(),
+      storage: JSON.parse(readFileSync(path.join(appDataDir, 'Antigravity', 'User', 'globalStorage', 'storage.json'), 'utf8')),
+      prefs: JSON.parse(readFileSync(path.join(appDataDir, 'Antigravity', 'Preferences'), 'utf8')),
+    });
+    const idsAg2First = readIdsFromDisk();
+    assert.equal(idsAg2First.storage.theme, 'dark');
+    assert.equal(idsAg2First.storage.customFlag, true);
+    assert.equal(idsAg2First.storage['telemetry.devDeviceId'], idsAg2First.machineid);
+    assert.match(idsAg2First.prefs?.electron?.media?.device_id_salt || '', /^[0-9A-F]{32}$/);
+
+    await mgr.switchAccount({ appId: 'antigravity', accountId: 'ag-v' });
+    const idsAgV = readIdsFromDisk();
+    assert.notEqual(idsAgV.installationId, idsAg2First.installationId);
+    assert.notEqual(idsAgV.storage['telemetry.machineId'], idsAg2First.storage['telemetry.machineId']);
+    assert.notEqual(idsAgV.prefs?.electron?.media?.device_id_salt, idsAg2First.prefs?.electron?.media?.device_id_salt);
+    assert.deepEqual(idsAgV.prefs?.nested, { ok: 1 });
+
+    // Legacy 5-field deviceIdentity seamlessly backfills deterministic 32-char mediaDeviceIdSalt
+    const legacyNorm = normalizeDeviceIdentity({
+      installationId: idsAgV.installationId,
+      machineId: idsAgV.storage['telemetry.machineId'],
+      macMachineId: idsAgV.storage['telemetry.macMachineId'],
+      devDeviceId: idsAgV.machineid,
+      sqmId: idsAgV.storage['telemetry.sqmId'],
+    });
+    assert.match(legacyNorm?.mediaDeviceIdSalt || '', /^[0-9A-F]{32}$/);
+
+    // Reload manager from encrypted vault and switch back to ag-2 -> must restore exact original deviceIdentity!
+    const mgrReloaded = createWorkbenchAccountManager({
+      platform: 'windows',
+      homeDir,
+      appDataDir,
+      filePath: path.join(tmp, 'vault.enc'),
+      safeStorage: ss,
+      environmentModeProvider: () => 'own_network',
+      execWindowsCred: async () => ({ ok: true, found: false }),
+      fetchImpl: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+    });
+    assert.equal(mgrReloaded.settingsGet().activeAppId, 'antigravity');
+    await mgrReloaded.switchAccount({ appId: 'antigravity', accountId: 'ag-2' });
+    const idsAg2Restored = readIdsFromDisk();
+    assert.deepEqual(idsAg2Restored, idsAg2First);
+
+    // 4. gemini-cli switch ALWAYS forces google_accounts.json old: [] (both email and snapshot paths)
+    const gemDir = path.join(homeDir, '.gemini');
+    mkdirSync(gemDir, { recursive: true });
+    writeFileSync(path.join(gemDir, 'google_accounts.json'), JSON.stringify({
+      active: 'prev@example.com',
+      old: ['stale-1@example.com', 'stale-2@example.com'],
+    }, null, 2));
+    mgrReloaded.upsertAuthorizedAccount({
+      appId: 'gemini-cli',
+      alias: 'gem-clean',
+      email: 'gem-clean@dingtu.test',
+      oauthToken: 'gem-at-1',
+      refreshToken: '1//0gemclean',
+    });
+    await mgrReloaded.switchAccount({ appId: 'gemini-cli', accountId: 'gem-clean' });
+    const gemAcctAfter = JSON.parse(readFileSync(path.join(gemDir, 'google_accounts.json'), 'utf8'));
+    assert.equal(gemAcctAfter.active, 'gem-clean@dingtu.test');
+    assert.deepEqual(gemAcctAfter.old, []);
+
+    // Direct helper smoke check
+    const rawId = generateDeviceIdentity();
+    assert.ok(normalizeDeviceIdentity(rawId));
+    assert.match(rawId.mediaDeviceIdSalt, /^[0-9A-F]{32}$/);
+    syncAntigravityDeviceIdentity(rawId, { platform: 'windows', homeDir, appDataDir });
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

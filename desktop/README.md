@@ -2,12 +2,12 @@
 
 <img src="assets/branding/dingtu-round-transparent.png" alt="定途桌面端 Logo" width="88" />
 
-# 定途桌面端 Dingtu Desktop `v0.2.5`（开源学习交流版）
+# 定途桌面端 Dingtu Desktop `v0.2.6`（开源学习交流版）
 
 <img src="assets/launch-slogan-v1.png" alt="定途桌面工作台" width="480" />
 
 <p>
-  <img src="https://img.shields.io/badge/Version-0.2.5-2563EB?style=flat-square" alt="v0.2.5" />
+  <img src="https://img.shields.io/badge/Version-0.2.6-2563EB?style=flat-square" alt="v0.2.6" />
   <img src="https://img.shields.io/badge/AI%20Agents-17%20Supported-9333EA?style=flat-square" alt="17 AI Agents" />
   <img src="https://img.shields.io/badge/Runtime-Electron%20%2B%20Node%2022-0F172A?style=flat-square" alt="Electron + Node 22" />
   <img src="https://img.shields.io/badge/Core-sing--box%201.14.2-059669?style=flat-square" alt="sing-box 1.14.2" />
@@ -20,7 +20,7 @@
 ---
 
 > [!IMPORTANT]
-> **开源学习交流版说明**：桌面端 `v0.2.5` 完整保留了定途 2.0 工作台的 **多账号无缝切换、应用多开（含 `agent.ensure` 幂等复用与 `PROFILE_ALIAS_CONFLICT` 校验）、17 款 AI Agent 注册表、实时剩余流量视图、站内消息中心与工单评价闭环、单进程原地无感续约、宿主机网络拓扑探测与休眠唤醒重连、失效节点快速自愈与 45s 隧道心跳、Win/macOS CLI 启动与 Codex 防重复用量统计修复、Antigravity Verify 双层验证闭环与浮动发送胶囊（`app-composer-capsule`）、同应用统一去重、3 模式 JSON 导出与 Cockpit 导入、Keep-Alive TLS 复用（`direct-http`）、Cockpit 6 款工具额度解析对齐、挂钟自适应自动刷新、`afterPack` Electron Fuses 二进制加固（`apply-fuses`）、隔离 Chrome/Edge App 模式容器（原生 Google 登录）、OS 原生安全存储、2FA TOTP 与 AI 用量系统**，并保留 `127.0.0.1:17899` 基础代理联通；同时**已精确剥离「强代理 TUN（`strong_tun`）、Windows UAC 提权（`tun-privilege`）、双进程零停机中继（`loopback-relay`）以及环境指纹加强与防风控控件/模块（`anti-detect-fingerprint` / CDP 指纹注入 / 时区与字体掩码 / 环境指纹自检）」**。完整官方版请前往官网下载：**[https://dingtu.noyapi.cn/download](https://dingtu.noyapi.cn/download)**。
+> **开源学习交流版说明**：桌面端 `v0.2.6` 完整保留了定途 2.0 工作台的 **多账号无缝切换、应用多开（含 `agent.ensure` 幂等复用、`PROFILE_ALIAS_CONFLICT` 校验、浮动实时配额小卡片 `floating-card` 与应用启动路径自定义 `app-launch-paths`）、17 款 AI Agent 注册表、Codex 独立账密与用量统计解耦、Windows MSIX 启动助手（`msix-launch-helper`）、实时剩余流量视图、站内消息中心与工单评价闭环、单进程原地无感续约、宿主机网络拓扑探测与休眠唤醒重连、失效节点快速自愈与 45s 隧道心跳、Antigravity Verify 双层验证闭环与浮动发送胶囊（`app-composer-capsule`）、同应用统一去重、3 模式 JSON 导出与 Cockpit 导入、Keep-Alive TLS 复用（`direct-http`）、Cockpit 6 款工具额度解析对齐、挂钟自适应自动刷新、`afterPack` Electron Fuses 二进制加固（`apply-fuses`）、隔离 Chrome/Edge App 模式容器（原生 Google 登录）、OS 原生安全存储、2FA TOTP 与 AI 用量系统**，并保留 `127.0.0.1:17899` 基础代理联通；同时**已精确剥离「强代理 TUN（`strong_tun`）、Windows UAC 提权（`tun-privilege`）、双进程零停机中继（`loopback-relay`）以及环境指纹加强与防风控控件/模块（`anti-detect-fingerprint` / CDP 指纹注入 / 时区与字体掩码 / 环境指纹自检）」**。完整官方版请前往官网下载：**[https://dingtu.noyapi.cn/download](https://dingtu.noyapi.cn/download)**。
 
 ---
 
@@ -29,11 +29,11 @@
 <table>
   <tr>
     <td align="center" width="50%">
-      <img src="../docs/screenshots/desktop-overview.png" alt="定途桌面端 v0.2.5 基础代理接入总览与通道连接界面" width="100%" /><br/>
+      <img src="../docs/screenshots/desktop-overview.png" alt="定途桌面端 v0.2.6 基础代理接入总览与通道连接界面" width="100%" /><br/>
       <sub><b>接入总览：多账号 5h / Weekly 配额与基础代理联通状态</b></sub>
     </td>
     <td align="center" width="50%">
-      <img src="../docs/screenshots/desktop-17-ai-plaza.png" alt="定途桌面端 v0.2.5 应用广场全收录 17 款 AI 工具" width="100%" /><br/>
+      <img src="../docs/screenshots/desktop-17-ai-plaza.png" alt="定途桌面端 v0.2.6 应用广场全收录 17 款 AI 工具" width="100%" /><br/>
       <sub><b>应用广场：17 款 AI 工作台统一接入 · 多账号切换 · 应用多开</b></sub>
     </td>
   </tr>
@@ -131,7 +131,7 @@ flowchart LR
   <sub><b>完整版环境加强UI示意图：GitHub 开源版（及 Releases 开源便携版）已移除图中「强代理 TUN」「环境指纹与出口自检」控件，完整体验请赴 <a href="https://dingtu.noyapi.cn/download">官网下载</a></b></sub>
 </p>
 
-> 如需直接体验本开源版，可在 [GitHub Releases (`desktop-v0.2.5`)](https://github.com/guowei-3399/dingtu-client/releases/tag/desktop-v0.2.5) 获取由开源剥离源码编译的 Windows 便携版 `.exe`（附 `.sha256`）。
+> 如需直接体验本开源版，可在 [GitHub Releases (`desktop-v0.2.6`)](https://github.com/guowei-3399/dingtu-client/releases/tag/desktop-v0.2.6) 获取由开源剥离源码编译的 Windows 便携版 `.exe`（附 `.sha256`）。
 
 ---
 
@@ -144,7 +144,7 @@ cd desktop
 node electron/sync-renderer.cjs
 node electron/production-trust.mjs
 
-# 运行全部 423 项单元测试（根套件 65 + Electron 主进程 345 + 原生存储 13）
+# 运行全部 465 项单元测试（根套件 66 + Electron 主进程 386 + 原生存储 13）
 node --test --test-concurrency=2 *.test.mjs
 node --test --test-concurrency=2 electron/*.test.mjs
 node --test --test-concurrency=1 native/*.test.mjs

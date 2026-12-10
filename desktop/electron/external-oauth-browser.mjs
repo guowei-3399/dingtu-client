@@ -6,6 +6,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { isTunnelEnvironmentMode } from './environment-mode.mjs';
 import { isAllowedAuthNavigation } from './oauth-browser-window.mjs';
+import { isDingtuProxyEnvValue } from './safe-environment.mjs';
 
 const execFileAsync = promisify(defaultExecFile);
 const fail = (code, message) => Object.assign(new Error(message), { code });
@@ -24,7 +25,18 @@ export const STRIP_PROXY_ENV_KEYS = Object.freeze([
   'all_proxy',
   'NO_PROXY',
   'no_proxy',
+  'WS_PROXY',
+  'WSS_PROXY',
   'NODE_USE_ENV_PROXY',
+]);
+
+const FULL_STRIP_PROXY_KEY_SET = new Set(STRIP_PROXY_ENV_KEYS.map(key => key.toLowerCase()));
+const URL_PROXY_KEY_SET = new Set([
+  'http_proxy',
+  'https_proxy',
+  'all_proxy',
+  'ws_proxy',
+  'wss_proxy',
 ]);
 
 function extractSafeAuditHostname(rawUrl) {
@@ -36,11 +48,22 @@ function extractSafeAuditHostname(rawUrl) {
   }
 }
 
-function buildSanitizedBrowserEnv(baseEnv) {
+function buildSanitizedBrowserEnv(baseEnv, { proxied = false } = {}) {
   const env = { ...(baseEnv || {}) };
   delete env.ELECTRON_RUN_AS_NODE;
-  for (const key of STRIP_PROXY_ENV_KEYS) {
-    delete env[key];
+  if (proxied) {
+    for (const key of Object.keys(env)) {
+      if (FULL_STRIP_PROXY_KEY_SET.has(key.toLowerCase())) {
+        delete env[key];
+      }
+    }
+  } else {
+    for (const [key, value] of Object.entries(env)) {
+      if (!URL_PROXY_KEY_SET.has(key.toLowerCase())) continue;
+      if (typeof value === 'string' && isDingtuProxyEnvValue(value)) {
+        delete env[key];
+      }
+    }
   }
   return env;
 }
@@ -161,7 +184,6 @@ export function buildExternalOAuthLaunchSpec({
   userDataDir,
   environmentMode = 'safe_tunnel',
   proxyReady = false,
-  exitGeo = null,
   baseEnv = process.env,
 } = {}) {
   if (!isAllowedAuthNavigation(url, [])) {
@@ -197,7 +219,7 @@ export function buildExternalOAuthLaunchSpec({
 
   args.push(url.trim());
 
-  const env = buildSanitizedBrowserEnv(baseEnv);
+  const env = buildSanitizedBrowserEnv(baseEnv, { proxied });
 
   return Object.freeze({
     args: Object.freeze(args),
@@ -217,7 +239,6 @@ export function buildIsolatedChromeAppLaunchSpec({
   userDataDir,
   environmentMode = 'safe_tunnel',
   proxyReady = false,
-  exitGeo = null,
   baseEnv = process.env,
 } = {}) {
   if (!isAllowedAuthNavigation(url, [])) {
@@ -250,7 +271,7 @@ export function buildIsolatedChromeAppLaunchSpec({
     );
   }
 
-  const env = buildSanitizedBrowserEnv(baseEnv);
+  const env = buildSanitizedBrowserEnv(baseEnv, { proxied });
 
   return Object.freeze({
     args: Object.freeze(args),
@@ -417,7 +438,6 @@ async function defaultGracefulTerminateProcess(pid, {
 export function createExternalOAuthBrowser({
   environmentModeProvider = () => 'safe_tunnel',
   proxyReadyProvider = () => false,
-  exitGeoProvider = () => null,
   systemProxyConflictProvider = () => false,
   onAudit = null,
   openExternalFallback = null,
@@ -440,6 +460,13 @@ export function createExternalOAuthBrowser({
 } = {}) {
   const activeSessions = new Set();
   const activeByDir = new Map();
+  let closeEpoch = 0;
+
+  const assertOpenEpoch = expectedEpoch => {
+    if (expectedEpoch !== closeEpoch) {
+      throw fail('AUTHORIZATION_CANCELLED', '外部授权窗口已随网络环境切换关闭。');
+    }
+  };
 
   const emitAudit = payload => {
     if (typeof onAudit !== 'function') return;
@@ -517,6 +544,7 @@ export function createExternalOAuthBrowser({
     proxyReady,
     onClosed,
     observeHandoffMs,
+    expectedCloseEpoch = closeEpoch,
   }) {
     let launchSpec;
     try {
@@ -525,9 +553,6 @@ export function createExternalOAuthBrowser({
         userDataDir,
         environmentMode,
         proxyReady,
-        exitGeo: (() => {
-          try { return exitGeoProvider(); } catch { return null; }
-        })(),
         baseEnv: env,
       });
     } catch (error) {
@@ -535,6 +560,13 @@ export function createExternalOAuthBrowser({
         await removeTempDirWithRetry(fs, userDataDir, { attempts: 2, retryDelayMs: cleanupRetryDelayMs });
       }
       throw error;
+    }
+
+    if (expectedCloseEpoch !== closeEpoch) {
+      if (!isPersistent) {
+        await removeTempDirWithRetry(fs, userDataDir, { attempts: 2, retryDelayMs: cleanupRetryDelayMs });
+      }
+      throw fail('AUTHORIZATION_CANCELLED', '外部授权窗口已随网络环境切换关闭。');
     }
 
     let child;
@@ -550,6 +582,14 @@ export function createExternalOAuthBrowser({
         await removeTempDirWithRetry(fs, userDataDir, { attempts: 2, retryDelayMs: cleanupRetryDelayMs });
       }
       throw fail('AUTH_BROWSER_OPEN_FAILED', '无法启动外部隔离授权浏览器，请确认本机已安装 Chrome 或 Edge 后重试。');
+    }
+
+    if (expectedCloseEpoch !== closeEpoch) {
+      try { child?.kill?.(); } catch {}
+      if (!isPersistent) {
+        await removeTempDirWithRetry(fs, userDataDir, { attempts: 2, retryDelayMs: cleanupRetryDelayMs });
+      }
+      throw fail('AUTHORIZATION_CANCELLED', '外部授权窗口已随网络环境切换关闭。');
     }
 
     const dirKey = normalizeDirKey(userDataDir, platform);
@@ -663,6 +703,11 @@ export function createExternalOAuthBrowser({
       });
     }
 
+    if (expectedCloseEpoch !== closeEpoch) {
+      await Promise.resolve(close({ force: true })).catch(() => {});
+      throw fail('AUTHORIZATION_CANCELLED', '外部授权窗口已随网络环境切换关闭。');
+    }
+
     // If a handoff launch did not exit (meaning the previous browser had closed right before spawn),
     // promote this surviving process to be the authoritative owner of the persistent directory.
     if (isHandoffLaunch && !exited && !closedByCaller) {
@@ -676,6 +721,10 @@ export function createExternalOAuthBrowser({
           proxied: launchSpec.proxied,
           proxyServer,
         });
+        if (expectedCloseEpoch !== closeEpoch) {
+          await Promise.resolve(close({ force: true })).catch(() => {});
+          throw fail('AUTHORIZATION_CANCELLED', '外部授权窗口已随网络环境切换关闭。');
+        }
       }
     }
 
@@ -701,6 +750,7 @@ export function createExternalOAuthBrowser({
     persistentUserDataDir = null,
     allowSystemFallback = false,
   } = {}) {
+    const startedEpoch = closeEpoch;
     const environmentMode = environmentModeProvider() || 'safe_tunnel';
     const proxyReady = proxyReadyProvider() === true;
     const requiresTunnel = isTunnelEnvironmentMode(environmentMode);
@@ -843,6 +893,7 @@ export function createExternalOAuthBrowser({
       // issue clean single-instance handoff into the persistent profile (no blank temp fallback).
       if (managedMatchesProxy) {
         await fs.mkdir(candidateDir, { recursive: true });
+        assertOpenEpoch(startedEpoch);
         const observeMs = Number.isFinite(handoffProbeMs) && handoffProbeMs > 0
           ? Math.min(350, Math.max(50, Math.round(handoffProbeMs)))
           : 250;
@@ -856,7 +907,9 @@ export function createExternalOAuthBrowser({
           proxyReady,
           onClosed,
           observeHandoffMs: observeMs,
+          expectedCloseEpoch: startedEpoch,
         });
+        assertOpenEpoch(startedEpoch);
         const didHandOff = Boolean(handedLaunch.exited);
         const ownerClose = didHandOff
           ? (managedOwner.session
@@ -900,8 +953,10 @@ export function createExternalOAuthBrowser({
         } else if (oldPid) {
           await terminateManagedProcess(oldPid, { force: false });
         }
+        assertOpenEpoch(startedEpoch);
         const unlocked = await waitForProfileUnlock(candidateDir, oldPid);
         await removeManagedSessionMeta(fs, candidateDir, oldPid);
+        assertOpenEpoch(startedEpoch);
         if (!unlocked) {
           useIsolatedFallback = true;
         }
@@ -910,6 +965,7 @@ export function createExternalOAuthBrowser({
         if (await checkProfileLock(candidateDir)) {
           useIsolatedFallback = true;
         }
+        assertOpenEpoch(startedEpoch);
       }
 
       let isPersistent = !useIsolatedFallback;
@@ -922,6 +978,7 @@ export function createExternalOAuthBrowser({
         userDataDir = candidateDir;
         await fs.mkdir(userDataDir, { recursive: true });
       }
+      assertOpenEpoch(startedEpoch);
 
       const observeMs = isPersistent && Number.isFinite(handoffProbeMs) && handoffProbeMs > 0
         ? Math.min(1000, Math.max(0, Math.round(handoffProbeMs)))
@@ -937,6 +994,7 @@ export function createExternalOAuthBrowser({
         proxyReady,
         onClosed,
         observeHandoffMs: observeMs,
+        expectedCloseEpoch: startedEpoch,
       });
 
       // If an untracked foreign process silently absorbed the URL without holding a lock file,
@@ -945,6 +1003,7 @@ export function createExternalOAuthBrowser({
         handoffDetected = true;
         isolatedFallback = true;
         const isoDir = await fs.mkdtemp(path.join(baseTemp, 'dingtu-oauth-iso-'));
+        assertOpenEpoch(startedEpoch);
         const retry = await spawnIsolatedBrowserInstance({
           detected,
           url,
@@ -955,6 +1014,7 @@ export function createExternalOAuthBrowser({
           proxyReady,
           onClosed,
           observeHandoffMs: 0,
+          expectedCloseEpoch: startedEpoch,
         });
         emitAudit({
           browser: detected.browser,
@@ -1009,6 +1069,7 @@ export function createExternalOAuthBrowser({
     }
 
     const userDataDir = await fs.mkdtemp(path.join(baseTemp, 'dingtu-oauth-'));
+    assertOpenEpoch(startedEpoch);
     const launched = await spawnIsolatedBrowserInstance({
       detected,
       url,
@@ -1019,6 +1080,7 @@ export function createExternalOAuthBrowser({
       proxyReady,
       onClosed,
       observeHandoffMs: 0,
+      expectedCloseEpoch: startedEpoch,
     });
     emitAudit({
       browser: detected.browser,
@@ -1046,7 +1108,21 @@ export function createExternalOAuthBrowser({
     };
   }
 
+  async function closeAll({ force = false } = {}) {
+    closeEpoch += 1;
+    const sessions = [...activeSessions];
+    if (!sessions.length) return;
+    await Promise.allSettled(sessions.map(sessionRecord => Promise.resolve().then(() => sessionRecord.close({ force }))));
+    for (const sessionRecord of sessions) {
+      activeSessions.delete(sessionRecord);
+      if (activeByDir.get(sessionRecord.dirKey) === sessionRecord) {
+        activeByDir.delete(sessionRecord.dirKey);
+      }
+    }
+  }
+
   function dispose() {
+    closeEpoch += 1;
     for (const sessionRecord of [...activeSessions]) {
       try { sessionRecord.close({ force: true }); } catch {}
     }
@@ -1056,6 +1132,7 @@ export function createExternalOAuthBrowser({
 
   return Object.freeze({
     openOAuthWindow,
+    closeAll,
     dispose,
     activeCount: () => activeSessions.size,
   });

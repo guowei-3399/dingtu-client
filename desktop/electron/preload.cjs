@@ -73,6 +73,14 @@ contextBridge.exposeInMainWorld('NoyaDesktop', Object.freeze({
           if (typeof payload.details.replacedByDeviceName === 'string' && payload.details.replacedByDeviceName.length <= 120) {
             clean.replacedByDeviceName = payload.details.replacedByDeviceName;
           }
+          if (typeof payload.details.subscriptionReason === 'string' && ['unsubscribed', 'subscription_expired', 'account_suspended'].includes(payload.details.subscriptionReason)) {
+            clean.subscriptionReason = payload.details.subscriptionReason;
+          }
+          if (payload.details.expiresAt === null && clean.subscriptionReason) {
+            clean.expiresAt = null;
+          } else if (typeof payload.details.expiresAt === 'string' && payload.details.expiresAt.length <= 64) {
+            clean.expiresAt = payload.details.expiresAt;
+          }
           if (Object.keys(clean).length) details = clean;
         }
         listener(details ? { code, details } : { code });
@@ -102,15 +110,20 @@ contextBridge.exposeInMainWorld('NoyaDesktop', Object.freeze({
     };
   } }),
   agent: Object.freeze({ invoke(operation, args = {}) {
-    if (typeof operation !== 'string' || !/^agent\.(?:adapters|list|inspect|create|ensure|start|stop|remove|closeApp|isRunning)$/.test(operation)
+    if (typeof operation !== 'string' || !/^agent\.(?:adapters|list|inspect|create|ensure|start|stop|remove|closeApp|isRunning|pathsList|pathPick|pathSet|pathClear)$/.test(operation)
       || !args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Invalid Noya desktop agent operation');
     // Keep the operation selected by the trusted bridge. Renderer data may only
     // fill the allow-listed fields validated again in the main process.
     return ipcRenderer.invoke('noya:desktop', { ...args, operation });
   } }),
+  floatingCard: Object.freeze({ invoke(operation, args = {}) {
+    if (typeof operation !== 'string' || !/^floatingCard\.(?:status|toggle|refresh|focusMain)$/.test(operation)
+      || !args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Invalid Noya desktop floatingCard operation');
+    return ipcRenderer.invoke('noya:desktop', { ...args, operation });
+  } }),
   accounts: Object.freeze({
     invoke(operation, args = {}) {
-      if (typeof operation !== 'string' || !/^accounts\.(?:list|importLocal|add|switch|refreshQuota|openVerification|completeVerification|remove|detectAll|oauthStart|oauthStatus|oauthCopyUrl|oauthCaptureNow|oauthFocusWindow|oauthSubmitCallback|oauthCancel|importToken|importJson|exportJson|updateMeta|batchRemove|groupsList|groupsSave|groupsRemove|groupsAssign|usageScan|usageSetDir|wakeupList|wakeupSave|wakeupToggle|wakeupRemove|wakeupRunNow|settingsGet|settingsUpdate|totpCompute|totpList|totpSave|totpRemove|totpImport|totpExport|totpMigrationPayload)$/.test(operation)
+      if (typeof operation !== 'string' || !/^accounts\.(?:list|importLocal|add|switch|refreshQuota|openVerification|completeVerification|remove|recycleList|recycleRestore|recyclePurge|detectAll|oauthStart|oauthStatus|oauthCopyUrl|oauthCaptureNow|oauthFocusWindow|oauthSubmitCallback|oauthCancel|importToken|importJson|exportJson|updateMeta|batchRemove|groupsList|groupsSave|groupsRemove|groupsAssign|usageScan|usageSetDir|wakeupList|wakeupSave|wakeupToggle|wakeupRemove|wakeupRunNow|settingsGet|settingsUpdate|totpCompute|totpList|totpSave|totpRemove|totpImport|totpExport|totpMigrationPayload)$/.test(operation)
         || !args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Invalid Noya desktop accounts operation');
       return ipcRenderer.invoke('noya:desktop', { ...args, operation });
     },
@@ -152,7 +165,7 @@ contextBridge.exposeInMainWorld('NoyaDesktop', Object.freeze({
   } }),
   portal: Object.freeze({
     open(target) {
-      if (typeof target !== 'string' || !['recharge', 'pricing', 'console'].includes(target)) {
+      if (typeof target !== 'string' || !['recharge', 'pricing', 'console', 'register', 'renew', 'topup'].includes(target)) {
         throw new Error('Invalid Noya desktop portal target');
       }
       return ipcRenderer.invoke('noya:desktop', { operation: 'portal.open', target });

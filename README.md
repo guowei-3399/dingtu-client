@@ -2,13 +2,14 @@
 
 <img src="desktop/assets/branding/dingtu-round-transparent.png" alt="定途 Dingtu Logo" width="112" />
 
-# 定途 Dingtu — 双端客户端（开源学习交流版）
+# 定途 Dingtu — 多端客户端（开源学习交流版）
 
-<img src="desktop/assets/launch-slogan-v1.png" alt="定途智联 · 桌面与移动端 AI 工作台" width="560" />
+<img src="desktop/assets/launch-slogan-v1.png" alt="定途智联 · 桌面、移动与服务器 AI 工作台" width="560" />
 
 <p>
-  <img src="https://img.shields.io/badge/Desktop-v0.2.5-2563EB?style=for-the-badge&logo=electron&logoColor=white" alt="Desktop v0.2.5" />
+  <img src="https://img.shields.io/badge/Desktop-v0.2.6-2563EB?style=for-the-badge&logo=electron&logoColor=white" alt="Desktop v0.2.6" />
   <img src="https://img.shields.io/badge/Android-v0.1.0-16A34A?style=for-the-badge&logo=android&logoColor=white" alt="Android v0.1.0" />
+  <img src="https://img.shields.io/badge/Linux%20CLI-v0.1.0-0EA5E9?style=for-the-badge&logo=linux&logoColor=white" alt="Linux CLI v0.1.0" />
   <img src="https://img.shields.io/badge/AI%20Agents-17%20Supported-9333EA?style=for-the-badge" alt="17 AI Agents Supported" />
   <img src="https://img.shields.io/badge/sing--box-v1.14.2-0F172A?style=for-the-badge" alt="sing-box 1.14.2" />
   <img src="https://img.shields.io/badge/License-MIT-F59E0B?style=for-the-badge" alt="MIT License" />
@@ -26,6 +27,7 @@
   <a href="#关于提权与环境指纹--防风控控件与模块的开源剥离说明">剥离边界说明</a> ·
   <a href="./desktop/README.md">桌面端文档</a> ·
   <a href="./android/README.md">Android 端文档</a> ·
+  <a href="./linux-cli/README.md">Linux CLI 文档</a> ·
   <a href="https://docs.dingtu.noyapi.cn">使用指南与攻略</a> ·
   <a href="https://github.com/guowei-3399/dingtu-client/releases">开源版安装包 (Releases)</a> ·
   <a href="https://dingtu.noyapi.cn/download"><strong>官网下载完整版</strong></a>
@@ -38,8 +40,8 @@
 > [!IMPORTANT]
 > **开源学习交流版声明（请先阅读）：**
 >
-> 1. 本仓库发布的 **桌面端 `v0.2.5`** 与 **Android 端 `v0.1.0`** 为 **开源学习交流版**。在完整保留 **定途 2.0 多账号无缝切换、应用多开、17 款 AI Agent 注册表与多实例工作台、实时剩余流量视图、站内消息与工单评价闭环、隔离 Chrome/Edge App 模式容器引擎、PKCE 授权登录、Ed25519 验签及基础联通链路（桌面 `127.0.0.1:17899` / Android 基础 `VpnService`）** 的前提下：
-> 2. 为遵守开源边界，本版本 **已严格剥离所有「强代理 TUN、系统提权与环境指纹 / 防风控控件与模块」**——包括 Windows `strong_tun`（`dingtu-tun0`）虚拟网卡与 UAC 管理员提权模块（`tun-privilege`）、双进程零停机平滑热中继（`loopback-relay`）、CDP 0ms 硬件指纹与 Client Hints/字体注入引擎（`anti-detect-fingerprint`）、时区/语言/WebRTC/DNS 防泄露强制锁、`browser.fingerprintCheck`「环境指纹自检」弹窗与 UI 控件，以及 Android 端 `strict_route`、QUIC 拒绝规则与时区/DoH 深度泄露审计模块。
+> 1. 本仓库发布的 **桌面端 `v0.2.6`**、**Android 端 `v0.1.0`** 与 **Linux 服务器 CLI `v0.1.0`** 为 **开源学习交流版**。在完整保留 **定途 2.0 多账号无缝切换、应用多开、浮动实时配额小卡片（`floating-card`）、17 款 AI Agent 注册表与多实例工作台、实时剩余流量视图、站内消息与工单评价闭环、隔离 Chrome/Edge App 模式容器引擎、PKCE / RFC 8628 设备码登录、Ed25519 验签、Linux 无头 `rotate` / `topup` / `renew` 及基础联通链路（桌面 / Linux `127.0.0.1:17899` / Android 基础 `VpnService`）** 的前提下：
+> 2. 为遵守开源边界，本版本 **已严格剥离所有「强代理 TUN、系统提权与环境指纹 / 防风控控件与模块」**——包括 Windows `strong_tun`（`dingtu-tun0`）虚拟网卡与 UAC 管理员提权模块（`tun-privilege`）、双进程零停机平滑热中继（`loopback-relay`）、CDP 0ms 硬件指纹与 Client Hints/字体注入引擎（`anti-detect-fingerprint`）、时区/语言/WebRTC/DNS 防泄露强制锁、`browser.fingerprintCheck`「环境指纹自检」弹窗与 UI 控件，Android 端 `strict_route`、QUIC 拒绝规则与时区/DoH 深度泄露审计模块，以及 Linux CLI 端 `strong_tun`（`dingtu-tun0` / `CAP_NET_ADMIN`）与 `--tz-sync` 模块。
 > 3. **如需开箱使用上述提权强代理、全维环境指纹加强与防风控全功能，请前往官网下载正式完整发行版：[https://dingtu.noyapi.cn/download](https://dingtu.noyapi.cn/download)**。
 
 ---
@@ -49,12 +51,12 @@
 <table>
   <tr>
     <td align="center" width="40%">
-      <img src="docs/screenshots/desktop-overview.png" alt="定途桌面端 v0.2.5 接入总览与通道连接界面" width="100%" /><br/>
-      <sub><b>桌面端 v0.2.5 · 基础代理连接与接入总览</b></sub>
+      <img src="docs/screenshots/desktop-overview.png" alt="定途桌面端 v0.2.6 接入总览与通道连接界面" width="100%" /><br/>
+      <sub><b>桌面端 v0.2.6 · 基础代理连接与接入总览</b></sub>
     </td>
     <td align="center" width="40%">
-      <img src="docs/screenshots/desktop-17-ai-plaza.png" alt="定途桌面端 v0.2.5 17 款 AI 工作台、多账号与多开广场" width="100%" /><br/>
-      <sub><b>桌面端 v0.2.5 · 17 款 AI 工作台、多账号与多开面板</b></sub>
+      <img src="docs/screenshots/desktop-17-ai-plaza.png" alt="定途桌面端 v0.2.6 17 款 AI 工作台、多账号与多开广场" width="100%" /><br/>
+      <sub><b>桌面端 v0.2.6 · 17 款 AI 工作台、多账号与多开面板</b></sub>
     </td>
     <td align="center" width="20%">
       <img src="docs/screenshots/android-phone-connect-dark.png" alt="定途 Android v0.1.0 竖屏连接与按应用分流界面" width="140" /><br/>
@@ -197,6 +199,7 @@
 | --- | --- | --- | --- |
 | **桌面端 (`desktop/`)** | • `electron/tun-privilege.mjs`（Windows UAC 管理员提权探测与提权重启）<br>• `electron/loopback-relay.mjs`（双进程 TUN 零停机 TCP 中继）<br>• `electron/anti-detect-fingerprint.mjs`（CDP 0ms 硬件指纹 / Client Hints / CJK 字体掩码）<br>• `strong_tun`、`dingtu-tun0` 模式开关与 UAC 提权提示弹窗<br>• `--host-resolver-rules`、WebRTC `disable_non_proxied_udp`、`TZ`/`--lang` 覆写<br>• `browser.fingerprintCheck` IPC 与界面「环境指纹自检」控件 | 收敛为两态网络模式：**基础代理（`safe_tunnel`，固定 `127.0.0.1:17899` HTTP/SOCKS5）** 与 **自有网络（`own_network`）**；保留多实例 `persist:` / `--user-data-dir` / CLI 目录隔离、Clean Chrome UA 与本机端口扫描防护 | 前往官网下载完整版：<br>[dingtu.noyapi.cn/download](https://dingtu.noyapi.cn/download) |
 | **Android 端 (`android/`)** | • `AndroidLibboxConfigBuilder` 中的 `strict_route: true` 严格防泄露路由锁<br>• `route.rules` 中的 `quic` 协议强制 `reject` 规则<br>• `ExitSelfCheckService` 中的系统时区/语言一致性风控风险比对（`TimezoneAlignmentState`）与深度 DoH 延时防泄露审计卡片 | 保留 `gvisor` TUN 基础入站、`vless` `noya-device` 单出口（零 `direct`）、`sniff` + `hijack-dns` 基础规则、`BasicConnectivityCheckService` 基础外网可达性检测，以及主页显式「开源学习交流版」提示卡片 | 前往官网下载完整版：<br>[dingtu.noyapi.cn/download](https://dingtu.noyapi.cn/download) |
+| **Linux CLI 端 (`linux-cli/`)** | • `internal/tun` 内核级透明 TUN 引擎与防 SSH 失联路由锁（`dingtu-tun0` / `CAP_NET_ADMIN`）<br>• `internal/proxy/relay.go` 双进程无感热切中继<br>• `--tz-sync` 出口时区/语言注入与内置 Google OAuth 凭据字面量 | 保留纯 Go 静态单二进制（`CGO_ENABLED=0`）、RFC 8628 设备码登录、`systemd-creds`/AES-GCM 存储、单进程 `safe_tunnel`（`127.0.0.1:17899`）、`agy`/`rotate` 多账号加密轮换与 `topup`/`renew` 终端二维码 | 前往官网下载完整版：<br>[dingtu.noyapi.cn/download](https://dingtu.noyapi.cn/download) |
 
 ---
 
@@ -211,6 +214,7 @@
 | **Windows UAC 提权与 `dingtu-tun0` 守护** | **已剥离**（免管理员权限直接学习与运行） | **完整内置**（含 `loopback-relay` 零停机热续租） |
 | **CDP 环境指纹加强与时区/DNS/WebRTC 防护** | **已剥离**（仅保留基础代理连接） | **完整内置**（含一键「环境指纹自检」全绿校验） |
 | **Android `VpnService` + `libbox.aar`** | 基础按应用 / 全局 TUN 联通 + 基础探测 | 完整 `strict_route` + QUIC 阻断 + 时区/DoH 自检 |
+| **Linux 无头 CLI (`linux-cli/`)** | 纯 Go 单进程 `safe_tunnel` (`127.0.0.1:17899`) + `rotate`/`topup` | 新增内核按进程/用户透明 `strong_tun` + 无感热中继 |
 
 ---
 
@@ -220,7 +224,7 @@
 
 ```mermaid
 flowchart LR
-    subgraph Desktop["桌面端 Desktop v0.2.5 (Electron)"]
+    subgraph Desktop["桌面端 Desktop v0.2.6 (Electron)"]
         DUI["工作台 UI<br/>(多账号 / 17 AI 应用 / 多开)"]
         DIPC["受限 IPC 网关<br/>(desktop-ipc)"]
         DPXY["配置验签与租约<br/>(Ed25519 + 10m 续期)"]
@@ -281,7 +285,7 @@ dingtu-client/
 ├── README.md                                  # 仓库总览：能力全景、17 AI 矩阵、剥离说明、Mermaid 架构图
 ├── LICENSE                                    # MIT License
 ├── .gitignore                                 # 屏蔽本地缓存、node_modules、Gradle 构建产物与签名密钥
-├── desktop/                                   # 桌面端开源学习交流版 (v0.2.5)
+├── desktop/                                   # 桌面端开源学习交流版 (v0.2.6)
 │   ├── README.md                              # 桌面端工作台、多账号/多开及剥离细节说明
 │   ├── app.js / index.html / styles.css       # 定途 2.0 渲染器工作台
 │   ├── assistant-catalog.js                   # 17 款 AI Agent 与容器注册表契约
@@ -295,6 +299,11 @@ dingtu-client/
 │   │   └── *.test.mjs                         # Electron 主进程与策略单元测试
 │   ├── native/                                # OS 原生凭据存储适配 (WinCred / Keychain / SecretService)
 │   └── runtime/sing-box/win32-x64/sing-box.exe# 随仓附带 sing-box v1.14.2 Windows 运行时
+├── linux-cli/                                 # Linux 服务器无头 CLI 开源学习交流版 (v0.1.0, Go 1.24+)
+│   ├── README.md                              # Linux CLI 快速开始与 safe_tunnel 用法
+│   ├── cmd/dingtu/                            # CLI 入口（login/up/down/status/check/run/agy/rotate/topup/renew）
+│   ├── deploy/                                # systemd 服务单元（无 CAP_NET_ADMIN）与 sidecar 配置
+│   └── internal/                              # agy/vault, auth, billing, control, crypto, daemon, policy, proxy, store, trust
 └── android/                                   # Android 原生开源学习交流版 (v0.1.0)
     ├── README.md                              # Android 端构建、按应用分流与剥离细节说明
     ├── build.gradle.kts / settings.gradle.kts # Gradle 构建配置 (Kotlin + Compose)
@@ -328,8 +337,9 @@ dingtu-client/
 
 如不自行源码编译，可直接在 [GitHub Releases](https://github.com/guowei-3399/dingtu-client/releases) 下载**基于本开源剥离分支重新构建**的试运行安装包（附带 `.sha256` 校验文件）：
 
-- **桌面端开源版 (`desktop-v0.2.5`)**：Windows x64 便携可执行文件（已剥离提权/强代理 TUN/指纹模块，并已启用 `afterPack` Electron Fuses 二进制加固；同步集成 Win/macOS CLI 启动与 Codex 用量防重复统计修复、Antigravity Verify 双层验证闭环与浮动发送胶囊、同应用统一去重、3 模式 JSON 导出与 Cockpit 导入、Keep-Alive TLS 复用、Cockpit 6 款工具额度对齐、挂钟自适应自动刷新与宿主机网络拓扑/休眠重连恢复）
+- **桌面端开源版 (`desktop-v0.2.6`)**：Windows x64 便携可执行文件（已剥离提权/强代理 TUN/指纹模块，并已启用 `afterPack` Electron Fuses 二进制加固；同步集成浮动配额小卡片 `floating-card`、自定义应用启动路径 `app-launch-paths`、Codex 身份/用量统计彻底解耦、Windows MSIX 启动助手、`oauth-browser-window` 会话生命周期加固与 Antigravity Verify / 3 模式 JSON 导出）
 - **Android 端开源版 (`android-v0.1.0`)**：Android 安装包 `.apk`（已剥离 `strict_route`/QUIC 拒绝/时区与 DoH 自检）
+- **Linux 服务器 CLI 开源版 (`linux-cli-v0.1.0`)**：纯 Go 零依赖静态单二进制压缩包 `.tar.gz`（`linux/amd64` + `linux/arm64`，已剥离 `strong_tun` / `loopback-relay` / `--tz-sync`）
 
 > 若需要包含 **UAC 提权 `dingtu-tun0` 强代理与环境指纹防风控加强** 的正式生产客户端，请前往官网下载：**[https://dingtu.noyapi.cn/download](https://dingtu.noyapi.cn/download)**
 
@@ -341,7 +351,7 @@ cd desktop
 node electron/sync-renderer.cjs
 node electron/production-trust.mjs
 
-# 2. 运行全部单元测试（共 423 项用例）
+# 2. 运行全部单元测试（共 465 项用例）
 node --test --test-concurrency=2 *.test.mjs
 node --test --test-concurrency=2 electron/*.test.mjs
 node --test --test-concurrency=1 native/*.test.mjs
@@ -370,6 +380,19 @@ $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
 # 如需打包 Debug APK
 .\gradlew.bat assembleDebug --no-daemon
 ```
+
+### Linux 服务器 CLI (`linux-cli/`, Go 1.24+)
+
+```bash
+cd linux-cli
+go vet ./...
+go test -v ./...
+
+# 交叉编译静态单二进制 (amd64 / arm64)
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w -X main.version=0.1.0-oss" -o dingtu ./cmd/dingtu
+```
+
+> **第三方 OAuth 凭据说明**：使用 `dingtu agy` / `dingtu rotate` 换票功能前，请通过环境变量设置自备 Google OAuth Client：`DINGTU_AGY_OAUTH_CLIENT_ID` 与 `DINGTU_AGY_OAUTH_CLIENT_SECRET`。
 
 ---
 

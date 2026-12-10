@@ -1,6 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createControlClient, CLIENT_PATHS, ControlClientError, normalizeHeartbeatConfigRevision, normalizeTunnelStatus } from './control-client.mjs';
+import {
+  CLIENT_PATHS,
+  ControlClientError,
+  createControlClient,
+  getServerAlignedNow,
+  getServerClockOffsetMs,
+  normalizeHeartbeatConfigRevision,
+  normalizeTunnelStatus,
+  observeServerDateHeader,
+  resetServerClockOffset,
+} from './control-client.mjs';
 import { createPkceRequest } from './pkce.mjs';
 
 const token = 'device-token-1234567890';
@@ -609,4 +619,229 @@ test('v1.33/v1.34 control client parses structured 401 DEVICE_REVOKED details, n
   });
   await assert.rejects(legacyClient.getMe(), err =>
     err.status === 401 && err.code === 'DEVICE_REVOKED' && err.details === undefined);
+
+  // v1.46 §40 structured subscriptionReason & expiresAt details passthrough + non-generic copy
+  for (const [subReason, expAt, code, matchText] of [
+    ['unsubscribed', null, 'ACCOUNT_DISABLED', /尚未开通套餐/],
+    ['subscription_expired', '2026-11-30T12:00:00Z', 'SUBSCRIPTION_DISABLED', /已到期/],
+    ['account_suspended', '2026-12-31T00:00:00Z', 'ACCOUNT_DISABLED', /停用|受限/],
+  ]) {
+    const subClient = createControlClient({
+      baseUrl: 'https://control.example.test',
+      production: false,
+      tokenProvider: async () => token,
+      fetch: async () => response(403, {
+        error: {
+          code,
+          message: 'RAW_SERVER_TEXT',
+          request_id: `req_sub_${subReason}`,
+          details: {
+            subscriptionReason: subReason,
+            expiresAt: expAt,
+            internalNote: 'must_strip',
+          },
+        },
+      }),
+    });
+    await assert.rejects(subClient.createTunnelAuthorization(), err =>
+      err.status === 403
+      && err.code === code
+      && matchText.test(err.message)
+      && !err.message.includes('RAW_SERVER_TEXT')
+      && err.details?.subscriptionReason === subReason
+      && err.details?.expiresAt === (expAt ? new Date(expAt).toISOString() : null)
+      && err.details?.internalNote === undefined);
+  }
+});
+
+test('v1.51 §41.5 createTunnelAuthorization and heartbeat validate and transmit environmentMode strictly', async () => {
+  const token = 'nda_' + 'z'.repeat(40);
+  const authHandle = 'pah_' + Buffer.alloc(32, 0x42).toString('base64url');
+  const requests = [];
+  const client = createControlClient({
+    baseUrl: 'https://control.example.test',
+    production: false,
+    tokenProvider: async () => token,
+    fetch: async (url, init) => {
+      requests.push({
+        url,
+        method: init.method,
+        body: init.body ? JSON.parse(init.body) : null,
+      });
+      if (url.endsWith('/api/v1/client/tunnel/authorizations')) {
+        return response(201, { authorizationHandle: authHandle, expiresAt: '2026-12-02T12:00:00.000Z' });
+      }
+      if (url.endsWith('/api/v1/client/tunnel/heartbeat')) {
+        return { status: 204, ok: true, headers: new Headers(), json: async () => null };
+      }
+      throw new Error(`Unexpected path: ${url}`);
+    },
+  });
+
+  // 1. Default & safe_tunnel emit exact `{}` for 100% backwards compatibility
+  await client.createTunnelAuthorization();
+  await client.createTunnelAuthorization({ environmentMode: 'safe_tunnel' });
+
+  // Reject disallowed modes or any arbitrary extra keys before hitting fetch
+  for (const badArgs of [
+    { environmentMode: 'strong_tun' },
+    { environmentMode: 'own_network' },
+    { environmentMode: 'cf_worker' },
+    { environmentMode: 'safe_tunnel', egressRelayMode: 'cf_worker' },
+    { environmentMode: 'safe_tunnel', exitIp: '1.2.3.4' },
+    'safe_tunnel',
+  ]) {
+    await assert.rejects(client.createTunnelAuthorization(badArgs), { code: 'VALIDATION_ERROR' });
+  }
+
+  // 2. Heartbeat omits environmentMode when unspecified, includes when valid, rejects invalid values
+  await client.heartbeat({
+    deviceId: 'dev_01',
+    clientVersion: '0.2.6',
+    configRevision: 'cfg-rev-1',
+    localProxyState: 'running',
+  });
+  for (const mode of ['safe_tunnel', 'own_network']) {
+    await client.heartbeat({
+      deviceId: 'dev_01',
+      clientVersion: '0.2.6',
+      configRevision: 'cfg-rev-1',
+      localProxyState: 'running',
+      environmentMode: mode,
+    });
+  }
+  for (const badMode of ['strong_tun', 'tun', 'cf_worker', 'direct', 123]) {
+    await assert.rejects(client.heartbeat({
+      deviceId: 'dev_01',
+      clientVersion: '0.2.6',
+      configRevision: null,
+      localProxyState: 'running',
+      environmentMode: badMode,
+    }), { code: 'VALIDATION_ERROR' });
+  }
+
+  assert.equal(requests.length, 5);
+  assert.deepEqual(requests[0].body, {});
+  assert.deepEqual(requests[1].body, {});
+  assert.equal('environmentMode' in requests[2].body, false);
+  assert.equal(requests[3].body.environmentMode, 'safe_tunnel');
+  assert.equal(requests[4].body.environmentMode, 'own_network');
+});
+
+test('Track A A1: control-client calibrates serverClockOffsetMs from Date header midpoint and audits skew > 30s once', async () => {
+  resetServerClockOffset();
+  try {
+    let localNow = Date.parse('2026-12-02T12:00:00.000Z');
+    const skewEvents = [];
+    const onResponseEvents = [];
+    let currentHeaderDate = 'Wed, 02 Dec 2026 12:00:07 GMT'; // Server is +6870ms ahead of localNow+130ms midpoint
+
+    const client = createControlClient({
+      baseUrl: 'https://control.example.test',
+      production: false,
+      tokenProvider: async () => token,
+      now: () => localNow,
+      onResponse: info => onResponseEvents.push(info),
+      onClockSkew: info => skewEvents.push(info),
+      fetch: async () => {
+        const sendTime = localNow;
+        localNow += 260; // 260ms RTT -> midpoint = sendTime + 130
+        const hdrs = new Headers({ 'Content-Type': 'application/json', 'X-Request-Id': 'req_clk_1' });
+        if (currentHeaderDate) hdrs.set('Date', currentHeaderDate);
+        return {
+          status: 200,
+          ok: true,
+          headers: hdrs,
+          json: async () => ({ ok: true }),
+        };
+      },
+    });
+
+    await client.getTunnelStatus();
+    // Server Date is 12:00:07.000Z, midpoint is 12:00:00.130Z -> offset = +6870ms
+    assert.equal(getServerClockOffsetMs(), 6870);
+    assert.equal(getServerAlignedNow(() => localNow), localNow + 6870);
+    assert.equal(skewEvents.length, 0, 'offset <= 30_000ms must not emit clock_skew_detected');
+    assert.deepEqual(onResponseEvents[0], { path: '/api/v1/client/tunnel/status', method: 'GET', status: 200, requestId: 'req_clk_1' });
+
+    // Simulate >30s skew -> triggers once across multiple calls, resets when back within 30s
+    currentHeaderDate = new Date(localNow + 45_130).toUTCString();
+    await client.getTunnelStatus();
+    currentHeaderDate = new Date(localNow + 46_130).toUTCString();
+    await client.getTunnelStatus();
+    assert.equal(skewEvents.length, 1);
+    assert.ok(Math.abs(skewEvents[0].clock_skew_ms) > 30_000);
+
+    // Invalid Date must be ignored without corrupting offset
+    const beforeInvalid = getServerClockOffsetMs();
+    currentHeaderDate = 'not-a-valid-date';
+    await client.getTunnelStatus();
+    assert.equal(getServerClockOffsetMs(), beforeInvalid);
+
+    // Returning within threshold resets latch so another future spike can be audited once
+    currentHeaderDate = new Date(localNow + 1_130).toUTCString();
+    await client.getTunnelStatus();
+    assert.ok(Math.abs(getServerClockOffsetMs()) <= 30_000);
+    currentHeaderDate = new Date(localNow + 40_130).toUTCString();
+    await client.getTunnelStatus();
+    assert.equal(skewEvents.length, 2);
+  } finally {
+    resetServerClockOffset();
+  }
+});
+
+test('observeServerDateHeader rejects >30s RTT / backward clocks and enforces Android-aligned hysteresis', () => {
+  resetServerClockOffset();
+  try {
+    const t0 = Date.parse('2026-12-03T10:00:00.000Z');
+    // 1. Initial sample with 1s RTT sets offset cleanly (+5000ms); midpoint = t0 + 500, serverDateMs = t0 + 6000 -> wait: toUTCString rounds to seconds, so use even RTT = 2000ms -> midpoint = t0 + 1000, server = t0 + 6000 -> offset = +5000ms
+    const initial = observeServerDateHeader(new Date(t0 + 6_000).toUTCString(), {
+      startedAtMs: t0,
+      receivedAtMs: t0 + 2_000,
+    });
+    assert.equal(initial, 5_000);
+    assert.equal(getServerClockOffsetMs(), 5_000);
+
+    // 2. Reject RTT > 30_000ms (e.g. sleep/wake stall) without mutating calibrated offset
+    const stalled = observeServerDateHeader(new Date(t0 + 200_000).toUTCString(), {
+      startedAtMs: t0,
+      receivedAtMs: t0 + 30_001,
+    });
+    assert.equal(stalled, null);
+    assert.equal(getServerClockOffsetMs(), 5_000);
+
+    // 3. Reject backward clock jump (receivedAtMs < startedAtMs)
+    const backward = observeServerDateHeader(new Date(t0 + 99_000).toUTCString(), {
+      startedAtMs: t0 + 100,
+      receivedAtMs: t0 + 50,
+    });
+    assert.equal(backward, null);
+    assert.equal(getServerClockOffsetMs(), 5_000);
+
+    // 4. Slow sample (RTT = 6_000ms > lastRtt 2_000ms and > 2_000ms) with small delta (|7000 - 5000| = 2000 <= 3000 + 1000 = 4000ms) is ignored by hysteresis
+    const noisyDelta = observeServerDateHeader(new Date(t0 + 3_000 + 7_000).toUTCString(), {
+      startedAtMs: t0,
+      receivedAtMs: t0 + 6_000,
+    });
+    assert.equal(noisyDelta, 5_000);
+    assert.equal(getServerClockOffsetMs(), 5_000);
+
+    // 5. Slow sample (RTT = 6_000ms) with large true skew jump (|delta| = 5_000 > 4_000ms) IS applied
+    const bigShift = observeServerDateHeader(new Date(t0 + 3_000 + 10_000).toUTCString(), {
+      startedAtMs: t0,
+      receivedAtMs: t0 + 6_000,
+    });
+    assert.equal(bigShift, 10_000);
+    assert.equal(getServerClockOffsetMs(), 10_000);
+
+    // 6. Better RTT (<= lastRtt 6_000ms) or fast RTT (<= 2_000ms) updates offset again
+    const refined = observeServerDateHeader(new Date(t0 + 2_000 + 11_000).toUTCString(), {
+      startedAtMs: t0,
+      receivedAtMs: t0 + 4_000,
+    });
+    assert.equal(refined, 11_000);
+    assert.equal(getServerClockOffsetMs(), 11_000);
+  } finally {
+    resetServerClockOffset();
+  }
 });

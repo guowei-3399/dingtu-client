@@ -12,25 +12,25 @@ const PREFERRED_PHYSICAL_NAME_RE = /^(?:以太网|ethernet|wlan|wi-fi|wifi|本�
 
 const SUSPECTED_CLASH_PORTS = new Set([7890, 7891, 7892, 7893, 7897, 7898, 7899]);
 
-export function isThirdPartyTunInterfaceName(name) {
+export function isThirdPartyTunInterfaceName(name, platform = process.platform) {
   if (typeof name !== 'string') return false;
   const clean = name.trim();
   if (!clean) return false;
   return THIRD_PARTY_TUN_NAME_RE.test(clean);
 }
 
-export function isNonPhysicalInterfaceName(name) {
+export function isNonPhysicalInterfaceName(name, platform = process.platform) {
   if (typeof name !== 'string') return true;
   const clean = name.trim();
   if (!clean) return true;
   return THIRD_PARTY_TUN_NAME_RE.test(clean) || VIRTUAL_NON_PHYSICAL_NAME_RE.test(clean);
 }
 
-export function isValidPhysicalInterfaceName(name) {
+export function isValidPhysicalInterfaceName(name, platform = process.platform) {
   if (typeof name !== 'string') return false;
   const clean = name.trim();
   if (!clean || clean.length > 128 || /[\u0000-\u001f\u007f]/.test(clean)) return false;
-  return !isNonPhysicalInterfaceName(clean);
+  return !isNonPhysicalInterfaceName(clean, platform);
 }
 
 /**
@@ -86,8 +86,142 @@ function sanitizeInterfaceLabel(name) {
   return name.trim().replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 64);
 }
 
-export function analyzeNetworkInterfaces(nics, { platform = process.platform } = {}) {
+const IPV4_ADDR_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+
+export function parseWindowsRoutePrint(stdout) {
+  if (typeof stdout !== 'string' || !stdout.trim()) return [];
+  const routes = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (/^(?:Persistent Routes|永久路由|IPv6\b)/i.test(line)) break;
+    const parts = line.split(/\s+/);
+    if (parts.length < 5) continue;
+    const [destination, netmask, gateway, interfaceIp, rawMetric] = parts;
+    if (!IPV4_ADDR_RE.test(destination) || !IPV4_ADDR_RE.test(netmask) || !IPV4_ADDR_RE.test(interfaceIp)) continue;
+    if (destination !== '0.0.0.0' || (netmask !== '0.0.0.0' && netmask !== '128.0.0.0')) continue;
+    const metric = Number(rawMetric);
+    if (!Number.isFinite(metric)) continue;
+    routes.push({
+      destination,
+      netmask,
+      gateway: IPV4_ADDR_RE.test(gateway) ? gateway : '',
+      interfaceIp,
+      metric,
+    });
+  }
+  return routes;
+}
+
+function isTunnelDefaultRouteCandidateName(name, platform = process.platform) {
+  if (typeof name !== 'string') return false;
+  const clean = name.trim();
+  if (!clean) return false;
+  return isThirdPartyTunInterfaceName(clean, platform) || /^(?:tun\d*|tap\d*|wg\d*|utun\d*|tailscale\d*|openvpn|tap-windows)/i.test(clean);
+}
+
+function buildIpv4ToInterfaceMap(nics) {
+  const map = new Map();
   const entries = nics && typeof nics === 'object' ? Object.entries(nics) : [];
+  for (const [rawName, addrList] of entries) {
+    const name = sanitizeInterfaceLabel(rawName);
+    if (!name || !Array.isArray(addrList)) continue;
+    for (const addr of addrList) {
+      if (!addr || addr.internal || !isIpv4Family(addr.family) || typeof addr.address !== 'string') continue;
+      const ip = addr.address.trim();
+      if (!ip) continue;
+      const list = map.get(ip) || [];
+      list.push(name);
+      map.set(ip, list);
+    }
+  }
+  return map;
+}
+
+export function extractActiveThirdPartyTunRoutesFromWindows(routesOutput, nics = {}) {
+  if (!routesOutput) return [];
+  const active = new Set();
+  const ipv4Map = buildIpv4ToInterfaceMap(nics);
+  const trimmed = typeof routesOutput === 'string' ? routesOutput.trim() : '';
+
+  if (typeof routesOutput !== 'string' || trimmed.startsWith('[') || trimmed.startsWith('{')) {
+    let parsed;
+    try {
+      parsed = typeof routesOutput === 'string' ? JSON.parse(trimmed) : routesOutput;
+    } catch {
+      return [];
+    }
+    const rows = Array.isArray(parsed) ? parsed : [parsed];
+    for (const row of rows) {
+      if (!row || typeof row !== 'object') continue;
+      const alias = sanitizeInterfaceLabel(row.InterfaceAlias || row.interfaceAlias || '');
+      const nextHop = typeof row.NextHop === 'string' ? row.NextHop.trim() : '';
+      const prefix = typeof row.DestinationPrefix === 'string' ? row.DestinationPrefix.trim() : '0.0.0.0/0';
+      if (prefix !== '0.0.0.0/0' && prefix !== '0.0.0.0/1') continue;
+      if (alias
+          && (isTunnelDefaultRouteCandidateName(alias, 'win32') || isThirdPartyTunIpv4(nextHop))) {
+        active.add(alias);
+      }
+    }
+    return [...active];
+  }
+
+  for (const route of parseWindowsRoutePrint(routesOutput)) {
+    const matchedNames = ipv4Map.get(route.interfaceIp) || [];
+    const gwFakeIp = isThirdPartyTunIpv4(route.gateway);
+    const ifFakeIp = isThirdPartyTunIpv4(route.interfaceIp);
+    for (const name of matchedNames) {
+      if (isTunnelDefaultRouteCandidateName(name, 'win32') || gwFakeIp || ifFakeIp) {
+        active.add(name);
+      }
+    }
+  }
+  return [...active];
+}
+
+export function extractActiveThirdPartyTunRoutesFromPosix(stdout, { platform = 'linux' } = {}) {
+  if (typeof stdout !== 'string' || !stdout.trim()) return [];
+  const active = new Set();
+  if (platform === 'darwin') {
+    for (const rawLine of stdout.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const cols = line.split(/\s+/);
+      if (cols.length < 4) continue;
+      const [dest, gw] = cols;
+      if (dest !== 'default' && dest !== '0/1' && dest !== '0.0.0.0/0' && dest !== '0.0.0.0/1') continue;
+      const iface = cols[cols.length - 1];
+      if (iface
+          && (isTunnelDefaultRouteCandidateName(iface, platform) || isThirdPartyTunIpv4(gw))) {
+        active.add(iface);
+      }
+    }
+    return [...active];
+  }
+
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!/^(?:default|0\.0\.0\.0\/0|0\.0\.0\.0\/1)\s+/i.test(line)) continue;
+    const devMatch = line.match(/\bdev\s+(\S+)/);
+    if (!devMatch) continue;
+    const iface = devMatch[1].trim();
+    const viaMatch = line.match(/\bvia\s+(\S+)/);
+    const gw = viaMatch ? viaMatch[1].trim() : '';
+    if (iface
+        && (isTunnelDefaultRouteCandidateName(iface, platform) || isThirdPartyTunIpv4(gw))) {
+      active.add(iface);
+    }
+  }
+  return [...active];
+}
+
+export function analyzeNetworkInterfaces(nics, { platform = process.platform, activeDefaultRouteInterfaces = [] } = {}) {
+  const entries = nics && typeof nics === 'object' ? Object.entries(nics) : [];
+  const activeRouteSet = new Set(
+    Array.isArray(activeDefaultRouteInterfaces)
+      ? activeDefaultRouteInterfaces.map(n => sanitizeInterfaceLabel(n).toLowerCase()).filter(Boolean)
+      : [],
+  );
   const thirdPartyTunInterfaces = [];
   let fakeIpDetected = false;
   const physicalCandidates = [];
@@ -95,6 +229,7 @@ export function analyzeNetworkInterfaces(nics, { platform = process.platform } =
   for (const [rawName, addrList] of entries) {
     const name = sanitizeInterfaceLabel(rawName);
     if (!name || !Array.isArray(addrList) || addrList.length === 0) continue;
+    const lower = name.toLowerCase();
     const ipv4Addrs = addrList
       .filter(a => a && !a.internal && isIpv4Family(a.family) && typeof a.address === 'string')
       .map(a => a.address.trim());
@@ -104,21 +239,17 @@ export function analyzeNetworkInterfaces(nics, { platform = process.platform } =
       fakeIpDetected = true;
     }
 
-    const isTunName = isThirdPartyTunInterfaceName(name);
-    if (hasFakeIp || isTunName) {
-      // On macOS, idle system utun* adapters have only link-local IPv6; require either
-      // an explicit proxy/VPN name or an active non-internal IPv4 address on generic utun*.
-      const isGenericUtun = /^utun\d*$/i.test(name);
-      const activeTun = !isGenericUtun
-        || hasFakeIp
-        || (platform === 'darwin' && ipv4Addrs.some(ip => !ip.startsWith('169.254.') && !ip.startsWith('127.')));
+    const holdsActiveDefaultRoute = activeRouteSet.has(lower);
+    const isTunName = isThirdPartyTunInterfaceName(name, platform);
+    if (hasFakeIp || isTunName || holdsActiveDefaultRoute) {
+      const activeTun = hasFakeIp || holdsActiveDefaultRoute;
       if (activeTun && thirdPartyTunInterfaces.length < 4) {
         thirdPartyTunInterfaces.push(name);
       }
       continue;
     }
 
-    if (isNonPhysicalInterfaceName(name)) continue;
+    if (isNonPhysicalInterfaceName(name, platform)) continue;
     const usableIpv4 = ipv4Addrs.find(isUsablePhysicalIpv4) || null;
     if (!usableIpv4) continue;
     physicalCandidates.push({
@@ -126,6 +257,15 @@ export function analyzeNetworkInterfaces(nics, { platform = process.platform } =
       ipv4: usableIpv4,
       preferred: PREFERRED_PHYSICAL_NAME_RE.test(name),
     });
+  }
+
+  for (const activeName of activeDefaultRouteInterfaces || []) {
+    const clean = sanitizeInterfaceLabel(activeName);
+    if (clean
+        && !thirdPartyTunInterfaces.includes(clean)
+        && thirdPartyTunInterfaces.length < 4) {
+      thirdPartyTunInterfaces.push(clean);
+    }
   }
 
   physicalCandidates.sort((a, b) => {
@@ -250,30 +390,47 @@ export function parseEnvProxy(env = process.env) {
   return { detected: false, endpoint: null, port: null, suspectedClash: false };
 }
 
-export function pickPhysicalInterfaceFromWindowsRoutes(routesJson, physicalCandidates) {
-  if (!routesJson || !Array.isArray(physicalCandidates) || physicalCandidates.length === 0) return null;
-  let parsed;
-  try {
-    parsed = typeof routesJson === 'string' ? JSON.parse(routesJson) : routesJson;
-  } catch {
-    return null;
+export function pickPhysicalInterfaceFromWindowsRoutes(routesOutput, physicalCandidates) {
+  if (!routesOutput || !Array.isArray(physicalCandidates) || physicalCandidates.length === 0) return null;
+  const trimmed = typeof routesOutput === 'string' ? routesOutput.trim() : '';
+  if (typeof routesOutput !== 'string' || trimmed.startsWith('[') || trimmed.startsWith('{')) {
+    let parsed;
+    try {
+      parsed = typeof routesOutput === 'string' ? JSON.parse(trimmed) : routesOutput;
+    } catch {
+      return null;
+    }
+    const rows = Array.isArray(parsed) ? parsed : [parsed];
+    const byLowerName = new Map(physicalCandidates.map(c => [c.name.toLowerCase(), c]));
+    const scored = [];
+    for (const row of rows) {
+      if (!row || typeof row !== 'object') continue;
+      const alias = sanitizeInterfaceLabel(row.InterfaceAlias || row.interfaceAlias || '');
+      if (!alias || isNonPhysicalInterfaceName(alias)) continue;
+      const nextHop = typeof row.NextHop === 'string' ? row.NextHop.trim() : '';
+      if (nextHop && (nextHop === '0.0.0.0' || nextHop.startsWith('127.') || isThirdPartyTunIpv4(nextHop))) {
+        continue;
+      }
+      const candidate = byLowerName.get(alias.toLowerCase());
+      if (!candidate) continue;
+      const routeMetric = Number.isFinite(Number(row.RouteMetric)) ? Number(row.RouteMetric) : 0;
+      const ifaceMetric = Number.isFinite(Number(row.InterfaceMetric)) ? Number(row.InterfaceMetric) : 0;
+      scored.push({ candidate, metric: routeMetric + ifaceMetric });
+    }
+    scored.sort((a, b) => a.metric - b.metric);
+    return scored[0]?.candidate || null;
   }
-  const rows = Array.isArray(parsed) ? parsed : [parsed];
-  const byLowerName = new Map(physicalCandidates.map(c => [c.name.toLowerCase(), c]));
+
+  const byIpv4 = new Map(physicalCandidates.map(c => [c.ipv4, c]));
   const scored = [];
-  for (const row of rows) {
-    if (!row || typeof row !== 'object') continue;
-    const alias = sanitizeInterfaceLabel(row.InterfaceAlias || row.interfaceAlias || '');
-    if (!alias || isNonPhysicalInterfaceName(alias)) continue;
-    const nextHop = typeof row.NextHop === 'string' ? row.NextHop.trim() : '';
-    if (nextHop && (nextHop === '0.0.0.0' || nextHop.startsWith('127.') || isThirdPartyTunIpv4(nextHop))) {
+  for (const route of parseWindowsRoutePrint(routesOutput)) {
+    if (route.netmask !== '0.0.0.0') continue;
+    if (route.gateway && (route.gateway === '0.0.0.0' || route.gateway.startsWith('127.') || isThirdPartyTunIpv4(route.gateway))) {
       continue;
     }
-    const candidate = byLowerName.get(alias.toLowerCase());
+    const candidate = byIpv4.get(route.interfaceIp);
     if (!candidate) continue;
-    const routeMetric = Number.isFinite(Number(row.RouteMetric)) ? Number(row.RouteMetric) : 0;
-    const ifaceMetric = Number.isFinite(Number(row.InterfaceMetric)) ? Number(row.InterfaceMetric) : 0;
-    scored.push({ candidate, metric: routeMetric + ifaceMetric });
+    scored.push({ candidate, metric: route.metric });
   }
   scored.sort((a, b) => a.metric - b.metric);
   return scored[0]?.candidate || null;
@@ -299,9 +456,10 @@ export function pickPhysicalInterfaceFromPosixRoute(stdout, physicalCandidates, 
     }
     return null;
   }
-  // Linux `ip -4 route show default`
+  // Linux `ip -4 route show` / `ip -4 route show default`
   const scored = [];
   for (const line of stdout.split(/\r?\n/)) {
+    if (!/^(?:default|0\.0\.0\.0\/0)\s+/i.test(line.trim())) continue;
     const devMatch = line.match(/\bdev\s+(\S+)/);
     if (!devMatch) continue;
     const candidate = byLowerName.get(devMatch[1].trim().toLowerCase());
@@ -326,28 +484,36 @@ export function createHostNetworkTopologyDetector({
   let cachedAtMs = 0;
   let inFlight = null;
 
-  async function queryPhysicalInterfaceFromOs(physicalCandidates) {
-    if (!physicalCandidates.length || typeof execFileAsync !== 'function') return null;
+  async function queryOsRoutes(nics, physicalCandidates) {
+    if (typeof execFileAsync !== 'function') return { osRouteMatch: null, activeDefaultRouteInterfaces: [] };
     try {
       if (platform === 'win32') {
-        const { stdout } = await execFileAsync('powershell.exe', [
-          '-NoProfile', '-NonInteractive', '-Command',
-          "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object InterfaceAlias,InterfaceIndex,NextHop,RouteMetric,InterfaceMetric | ConvertTo-Json -Compress",
-        ], { encoding: 'utf8', windowsHide: true, timeout: commandTimeoutMs });
-        return pickPhysicalInterfaceFromWindowsRoutes(stdout, physicalCandidates);
+        const { stdout } = await execFileAsync('route.exe', ['print', '0.0.0.0'], {
+          encoding: 'utf8', windowsHide: true, timeout: commandTimeoutMs,
+        });
+        return {
+          osRouteMatch: pickPhysicalInterfaceFromWindowsRoutes(stdout, physicalCandidates),
+          activeDefaultRouteInterfaces: extractActiveThirdPartyTunRoutesFromWindows(stdout, nics),
+        };
       }
       if (platform === 'darwin') {
         const { stdout } = await execFileAsync('/usr/sbin/netstat', ['-rn', '-f', 'inet'], {
           encoding: 'utf8', timeout: commandTimeoutMs,
         });
-        return pickPhysicalInterfaceFromPosixRoute(stdout, physicalCandidates, { platform: 'darwin' });
+        return {
+          osRouteMatch: pickPhysicalInterfaceFromPosixRoute(stdout, physicalCandidates, { platform: 'darwin' }),
+          activeDefaultRouteInterfaces: extractActiveThirdPartyTunRoutesFromPosix(stdout, { platform: 'darwin' }),
+        };
       }
-      const { stdout } = await execFileAsync('ip', ['-4', 'route', 'show', 'default'], {
+      const { stdout } = await execFileAsync('ip', ['-4', 'route', 'show'], {
         encoding: 'utf8', timeout: commandTimeoutMs,
       });
-      return pickPhysicalInterfaceFromPosixRoute(stdout, physicalCandidates, { platform: 'linux' });
+      return {
+        osRouteMatch: pickPhysicalInterfaceFromPosixRoute(stdout, physicalCandidates, { platform: 'linux' }),
+        activeDefaultRouteInterfaces: extractActiveThirdPartyTunRoutesFromPosix(stdout, { platform: 'linux' }),
+      };
     } catch {
-      return null;
+      return { osRouteMatch: null, activeDefaultRouteInterfaces: [] };
     }
   }
 
@@ -376,13 +542,17 @@ export function createHostNetworkTopologyDetector({
     } catch {
       nics = {};
     }
-    const { thirdPartyTun, physicalCandidates } = analyzeNetworkInterfaces(nics, { platform });
-    const [osRouteMatch, sysProxyRaw] = await Promise.all([
-      queryPhysicalInterfaceFromOs(physicalCandidates),
+    const { physicalCandidates } = analyzeNetworkInterfaces(nics, { platform });
+    const [routeInfo, sysProxyRaw] = await Promise.all([
+      queryOsRoutes(nics, physicalCandidates),
       querySystemProxy(),
     ]);
-    const selected = osRouteMatch || physicalCandidates[0] || null;
-    const physicalSource = osRouteMatch ? 'os_route' : (selected ? 'nics_fallback' : 'none');
+    const { thirdPartyTun } = analyzeNetworkInterfaces(nics, {
+      platform,
+      activeDefaultRouteInterfaces: routeInfo.activeDefaultRouteInterfaces,
+    });
+    const selected = routeInfo.osRouteMatch || null;
+    const physicalSource = selected ? 'os_route' : 'none';
 
     const envProxy = !sysProxyRaw.detected ? parseEnvProxy(env) : null;
     const effectiveProxy = sysProxyRaw.detected ? sysProxyRaw : (envProxy || sysProxyRaw);

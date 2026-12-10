@@ -1,0 +1,6 @@
+dist/
+*.tar.gz
+*.exe
+*.tmp
+.DS_Store
+sing-box

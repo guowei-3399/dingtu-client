@@ -1,23 +1,33 @@
 import { execFile as defaultExecFile, spawn as defaultSpawn } from 'node:child_process';
 import { setTimeout as defaultPause } from 'node:timers/promises';
 
-const CODEX_ENTRY = Object.freeze({
+const CODEX_DESKTOP_ENTRY = Object.freeze({
   win32: Object.freeze([
-    Object.freeze({ image: 'Codex.exe' }),
-    Object.freeze({ image: 'ChatGPT.exe', pathPattern: 'OpenAI\\.Codex' }),
+    Object.freeze({ image: 'Codex.exe', pathPattern: 'Programs[\\\\/]Codex|WindowsApps[\\\\/]OpenAI\\.Codex' }),
+    Object.freeze({ image: 'codex-desktop.exe' }),
+    Object.freeze({ image: 'ChatGPT.exe', pathPattern: 'OpenAI\\.Codex|WindowsApps' }),
     Object.freeze({ image: 'codex-command-runner.exe', pathPattern: 'OpenAI\\.Codex' }),
     Object.freeze({ image: 'codex-computer-use-swift.exe', pathPattern: 'OpenAI[\\\\/]Codex|OpenAI\\.Codex' }),
     Object.freeze({ image: 'codex-windows-sandbox-service.exe', pathPattern: 'OpenAI\\.Codex' }),
+    Object.freeze({ image: 'codex-code-mode-host.exe', pathPattern: 'OpenAI[\\\\/]Codex|OpenAI\\.Codex' }),
     Object.freeze({ image: 'codex.exe', pathPattern: 'OpenAI[\\\\/]Codex|OpenAI\\.Codex' }),
   ]),
   darwin: Object.freeze(['Codex']),
   linux: Object.freeze(['codex-desktop']),
 });
 
+const CODEX_CLI_ENTRY = Object.freeze({
+  win32: Object.freeze([
+    Object.freeze({ image: 'codex.exe', pathPattern: '(?:npm|pnpm|bun|volta|\\.local|node_modules)' }),
+  ]),
+  darwin: Object.freeze(['codex']),
+  linux: Object.freeze(['codex']),
+});
+
 export const APP_PROCESS_ALLOWLIST = Object.freeze({
-  codex: CODEX_ENTRY,
-  'codex-desktop': CODEX_ENTRY,
-  'codex-cli': CODEX_ENTRY,
+  codex: CODEX_DESKTOP_ENTRY,
+  'codex-desktop': CODEX_DESKTOP_ENTRY,
+  'codex-cli': CODEX_CLI_ENTRY,
   antigravity: Object.freeze({
     win32: Object.freeze([
       Object.freeze({ image: 'Antigravity.exe' }),
@@ -170,16 +180,22 @@ const WIN_RESTARTER_ENCODED = Buffer.from(WIN_RESTARTER_SCRIPT, 'utf16le').toStr
 
 function runPowerShellJson(spawnFn, payload, timeoutMs = 20_000) {
   return new Promise((resolve, reject) => {
-    const child = spawnFn('powershell.exe', [
-      '-NoProfile',
-      '-NonInteractive',
-      '-ExecutionPolicy', 'Bypass',
-      '-EncodedCommand', WIN_RESTARTER_ENCODED,
-    ], {
-      shell: false,
-      windowsHide: true,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
+    let child;
+    try {
+      child = spawnFn('powershell.exe', [
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy', 'Bypass',
+        '-EncodedCommand', WIN_RESTARTER_ENCODED,
+      ], {
+        shell: false,
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      reject(Object.assign(new Error('Failed to spawn powershell.exe'), { code: err?.code || 'CLOSE_FAILED' }));
+      return;
+    }
     let stdout = '';
     let settled = false;
     const boundedTimeout = Math.max(500, Math.min(60_000, Number(timeoutMs) || 20_000));
@@ -226,10 +242,32 @@ function runPowerShellJson(spawnFn, payload, timeoutMs = 20_000) {
 
 function execFileAsync(execFileFn, file, args) {
   return new Promise(resolve => {
-    execFileFn(file, args, { windowsHide: true, timeout: 2500 }, (error, stdout = '') => {
-      resolve({ code: error ? (typeof error.code === 'number' ? error.code : 1) : 0, stdout: String(stdout || '') });
-    });
+    try {
+      execFileFn(file, args, { windowsHide: true, timeout: 3000 }, (error, stdout = '') => {
+        resolve({ code: error ? (typeof error.code === 'number' ? error.code : 1) : 0, error, stdout: String(stdout || '') });
+      });
+    } catch (error) {
+      resolve({ code: 1, error, stdout: '' });
+    }
   });
+}
+
+function parseTasklistCsvPids(stdout, imageName, excludePidSet) {
+  const pids = [];
+  const lowerImg = imageName.toLowerCase();
+  for (const rawLine of String(stdout || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || /^INFO:/i.test(line) || /^信息:/.test(line)) continue;
+    const m = /^"([^"]+)","(\d+)"/.exec(line);
+    if (!m) continue;
+    const procName = m[1];
+    const pid = Number(m[2]);
+    if (procName.toLowerCase() !== lowerImg) continue;
+    if (/dingtu|定途/i.test(procName)) continue;
+    if (!Number.isSafeInteger(pid) || pid <= 0 || excludePidSet.has(pid)) continue;
+    pids.push(pid);
+  }
+  return pids;
 }
 
 export function createAppProcessRestarter({
@@ -242,6 +280,62 @@ export function createAppProcessRestarter({
 } = {}) {
   const normalizedPlatform = platform === 'windows' ? 'win32' : platform === 'macos' ? 'darwin' : platform;
 
+  async function listPidsViaTasklist(rules, excludePids) {
+    const excludeSet = new Set(excludePids);
+    const images = [...new Set((rules || []).map(r => r?.image).filter(Boolean))];
+    const pids = new Set();
+    let anyQuerySucceeded = false;
+    for (const img of images) {
+      const res = await execFileAsync(execFile, 'tasklist.exe', ['/FO', 'CSV', '/NH', '/FI', `IMAGENAME eq ${img}`]);
+      if (res.code === 0 || (res.stdout && (/^INFO:/i.test(res.stdout.trim()) || /^信息:/.test(res.stdout.trim())))) {
+        anyQuerySucceeded = true;
+      }
+      for (const pid of parseTasklistCsvPids(res.stdout, img, excludeSet)) {
+        pids.add(pid);
+      }
+    }
+    return { ok: anyQuerySucceeded, pids: [...pids] };
+  }
+
+  async function closeViaTaskkillFallback(rules, { excludePids, gracefulTimeoutMs, settleMs }) {
+    const initial = await listPidsViaTasklist(rules, excludePids);
+    if (!initial.ok && initial.pids.length === 0) {
+      return { ok: false };
+    }
+    if (initial.pids.length === 0) {
+      return { ok: true, closedCount: 0, forcedCount: 0, remainingCount: 0, timedOut: false, fallback: 'taskkill' };
+    }
+    const gracefulArgs = initial.pids.flatMap(pid => ['/PID', String(pid)]);
+    await execFileAsync(execFile, 'taskkill.exe', gracefulArgs);
+    const deadline = Date.now() + Math.min(2000, Math.max(250, Number(gracefulTimeoutMs) || 1200));
+    let lingering = initial.pids;
+    while (Date.now() < deadline) {
+      await pause(120);
+      const check = await listPidsViaTasklist(rules, excludePids);
+      lingering = check.pids;
+      if (lingering.length === 0) break;
+    }
+    const closedCount = Math.max(0, initial.pids.length - lingering.length);
+    let forcedCount = 0;
+    if (lingering.length > 0) {
+      const forceArgs = ['/F', '/T', ...lingering.flatMap(pid => ['/PID', String(pid)])];
+      await execFileAsync(execFile, 'taskkill.exe', forceArgs);
+      forcedCount = lingering.length;
+      if (settleMs > 0) await pause(Math.min(500, settleMs));
+    } else if (closedCount > 0 && settleMs > 0) {
+      await pause(Math.min(500, settleMs));
+    }
+    const finalProbe = await listPidsViaTasklist(rules, excludePids);
+    return {
+      ok: true,
+      closedCount,
+      forcedCount,
+      remainingCount: finalProbe.ok ? finalProbe.pids.length : -1,
+      timedOut: false,
+      fallback: 'taskkill',
+    };
+  }
+
   async function closeAppProcesses(appId, { gracefulTimeoutMs = 1800, settleMs = 400 } = {}) {
     if (typeof appId !== 'string' || !Object.prototype.hasOwnProperty.call(allowlist, appId)) {
       return Object.freeze({ appId: appId || null, supported: false, closedCount: 0, forcedCount: 0, remainingCount: 0, timedOut: false });
@@ -252,29 +346,77 @@ export function createAppProcessRestarter({
       if (!rules.length) {
         return Object.freeze({ appId, supported: false, closedCount: 0, forcedCount: 0, remainingCount: 0, timedOut: false });
       }
+      const excludePids = [process.pid, process.ppid].filter(Number.isSafeInteger);
       try {
         const res = await runPowerShellJson(spawn, {
           rules,
-          excludePids: [process.pid, process.ppid].filter(Number.isSafeInteger),
+          excludePids,
           gracefulTimeoutMs,
           settleMs,
         }, timeoutMs);
+        const remainingCount = res && typeof res.remainingCount === 'number' ? Math.max(-1, res.remainingCount) : -1;
+        if (remainingCount >= 0 && !res?.error) {
+          return Object.freeze({
+            appId,
+            supported: true,
+            closedCount: Math.max(0, Number(res?.closedCount) || 0),
+            forcedCount: Math.max(0, Number(res?.forcedCount) || 0),
+            remainingCount,
+            timedOut: Boolean(res?.timedOut),
+          });
+        }
+        const tkRes = await closeViaTaskkillFallback(rules, { excludePids, gracefulTimeoutMs, settleMs });
+        if (tkRes.ok) {
+          return Object.freeze({
+            appId,
+            supported: true,
+            closedCount: tkRes.closedCount,
+            forcedCount: tkRes.forcedCount,
+            remainingCount: tkRes.remainingCount,
+            timedOut: false,
+            fallback: tkRes.fallback,
+          });
+        }
         return Object.freeze({
           appId,
           supported: true,
           closedCount: Math.max(0, Number(res?.closedCount) || 0),
           forcedCount: Math.max(0, Number(res?.forcedCount) || 0),
-          remainingCount: res && typeof res.remainingCount === 'number' ? Math.max(-1, res.remainingCount) : -1,
+          remainingCount: -1,
           timedOut: Boolean(res?.timedOut),
+          error: res?.error || 'CLOSE_FAILED',
         });
       } catch (err) {
+        if (err?.timedOut || err?.code === 'PROCESS_CLOSE_TIMEOUT') {
+          return Object.freeze({
+            appId,
+            supported: true,
+            closedCount: 0,
+            forcedCount: 0,
+            remainingCount: -1,
+            timedOut: true,
+            error: 'PROCESS_CLOSE_TIMEOUT',
+          });
+        }
+        const tkRes = await closeViaTaskkillFallback(rules, { excludePids, gracefulTimeoutMs, settleMs });
+        if (tkRes.ok) {
+          return Object.freeze({
+            appId,
+            supported: true,
+            closedCount: tkRes.closedCount,
+            forcedCount: tkRes.forcedCount,
+            remainingCount: tkRes.remainingCount,
+            timedOut: false,
+            fallback: tkRes.fallback,
+          });
+        }
         return Object.freeze({
           appId,
           supported: true,
           closedCount: 0,
           forcedCount: 0,
           remainingCount: -1,
-          timedOut: Boolean(err?.timedOut || err?.code === 'PROCESS_CLOSE_TIMEOUT'),
+          timedOut: false,
           error: err?.code || 'CLOSE_FAILED',
         });
       }
@@ -327,6 +469,7 @@ export function createAppProcessRestarter({
       if (!rules.length) {
         return Object.freeze({ appId, supported: false, running: false, count: 0 });
       }
+      const excludePids = [process.pid, process.ppid].filter(Number.isSafeInteger);
       const probeScript = [
         "$ProgressPreference = 'SilentlyContinue'",
         "$ErrorActionPreference = 'SilentlyContinue'",
@@ -380,27 +523,33 @@ export function createAppProcessRestarter({
             if (settled) return;
             settled = true;
             try { child.kill(); } catch {}
-            resolve({ count: 0 });
+            reject(new Error('timeout'));
           }, 3000);
           child.stdout?.setEncoding?.('utf8');
           child.stdout?.on('data', chunk => { stdout += chunk; });
           child.once('error', err => { if (!settled) { settled = true; clearTimeout(timer); reject(err); } });
-          child.once('close', () => {
+          child.once('close', code => {
             if (settled) return;
             settled = true;
             clearTimeout(timer);
             const line = stdout.trim().split(/\r?\n/).filter(Boolean).pop() || '';
-            try { resolve(JSON.parse(line)); } catch { resolve({ count: 0 }); }
+            if (code !== 0 && !line) {
+              reject(new Error('ps_failed'));
+              return;
+            }
+            try { resolve(JSON.parse(line)); } catch { reject(new Error('invalid_json')); }
           });
           try {
-            child.stdin?.write(JSON.stringify({ rules, excludePids: [process.pid, process.ppid].filter(Number.isSafeInteger) }), 'utf8');
+            child.stdin?.write(JSON.stringify({ rules, excludePids }), 'utf8');
             child.stdin?.end();
           } catch {}
         });
         const count = Math.max(0, Number(res?.count) || 0);
         return Object.freeze({ appId, supported: true, running: count > 0, count });
       } catch {
-        return Object.freeze({ appId, supported: true, running: false, count: 0 });
+        const tkProbe = await listPidsViaTasklist(rules, excludePids);
+        const count = tkProbe.ok ? tkProbe.pids.length : 0;
+        return Object.freeze({ appId, supported: true, running: count > 0, count });
       }
     }
 

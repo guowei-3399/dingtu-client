@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,7 +9,9 @@ import {
   ANTIGRAVITY_WINDOWS_TARGET,
   ANTIGRAVITY_WINDOWS_USERNAME,
   buildAntigravityCredentialJson,
+  buildWindowsCSharpPowerShellScript,
   buildWindowsPowerShellScript,
+  defaultExecWindowsCredential,
   parseAntigravityCredentialJson,
   readAntigravityCredential,
   writeAntigravityCredential,
@@ -128,18 +132,37 @@ test('antigravity credential helper enforces allowlist target and 2560-byte cap 
     assert.equal(syncedStorage.hubSurfaceBackgroundColor, '#FFFFFF');
     assert.equal(syncedStorage.projectsOrder, '["p1"]');
 
-    // Static PowerShell script uses stdin JSON rather than embedded secret interpolation
+    // Static PowerShell script uses stdin JSON + pure in-memory Reflection.Emit (no Add-Type/csc.exe)
     const psScript = buildWindowsPowerShellScript();
     assert.match(psScript, /\[Console\]::In\.ReadToEnd\(\)/);
     assert.doesNotMatch(psScript, /valueB64'\s*\)/);
+    assert.doesNotMatch(psScript, /Add-Type|Language\s+CSharp/i);
+    assert.match(psScript, /DefineDynamicAssembly/);
+    assert.match(psScript, /CredReadW/);
+    assert.match(psScript, /CredWriteW/);
+    assert.match(psScript, /CredFree/);
 
-    // Enforce 2560-byte cap
+    // Enforce 2560-byte cap and map Win32 store capacity error (ANTIGRAVITY_WINDOWS_CREDENTIAL_STORE_CAPACITY) to Chinese error
     await assert.rejects(
       () => writeAntigravityCredential({
         accessToken: 'a'.repeat(2600),
         refreshToken: '1//0test-refresh',
       }, { platform: 'win32', homeDir, execWindowsCred: mockExec }),
       { code: 'ANTIGRAVITY_CREDENTIAL_TOO_LARGE' },
+    );
+    await assert.rejects(
+      () => writeAntigravityCredential({
+        accessToken: 'ya29.ok',
+        refreshToken: '1//0ok',
+        email: 'cap@example.com',
+      }, {
+        platform: 'win32',
+        homeDir,
+        execWindowsCred: async () => {
+          throw Object.assign(new Error('ANTIGRAVITY_WINDOWS_CREDENTIAL_STORE_CAPACITY'), { code: 'ANTIGRAVITY_WINDOWS_CREDENTIAL_STORE_CAPACITY' });
+        },
+      }),
+      err => err?.code === 'ANTIGRAVITY_CREDENTIAL_TOO_LARGE' && /Windows 凭据管理器上限/.test(err?.message || ''),
     );
 
     // Parses go-keyring-base64 wrapped secret cleanly
@@ -157,5 +180,187 @@ test('antigravity credential helper enforces allowlist target and 2560-byte cap 
     assert.equal(fallbackRead.source, 'fallback-file');
   } finally {
     rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('antigravity Windows cred helper preserves IL GetLastWin32Error, falls back to C# on AMSI/CLM, compacts oversized id_token on Win32 Error 8, and verifies Win32 codes read-only', async () => {
+  const ps1 = buildWindowsPowerShellScript();
+  const ps2 = buildWindowsCSharpPowerShellScript();
+  assert.match(ps1, /ReadWithErr/);
+  assert.match(ps1, /WriteWithErr/);
+  assert.doesNotMatch(ps1, /Add-Type|Language\s+CSharp/i);
+  assert.match(ps2, /Add-Type -TypeDefinition/);
+
+  // 1. Oversized id_token drops id_token BEFORE id_token_email
+  const oversizedJson = buildAntigravityCredentialJson({
+    accessToken: 'ya29.short',
+    refreshToken: '1//0short',
+    idToken: `hdr.${'x'.repeat(2500)}.sig`,
+    email: 'compact@example.com',
+  });
+  const parsedCompact = JSON.parse(oversizedJson);
+  assert.equal(parsedCompact.id_token, undefined);
+  assert.equal(parsedCompact.id_token_email, 'compact@example.com');
+  assert.ok(Buffer.byteLength(oversizedJson, 'utf8') <= 2560);
+
+  // 2. Win32 Error 8 (ANTIGRAVITY_WINDOWS_CREDENTIAL_STORE_CAPACITY) triggers one compact retry dropping id_token while keeping disk & cred in sync
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-ag-retry-'));
+  try {
+    const homeDir = path.join(tmp, 'home');
+    mkdirSync(path.join(homeDir, '.gemini'), { recursive: true });
+    const writePayloads = [];
+    const capRes = await writeAntigravityCredential({
+      accessToken: 'ya29.retry-access',
+      refreshToken: '1//0retry-refresh',
+      idToken: `hdr.${'y'.repeat(1600)}.sig`,
+      email: 'retry-ag@example.com',
+      accountId: 'ag-retry',
+    }, {
+      platform: 'win32',
+      homeDir,
+      execWindowsCred: async req => {
+        const decoded = JSON.parse(Buffer.from(req.valueB64, 'base64').toString('utf8'));
+        writePayloads.push(decoded);
+        if (decoded.id_token) {
+          throw Object.assign(new Error('ANTIGRAVITY_WINDOWS_CREDENTIAL_STORE_CAPACITY'), {
+            code: 'ANTIGRAVITY_WINDOWS_CREDENTIAL_STORE_CAPACITY',
+            details: { engine: 'reflection_emit', stage: 'write', reason: 'CAPACITY', win32Code: 8 },
+          });
+        }
+        return { ok: true };
+      },
+      now: () => 1795326000000,
+    });
+    assert.equal(capRes.ok, true);
+    assert.equal(writePayloads.length, 2);
+    assert.ok(writePayloads[0].id_token);
+    assert.equal(writePayloads[1].id_token, undefined);
+    assert.equal(writePayloads[1].id_token_email, 'retry-ag@example.com');
+    const diskFallback = JSON.parse(readFileSync(path.join(homeDir, '.gemini', 'jetski-standalone-oauth-token'), 'utf8'));
+    assert.equal(diskFallback.id_token, undefined);
+    assert.equal(diskFallback.id_token_email, 'retry-ag@example.com');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // 3. Engine 1 AMSI/CLM block falls back to Engine 2 C# Add-Type and succeeds
+  const enginesTried = [];
+  const fakeSpawnAmsiFallback = (_exe, args) => {
+    const enc = args[args.indexOf('-EncodedCommand') + 1];
+    const decoded = Buffer.from(enc, 'base64').toString('utf16le');
+    const isCs = /Add-Type/.test(decoded);
+    enginesTried.push(isCs ? 'csharp_add_type' : 'reflection_emit');
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.stdin = Object.assign(new EventEmitter(), { write() {}, end() {} });
+    setImmediate(() => {
+      if (!isCs) {
+        child.stderr.emit('data', Buffer.from('This script contains malicious content and has been blocked by your antivirus software.'));
+        child.emit('close', 1);
+      } else {
+        child.stdout.emit('data', Buffer.from('{"ok":true}'));
+        child.emit('close', 0);
+      }
+    });
+    return child;
+  };
+  const fallbackOk = await defaultExecWindowsCredential(
+    { operation: 'write', target: ANTIGRAVITY_WINDOWS_TARGET, userName: ANTIGRAVITY_WINDOWS_USERNAME, valueB64: Buffer.from('x').toString('base64') },
+    5000,
+    { spawnImpl: fakeSpawnAmsiFallback, psExecutable: 'powershell.exe' },
+  );
+  assert.equal(fallbackOk.ok, true);
+  assert.deepEqual(enginesTried, ['reflection_emit', 'csharp_add_type']);
+
+  // 4. Concrete Win32 error (e.g. win32Code 5 ACCESS_DENIED) preserves sanitized details and does NOT mask with Engine 2 retry
+  let spawnCount = 0;
+  const fakeSpawnWin32 = () => {
+    spawnCount += 1;
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.stdin = Object.assign(new EventEmitter(), { write() {}, end() {} });
+    setImmediate(() => {
+      child.stdout.emit('data', Buffer.from('{"ok":false,"stage":"write","reason":"WIN32_ERROR","nativeCode":5}'));
+      child.emit('close', 1);
+    });
+    return child;
+  };
+  await assert.rejects(
+    () => defaultExecWindowsCredential(
+      { operation: 'write', target: ANTIGRAVITY_WINDOWS_TARGET, userName: ANTIGRAVITY_WINDOWS_USERNAME, valueB64: Buffer.from('x').toString('base64') },
+      5000,
+      { spawnImpl: fakeSpawnWin32, psExecutable: 'powershell.exe' },
+    ),
+    err => err?.code === 'CREDENTIAL_WRITE_FAILED' && err?.details?.win32Code === 5 && err?.details?.engine === 'reflection_emit',
+  );
+  assert.equal(spawnCount, 1);
+
+  // 5. Real Windows read-only PowerShell verification of exact IL GetLastWin32Error codes (1168 / 87)
+  if (process.platform === 'win32') {
+    const beforeRequest = ps1.slice(0, ps1.indexOf("$script:stage = 'request'"));
+    const readOnlyPs = `${beforeRequest}
+$ptrProbe = [IntPtr]::Zero
+$rProbe = $DingtuNative::ReadWithErr('dingtu:nonexistent-probe-readonly-99999', [ref]$ptrProbe)
+$wProbe = $DingtuNative::WriteWithErr([IntPtr]::Zero)
+[Console]::Out.Write((@{ ok = $true; rErr = $rProbe; wErr = $wProbe } | ConvertTo-Json -Compress))
+} catch { exit 1 }`;
+    const enc = Buffer.from(readOnlyPs, 'utf16le').toString('base64');
+    const out = await new Promise((resolve, reject) => {
+      execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', enc], { windowsHide: true, timeout: 10000 }, (err, stdout) => {
+        if (err) reject(err);
+        else resolve(stdout.trim());
+      });
+    });
+    const parsed = JSON.parse(out);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.rErr, 1168);
+    assert.equal(parsed.wErr, 87);
+  }
+
+  // 6. Write-WinCredUtf8 initializes all 5 pointers to [IntPtr]::Zero before try and guards all frees in finally (and C# guards blob)
+  for (const ptrName of ['structPtr', 'targetPtr', 'commentPtr', 'userPtr', 'blobPtr']) {
+    assert.match(ps1, new RegExp(`\\$${ptrName} = \\[IntPtr\\]::Zero`));
+    assert.match(ps1, new RegExp(`if \\(\\$${ptrName} -ne \\[IntPtr\\]::Zero\\)`));
+  }
+  const csScript = buildWindowsCSharpPowerShellScript();
+  assert.match(csScript, /IntPtr blob = IntPtr\.Zero;/);
+  assert.match(csScript, /if \(blob != IntPtr\.Zero\)/);
+
+  // 7. writeAntigravityCredential falls back to compact omitIdToken on Win32 87 & 1783 in addition to Win32 8
+  const tmpRetry = mkdtempSync(path.join(os.tmpdir(), 'dingtu-ag-retry87-'));
+  try {
+    for (const nativeCode of [87, 1783]) {
+      const writesSeen = [];
+      await writeAntigravityCredential(
+        {
+          accessToken: 'ya29.access',
+          refreshToken: '1//0g_refresh',
+          idToken: 'eyJ.id_token_payload_12345',
+          expiry: '2026-12-03T12:00:00Z',
+          email: 'retry@example.com',
+        },
+        {
+          platform: 'win32',
+          homeDir: tmpRetry,
+          appDataDir: tmpRetry,
+          execWindowsCred: async req => {
+            if (req.operation !== 'write') return { ok: true, found: false };
+            const parsedVal = JSON.parse(Buffer.from(req.valueB64, 'base64').toString('utf8'));
+            writesSeen.push(parsedVal);
+            if (writesSeen.length === 1) {
+              return { ok: false, errorCode: 'CREDENTIAL_WRITE_FAILED', details: { win32Code: nativeCode, nativeCode } };
+            }
+            return { ok: true };
+          },
+        },
+      );
+      assert.equal(writesSeen.length, 2, `Win32 ${nativeCode} must trigger single-shot omitIdToken retry`);
+      assert.equal(Object.hasOwn(writesSeen[0], 'id_token'), true);
+      assert.equal(Object.hasOwn(writesSeen[1], 'id_token'), false);
+    }
+  } finally {
+    rmSync(tmpRetry, { recursive: true, force: true });
   }
 });

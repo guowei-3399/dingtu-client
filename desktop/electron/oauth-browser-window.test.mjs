@@ -288,6 +288,17 @@ test('isGoogleAuthUrl recognizes Google auth hosts and webRequest permits safe d
   await new Promise(r => setTimeout(r, 20));
   const ses = [...env.sessions.values()][0];
 
+  // Verify Google auth requests skip Sec-CH-UA* & Accept-Language header mutation while scrubbing clean UA
+  let googleReqHeaders = null;
+  ses.beforeSendHeaders({
+    url: 'https://accounts.google.com/v3/signin/identifier',
+    requestHeaders: { 'Accept-Language': 'en-GB', 'sec-ch-ua': '"Google Chrome";v="137"' },
+  }, res => { googleReqHeaders = res.requestHeaders; });
+  assert.equal(googleReqHeaders['Accept-Language'], 'en-GB');
+  assert.equal(googleReqHeaders['sec-ch-ua'], '"Google Chrome";v="137"');
+  assert.equal(googleReqHeaders['Sec-CH-UA'], undefined);
+  assert.doesNotMatch(googleReqHeaders['User-Agent'], /Electron|dingtu-desktop/);
+
   let dec;
   ses.beforeRequest({ url: 'data:image/svg+xml;base64,PHN2Zz4=' }, r => { dec = r; });
   assert.deepEqual(dec, { cancel: false });
@@ -378,4 +389,59 @@ test('openWebLoginWindow captures metamuse/manus via Bearer header & SPA pageAut
   assert.equal(captured2?.accessToken, jwt);
   assert.deepEqual(captured2?.localStorageSeed, { muse_token: jwt });
   handle2.close();
+});
+
+test('createInAppAuthBrowser tracks activeCount, closes all open windows on closeAll(), and aborts in-flight setup with AUTHORIZATION_CANCELLED', async () => {
+  const env = createMockElectron();
+  const browser = createInAppAuthBrowser({
+    BrowserWindow: env.BrowserWindow,
+    session: env.session,
+    environmentModeProvider: () => 'own_network',
+    proxyReadyProvider: () => false,
+  });
+
+  const h1 = await browser.openOAuthWindow({
+    url: 'https://accounts.google.com/o/oauth2/v2/auth?client_id=1',
+    proxyPolicy: 'direct',
+  });
+  const h2 = await browser.openWebLoginWindow({
+    appId: 'manus',
+    url: 'https://manus.im/',
+    origins: ['https://manus.im'],
+  });
+  assert.equal(browser.activeCount(), 2);
+  assert.ok(h1.ok && h2.ok);
+
+  browser.closeAll();
+  assert.equal(browser.activeCount(), 0);
+  assert.equal(env.windows.every(w => w.isDestroyed()), true);
+
+  // Mid-await barrier: calling closeAll() while createHardenedSession/setProxy is suspended rejects with AUTHORIZATION_CANCELLED
+  let resumeProxy;
+  let clearedCount = 0;
+  const slowSession = {
+    fromPartition(p) {
+      const base = env.session.fromPartition(p);
+      return {
+        ...base,
+        setProxy: () => new Promise(r => { resumeProxy = r; }),
+        clearStorageData: async () => { clearedCount += 1; },
+      };
+    },
+  };
+  const slowBrowser = createInAppAuthBrowser({
+    BrowserWindow: env.BrowserWindow,
+    session: slowSession,
+    environmentModeProvider: () => 'own_network',
+  });
+  const pendingOpen = slowBrowser.openOAuthWindow({
+    url: 'https://accounts.google.com/o/oauth2/v2/auth?client_id=2',
+    proxyPolicy: 'direct',
+  });
+  await new Promise(r => setImmediate(r));
+  slowBrowser.closeAll();
+  resumeProxy();
+  await assert.rejects(pendingOpen, err => err?.code === 'AUTHORIZATION_CANCELLED');
+  assert.equal(slowBrowser.activeCount(), 0);
+  assert.equal(clearedCount, 1);
 });

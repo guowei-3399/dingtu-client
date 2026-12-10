@@ -1,0 +1,18 @@
+FROM alpine:3.20
+
+RUN apk add --no-cache ca-certificates tzdata
+
+# Expect pre-built static dingtu binary and sing-box 1.14.2 binary in build context
+COPY dingtu /usr/local/bin/dingtu
+COPY sing-box /usr/local/lib/dingtu/sing-box
+
+RUN chmod 0755 /usr/local/bin/dingtu /usr/local/lib/dingtu/sing-box \
+    && mkdir -p /var/lib/dingtu /run/dingtu \
+    && chmod 0700 /var/lib/dingtu
+
+ENV DINGTU_STATE_DIR=/var/lib/dingtu
+ENV DINGTU_SING_BOX_BIN=/usr/local/lib/dingtu/sing-box
+
+# Exposes local mixed proxy ONLY on shared container loopback 127.0.0.1:17899
+ENTRYPOINT ["/usr/local/bin/dingtu"]
+CMD ["daemon"]

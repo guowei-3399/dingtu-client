@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createIsolatedBrowserHost, BROWSER_APPLICATIONS, safeResource } from './isolated-browser.mjs';
@@ -297,6 +297,20 @@ test('isolated-browser strips Electron UA, enforces en-US headers, shows window 
   const ses = mainWin.options.webPreferences.session;
   assert.doesNotMatch(ses.userAgentArgs[0].ua, /Electron|dingtu-desktop/);
 
+  // Google Auth URLs skip CDP AND must NOT have Sec-CH-UA* or Accept-Language unilaterally rewritten in onBeforeSendHeaders
+  let googleHeaders;
+  ses.beforeSendHeaders({
+    url: 'https://accounts.google.com/v3/signin/identifier',
+    requestHeaders: {
+      'Accept-Language': 'en-US',
+      'sec-ch-ua': '"Google Chrome";v="137"',
+    },
+  }, res => { googleHeaders = res.requestHeaders; });
+  assert.equal(googleHeaders['Accept-Language'], 'en-US');
+  assert.equal(googleHeaders['sec-ch-ua'], '"Google Chrome";v="137"');
+  assert.equal(googleHeaders['Sec-CH-UA'], undefined);
+  assert.doesNotMatch(googleHeaders['User-Agent'], /Electron|dingtu-desktop/);
+
   // Localhost / LAN port-scan blocker cancels 7890, 17899, localhost, [::1], and RFC1918 targets
   for (const scanUrl of ['http://127.0.0.1:7890/', 'https://127.0.0.1:17899/', 'wss://localhost:7890/', 'https://[::1]:7890/', 'https://192.168.1.1/', 'https://10.0.0.1/', 'https://169.254.169.254/']) {
     let dec;
@@ -482,11 +496,15 @@ test('isolated-browser re-seeds capturedCookies + localStorageSeed and captures 
     constructor() {
       super();
       this.currentUrl = 'about:blank';
+      this.cdpCalls = [];
       this.debugger = {
         attached: false,
         isAttached: () => this.debugger.attached,
         attach: () => { this.debugger.attached = true; },
-        sendCommand: async () => ({}),
+        sendCommand: async (method, params) => {
+          this.cdpCalls.push({ method, params, urlAtCall: this.currentUrl });
+          return {};
+        },
       };
     }
     getURL() { return this.currentUrl; }
@@ -624,11 +642,15 @@ test('probeAccountSession supports metamuse across live window, ses.fetch (with 
     constructor() {
       super();
       this.currentUrl = 'about:blank';
+      this.cdpCalls = [];
       this.debugger = {
         attached: false,
         isAttached: () => this.debugger.attached,
         attach: () => { this.debugger.attached = true; },
-        sendCommand: async () => ({}),
+        sendCommand: async (method, params) => {
+          this.cdpCalls.push({ method, params, urlAtCall: this.currentUrl });
+          return {};
+        },
       };
     }
     getURL() { return this.currentUrl; }
@@ -734,7 +756,9 @@ test('probeAccountSession supports metamuse across live window, ses.fetch (with 
   assert.equal(resBg?.sessionVerified, true);
   assert.equal(resBg?.viewerId, '6677889900');
   assert.equal(resBg?.usageData?.subscription?.subscriptionType, 'FREE');
-  assert.equal(windows.some(w => w.webContents.currentUrl === 'https://muse.ai/' && w.destroyed), true);
+  const bgWin = windows.find(w => w.webContents.currentUrl === 'https://muse.ai/' && w.destroyed);
+  assert.ok(bgWin);
+  assert.equal(bgWin.webContents.cdpCalls.length, 0);
 
   // 3. Live open container window executes in-page probe and passes pageAuth through detectAuthorizedWebSession
   await host.open({ appId: 'metamuse', instanceId: 'live-slot', appShell: true });
@@ -745,4 +769,71 @@ test('probeAccountSession supports metamuse across live window, ses.fetch (with 
   assert.equal(resLive?.usageData?.subscription?.topupTotal, 40000000);
 
   await host.closeAll();
+});
+
+test('isolated-browser opens persistent partition and chrome_app in safe_tunnel without writing geo spoofing files', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-iso-geo-'));
+  try {
+    const sessions = new Map();
+    class Contents extends EventEmitter {
+      setWindowOpenHandler() {}
+      stop() {}
+    }
+    class Window extends EventEmitter {
+      constructor(options) { super(); this.options = options; this.webContents = new Contents(); this.destroyed = false; }
+      async loadURL() {}
+      show() {}
+      focus() {}
+      isDestroyed() { return this.destroyed; }
+      destroy() { this.destroyed = true; this.emit('closed'); }
+    }
+    const session = {
+      fromPartition(partition) {
+        if (!sessions.has(partition)) {
+          const ses = new EventEmitter();
+          ses.partition = partition;
+          ses.webRequest = { onBeforeRequest() {}, onBeforeSendHeaders() {} };
+          ses.setProxy = async () => {};
+          ses.closeAllConnections = async () => {};
+          ses.setPermissionRequestHandler = () => {};
+          ses.setPermissionCheckHandler = () => {};
+          sessions.set(partition, ses);
+        }
+        return sessions.get(partition);
+      },
+    };
+    const host = createIsolatedBrowserHost({
+      BrowserWindow: Window,
+      session,
+      isAuthenticated: () => true,
+      isProxyReady: () => true,
+      scopeProvider: () => 'scope-iso-f',
+      profileRootDir: tmp,
+      environmentModeProvider: () => 'safe_tunnel',
+      findChromium: () => ({ browser: 'chrome', executablePath: 'C:\\Chrome\\chrome.exe' }),
+      spawnImpl: () => {
+        const c = new EventEmitter();
+        c.pid = 88101;
+        c.kill = () => {};
+        return c;
+      },
+    });
+
+    await host.open({ appId: 'claude', instanceId: 'main', engine: 'electron' });
+    const partNames = [...sessions.keys()].map(k => k.replace(/^persist:/, ''));
+    assert.equal(partNames.length, 1);
+    const elecPartDir = path.join(tmp, 'Partitions', partNames[0]);
+    assert.equal(existsSync(path.join(elecPartDir, 'Preferences')), false);
+    assert.equal(existsSync(path.join(elecPartDir, 'Local State')), false);
+
+    await host.open({ appId: 'chatgpt', instanceId: 'main', engine: 'chrome_app' });
+    const appFolders = readdirSync(path.join(tmp, 'chrome-app-profiles'));
+    assert.equal(appFolders.length, 1);
+    const chromeAppDir = path.join(tmp, 'chrome-app-profiles', appFolders[0]);
+    assert.equal(existsSync(path.join(chromeAppDir, 'Default', 'Preferences')), false);
+    assert.equal(existsSync(path.join(chromeAppDir, 'Local State')), false);
+    await host.closeAll();
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

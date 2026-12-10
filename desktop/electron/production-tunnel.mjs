@@ -2,6 +2,7 @@ import {createHash,createPrivateKey,createPublicKey,sign,verify} from 'node:cryp
 import {validateTunnelConfig} from './local-proxy.mjs';
 import {validateProductionConfigPolicy} from './production-config-policy.mjs';
 import {directFetch} from './direct-http.mjs';
+import {getServerAlignedNow} from './control-client.mjs';
 
 const CONFIG_PATH='/api/v1/client/tunnel/config';
 const MAX_BYTES=1024*1024;
@@ -56,7 +57,7 @@ export function productionConfigSigningInput(value) {
   ].join('\n'),'utf8');
 }
 
-export function createProductionTunnelClient({origin,trustedKeys,fetch:fetchImpl=directFetch,now=Date.now,timeoutMs=15000}={}) {
+export function createProductionTunnelClient({origin,trustedKeys,fetch:fetchImpl=directFetch,now=()=>getServerAlignedNow(),timeoutMs=15000}={}) {
   let base;
   try {
     const url=new URL(origin);
@@ -93,7 +94,8 @@ export function createProductionTunnelClient({origin,trustedKeys,fetch:fetchImpl
         ||typeof envelope.signature.value!=='string'||!/^[A-Za-z0-9_-]{86}$/.test(envelope.signature.value))throw verifyInvalid();
     if(typeof envelope.expiresAt!=='string')throw verifyInvalid();
     const until=Date.parse(envelope.expiresAt);
-    if(!Number.isFinite(until)||envelope.expiresAt!==new Date(until).toISOString()||until<=now()||until>now()+MAX_CONFIG_TTL_MS)throw verifyInvalid();
+    const currentNow=Math.round(now());
+    if(!Number.isFinite(until)||envelope.expiresAt!==new Date(until).toISOString()||until<=currentNow||until>currentNow+MAX_CONFIG_TTL_MS)throw verifyInvalid();
     const key=pins.get(envelope.signature.keyId);
     const signature=Buffer.from(envelope.signature.value,'base64url');
     if(!key||signature.length!==64||signature.toString('base64url')!==envelope.signature.value
@@ -111,7 +113,7 @@ export function createProductionTunnelClient({origin,trustedKeys,fetch:fetchImpl
   }
 
   async function getConfig({authorizationHandle,expiresAt,deviceId,privateKeyJwk}={}) {
-    const at=now();
+    const at=Math.round(now());
     if(typeof authorizationHandle!=='string'||!authorizationHandle.startsWith('pah_')||!encodedBytes(authorizationHandle.slice(4),32)
         ||typeof deviceId!=='string'||!UUID.test(deviceId)
         ||!Number.isSafeInteger(at)||!/^[0-9]{13}$/.test(String(at))

@@ -121,6 +121,9 @@ export function createInAppAuthBrowser({
     throw fail('BROWSER_CONFIGURATION_INVALID', '内置授权浏览器配置无效。');
   }
 
+  const activeHandles = new Set();
+  let closeEpoch = 0;
+
   function resolveProxyPolicy({ proxyPolicy, useSafeTunnelProxy }) {
     if (proxyPolicy !== undefined && proxyPolicy !== null) {
       if (!['tunnel', 'direct', 'system'].includes(proxyPolicy)) {
@@ -168,13 +171,14 @@ export function createInAppAuthBrowser({
       }
       callback({ cancel: isNonPublicLocalUrl(raw, loopbackSet) });
     });
-    if (typeof onObserveRequestHeaders === 'function') {
-      authSession.webRequest?.onBeforeSendHeaders?.((details, callback) => {
-        const headers = { ...(details.requestHeaders || {}) };
+    authSession.webRequest?.onBeforeSendHeaders?.((details, callback) => {
+      const headers = { ...(details.requestHeaders || {}) };
+      headers['User-Agent'] = cleanUa;
+      if (typeof onObserveRequestHeaders === 'function') {
         try { onObserveRequestHeaders(details.url, headers); } catch {}
-        callback({ requestHeaders: headers });
-      });
-    }
+      }
+      callback({ requestHeaders: headers });
+    });
 
     if (resolvedPolicy === 'tunnel') {
       await authSession.setProxy?.({
@@ -273,6 +277,7 @@ export function createInAppAuthBrowser({
       throw fail('BROWSER_URL_NOT_ALLOWED', '该内置授权地址不被允许。');
     }
 
+    const startedEpoch = closeEpoch;
     const { authSession, cleanUa, webPreferences } = await createBasicSession({
       appId,
       partitionPrefix: 'dingtu-oauth',
@@ -280,6 +285,10 @@ export function createInAppAuthBrowser({
       useSafeTunnelProxy,
       allowedLoopbackOrigins: loopbackSet,
     });
+    if (startedEpoch !== closeEpoch) {
+      authSession.clearStorageData?.().catch(() => {});
+      throw fail('AUTHORIZATION_CANCELLED', '内置授权窗口已随环境切换关闭。');
+    }
     const parent = resolveParentWindow();
     const win = new BrowserWindow({
       width: 560,
@@ -294,16 +303,30 @@ export function createInAppAuthBrowser({
     const childWindows = new Set();
     let closedByCaller = false;
     let cleanedUp = false;
+    let handleRecord = null;
 
     const cleanup = () => {
       if (cleanedUp) return;
       cleanedUp = true;
+      if (handleRecord) activeHandles.delete(handleRecord);
       for (const cw of [...childWindows]) {
         try { if (!cw.isDestroyed?.()) cw.close(); } catch {}
       }
       childWindows.clear();
       authSession.clearStorageData?.().catch(() => {});
     };
+
+    const closeHandle = () => {
+      closedByCaller = true;
+      if (handleRecord) activeHandles.delete(handleRecord);
+      if (!win.isDestroyed?.()) {
+        try { win.close(); } catch { try { win.destroy?.(); } catch {} }
+      } else {
+        cleanup();
+      }
+    };
+    handleRecord = { close: closeHandle, win };
+    activeHandles.add(handleRecord);
 
     attachWindowGuards(win, { cleanUa, loopbackSet, childWindows, webPreferences });
 
@@ -326,16 +349,14 @@ export function createInAppAuthBrowser({
       }
     }
 
+    if (startedEpoch !== closeEpoch) {
+      closeHandle();
+      throw fail('AUTHORIZATION_CANCELLED', '内置授权窗口已随环境切换关闭。');
+    }
+
     return Object.freeze({
       ok: true,
-      close: () => {
-        closedByCaller = true;
-        if (!win.isDestroyed?.()) {
-          win.close();
-        } else {
-          cleanup();
-        }
-      },
+      close: closeHandle,
     });
   }
 
@@ -367,6 +388,7 @@ export function createInAppAuthBrowser({
     };
 
     let observedBearerToken = null;
+    const startedEpoch = closeEpoch;
     const { authSession, cleanUa, webPreferences } = await createBasicSession({
       appId,
       partitionPrefix: 'dingtu-weblogin',
@@ -377,6 +399,10 @@ export function createInAppAuthBrowser({
         if (tok) observedBearerToken = tok;
       },
     });
+    if (startedEpoch !== closeEpoch) {
+      authSession.clearStorageData?.().catch(() => {});
+      throw fail('AUTHORIZATION_CANCELLED', '内置登录窗口已随环境切换关闭。');
+    }
     const parent = resolveParentWindow();
     const win = new BrowserWindow({
       width: 540,
@@ -392,9 +418,11 @@ export function createInAppAuthBrowser({
     let finished = false;
     let probing = false;
     let timer = null;
+    let handleRecord = null;
 
     const cleanup = () => {
       observedBearerToken = null;
+      if (handleRecord) activeHandles.delete(handleRecord);
       if (timer) {
         clearInterval(timer);
         timer = null;
@@ -405,6 +433,16 @@ export function createInAppAuthBrowser({
       childWindows.clear();
       authSession.clearStorageData?.().catch(() => {});
     };
+
+    const closeHandle = () => {
+      finished = true;
+      cleanup();
+      if (!win.isDestroyed?.()) {
+        try { win.close(); } catch { try { win.destroy?.(); } catch {} }
+      }
+    };
+    handleRecord = { close: closeHandle, win };
+    activeHandles.add(handleRecord);
 
     attachWindowGuards(win, { cleanUa, loopbackSet, childWindows, webPreferences });
 
@@ -544,13 +582,14 @@ export function createInAppAuthBrowser({
       }
     }
 
+    if (startedEpoch !== closeEpoch) {
+      closeHandle();
+      throw fail('AUTHORIZATION_CANCELLED', '内置登录窗口已随环境切换关闭。');
+    }
+
     return Object.freeze({
       ok: true,
-      close: () => {
-        finished = true;
-        cleanup();
-        if (!win.isDestroyed?.()) win.close();
-      },
+      close: closeHandle,
       focus: () => {
         if (win.isDestroyed?.()) return false;
         try {
@@ -566,8 +605,19 @@ export function createInAppAuthBrowser({
     });
   }
 
+  function closeAll() {
+    closeEpoch += 1;
+    const handles = [...activeHandles];
+    activeHandles.clear();
+    for (const handle of handles) {
+      try { handle.close(); } catch {}
+    }
+  }
+
   return Object.freeze({
     openOAuthWindow,
     openWebLoginWindow,
+    closeAll,
+    activeCount: () => activeHandles.size,
   });
 }

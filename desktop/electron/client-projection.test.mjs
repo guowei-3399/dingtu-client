@@ -372,8 +372,16 @@ test('v1.29 projectOverview supports optional traffic projection, enforces unkno
     { ...baseOverview, traffic: { status: 'known', limitBytes: 100, usedBytes: 0, remainingBytes: 100, period: 'weekly', resetAt: null, lastReportedAt: null } },
     { ...baseOverview, traffic: { status: 'known', limitBytes: 100, usedBytes: 0, remainingBytes: 100, period: 'monthly', resetAt: 'bad-date', lastReportedAt: null } },
     { ...baseOverview, traffic: { status: 'known', limitBytes: 100, usedBytes: 0, remainingBytes: 100, period: 'monthly', resetAt: null, lastReportedAt: null, extraKey: true } },
+    { ...baseOverview, activeEnvironmentMode: 'cf_worker' },
+    { ...baseOverview, activeEnvironmentMode: 'strong_tun' },
+    { ...baseOverview, activeEnvironmentMode: 'tun' },
   ]) {
     assert.throws(() => projectClientRead('overview', badPayload), { code: 'INVALID_RESPONSE' });
+  }
+
+  for (const mode of ['safe_tunnel', 'own_network', null]) {
+    const projected = projectClientRead('overview', { ...baseOverview, activeEnvironmentMode: mode });
+    assert.equal(projected.activeEnvironmentMode, mode);
   }
 });
 

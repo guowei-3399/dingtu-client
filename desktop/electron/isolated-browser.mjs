@@ -109,6 +109,7 @@ export function createIsolatedBrowserHost({
       headerHookAttached.add(ses);
       ses.webRequest.onBeforeSendHeaders((details, callback) => {
         const headers = { ...(details.requestHeaders || {}) };
+        headers['User-Agent'] = cleanUa;
         const observer = sessionBearerObservers.get(ses);
         if (typeof observer === 'function') {
           try { observer(details.url, headers); } catch {}
@@ -498,9 +499,10 @@ export function createIsolatedBrowserHost({
     let record = records.get(recordKey);
     if (!record) {
       if (records.size + chromeAppRecords.size >= 16) throw fail('BROWSER_LIMIT_REACHED', '打开的隔离浏览器实例已达到上限。');
+      const partitionName = 'dingtu-browser-' + partitionHash;
       record = {
         scope, epoch, mode, appId: input.appId, appName: entry.name, instanceId: input.instanceId, appShell,
-        valid: true, ses: session.fromPartition('persist:dingtu-browser-' + partitionHash),
+        valid: true, ses: session.fromPartition('persist:' + partitionName),
         windows: new Set(), main: null, pending: null,
         lastCapturedDigest: null, lastProbedCookieDigest: null, lastProfileCaptured: false, lastProbedUrl: null,
         observedBearerToken: null, pendingLocalStorageSeed: null, localStorageSeedApplied: false,

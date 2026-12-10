@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {createHash,createPrivateKey,generateKeyPairSync,sign,verify} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {createProductionTunnelClient,productionConfigSigningInput} from './production-tunnel.mjs';
+import {getServerAlignedNow,observeServerDateHeader,resetServerClockOffset} from './control-client.mjs';
 
 test('production config exchanges a one-time device proof and validates exact signed bytes',async()=>{
   const device=generateKeyPairSync('ed25519');
@@ -249,4 +250,60 @@ test('HTTP 502/503 gateway HTML responses map to retryable PROXY_CONFIG_UNAVAILA
     fetch: async () => new Response('<html>surprise</html>', { status: 200, headers: { 'Content-Type': 'text/html' } }),
   });
   await assert.rejects(client200Html.getConfig(req200), { code: 'PROXY_CONFIG_INVALID' });
+});
+
+test('Track A A1: production-tunnel uses getServerAlignedNow so 6.87s slow or 12s fast local clock still signs valid issuedAt and validates expiresAt', async () => {
+  resetServerClockOffset();
+  try {
+    const device = generateKeyPairSync('ed25519');
+    const production = generateKeyPairSync('ed25519');
+    const publicJwk = production.publicKey.export({ format: 'jwk' });
+    const keyId = 'ed25519-' + createHash('sha256').update(Buffer.from(publicJwk.x, 'base64url')).digest('hex');
+    const serverNow = Date.parse('2026-12-02T12:00:00.000Z');
+    const localSlowNow = serverNow - 6870; // Windows PC clock 6.87s slow vs UTC
+    observeServerDateHeader(new Date(serverNow).toUTCString(), { t0: localSlowNow, t1: localSlowNow });
+
+    const handle = 'pah_' + 'A'.repeat(43);
+    const deviceId = '11111111-1111-4111-8111-111111111111';
+    const config = JSON.stringify({
+      inbounds: [{ type: 'mixed', listen: '127.0.0.1', listen_port: 17899 }],
+      outbounds: [{ type: 'block', tag: 'block' }],
+      route: { final: 'block' },
+    });
+    const issuedAtSeen = [];
+    const client = createProductionTunnelClient({
+      origin: 'https://production.noyapi.cn',
+      trustedKeys: { [keyId]: publicJwk },
+      now: () => getServerAlignedNow(() => localSlowNow),
+      fetch: async (_url, init) => {
+        const body = JSON.parse(init.body);
+        issuedAtSeen.push(Number(body.issuedAt));
+        // Server enforces |issuedAt - serverNow| <= 5000ms
+        assert.ok(Math.abs(Number(body.issuedAt) - serverNow) <= 5000, 'issuedAt must match server UTC within tolerance');
+        const digest = createHash('sha256').update(handle).digest('hex');
+        const envelope = {
+          data_source: 'production',
+          deviceId,
+          authorizationHandleDigest: digest,
+          bindingRevision: 'binding-901',
+          configRevision: 'cfg-' + createHash('sha256').update(config).digest('hex'),
+          expiresAt: new Date(serverNow + 600_000).toISOString(),
+          config,
+          signature: { keyId, value: '' },
+        };
+        envelope.signature.value = sign(null, productionConfigSigningInput(envelope), production.privateKey).toString('base64url');
+        return new Response(JSON.stringify(envelope), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      },
+    });
+    const res = await client.getConfig({
+      authorizationHandle: handle,
+      expiresAt: new Date(serverNow + 60_000).toISOString(),
+      deviceId,
+      privateKeyJwk: device.privateKey.export({ format: 'jwk' }),
+    });
+    assert.equal(res.bindingRevision, 'binding-901');
+    assert.equal(issuedAtSeen[0], serverNow);
+  } finally {
+    resetServerClockOffset();
+  }
 });

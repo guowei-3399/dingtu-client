@@ -1,0 +1,27 @@
+[Unit]
+Description=Dingtu Linux Server Proxy & Tunnel Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/dingtu daemon
+Restart=always
+RestartSec=3
+TimeoutStopSec=10
+
+# Least-privilege runtime and state directories
+RuntimeDirectory=dingtu
+RuntimeDirectoryMode=0750
+StateDirectory=dingtu
+StateDirectoryMode=0700
+
+# Hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/dingtu /run/dingtu
+
+[Install]
+WantedBy=multi-user.target

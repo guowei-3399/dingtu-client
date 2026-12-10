@@ -937,10 +937,19 @@ test('portal.open only opens main-process allowlisted portal paths and rejects a
   assert.equal(r2.ok, true);
   const r3 = await invoke(h.event(), { operation: 'portal.open', target: 'console' });
   assert.equal(r3.ok, true);
+  const r4 = await invoke(h.event(), { operation: 'portal.open', target: 'register' });
+  assert.equal(r4.ok, true);
+  const r5 = await invoke(h.event(), { operation: 'portal.open', target: 'renew' });
+  assert.equal(r5.ok, true);
+  const r6 = await invoke(h.event(), { operation: 'portal.open', target: 'topup' });
+  assert.equal(r6.ok, true);
   assert.deepEqual(openedUrls, [
     'https://dingtu.noyapi.cn/console?tab=orders',
     'https://dingtu.noyapi.cn/pricing',
     'https://dingtu.noyapi.cn/console',
+    'https://dingtu.noyapi.cn/register',
+    'https://dingtu.noyapi.cn/console?tab=orders&focus=plans',
+    'https://dingtu.noyapi.cn/console?tab=orders&focus=traffic_topup',
   ]);
 
   for (const badMsg of [
@@ -953,7 +962,47 @@ test('portal.open only opens main-process allowlisted portal paths and rejects a
     assert.equal(res.ok, false);
     assert.equal(res.error.code, 'IPC_MESSAGE_INVALID');
   }
-  assert.equal(openedUrls.length, 3);
+  assert.equal(openedUrls.length, 6);
+
+  // v1.46 §40: subscriptionReason + expiresAt passthrough + non-generic copy on auth.login & proxy.start
+  const hSub = harness();
+  hSub.host.login = async () => {
+    throw Object.assign(new Error('raw'), {
+      code: 'ACCOUNT_DISABLED',
+      status: 403,
+      requestId: 'req_unsub_1',
+      details: { subscriptionReason: 'unsubscribed', expiresAt: null, secretField: 'drop' },
+    });
+  };
+  const proxyMock = {
+    start: async () => {
+      throw Object.assign(new Error('raw'), {
+        code: 'SUBSCRIPTION_DISABLED',
+        status: 403,
+        requestId: 'req_exp_1',
+        details: { subscriptionReason: 'subscription_expired', expiresAt: '2026-11-30T10:00:00.000Z' },
+      });
+    },
+    stop: async () => {},
+    status: () => ({ state: 'stopped' }),
+  };
+  registerDesktopIpc({ ...hSub, proxy: proxyMock, portalUrl: 'https://noyapi.cn/assistant/' });
+  const subInvoke = hSub.handlers.get(DESKTOP_CHANNEL);
+  const loginUnsub = await subInvoke(hSub.event(), { operation: 'auth.login' });
+  assert.equal(loginUnsub.ok, false);
+  assert.equal(loginUnsub.error.code, 'ACCOUNT_DISABLED');
+  assert.match(loginUnsub.error.message, /尚未开通套餐/);
+  assert.doesNotMatch(loginUnsub.error.message, /请联系运营确认/);
+  assert.deepEqual(loginUnsub.error.details, { subscriptionReason: 'unsubscribed', expiresAt: null });
+
+  const startExp = await subInvoke(hSub.event(), { operation: 'proxy.start' });
+  assert.equal(startExp.ok, false);
+  assert.equal(startExp.error.code, 'SUBSCRIPTION_DISABLED');
+  assert.match(startExp.error.message, /已到期/);
+  assert.deepEqual(startExp.error.details, {
+    subscriptionReason: 'subscription_expired',
+    expiresAt: '2026-11-30T10:00:00.000Z',
+  });
 
   const h2 = harness();
   registerDesktopIpc({
@@ -1528,4 +1577,170 @@ test('desktop-ipc validates antigravityComposerCapsule toggle and coordinates ag
   assert.ok(capsuleCalls.some(c => c[0] === 'attach' && c[3] === 43123));
   assert.ok(capsuleCalls.some(c => c[0] === 'detach' && c[1] === 'ag-main' && c[2] === true));
   assert.ok(capsuleCalls.some(c => c[0] === 'setEnabled' && c[1] === true));
+});
+
+test('desktop-ipc wires agent path management, session-deduped agent_not_installed telemetry, floatingCard ops, and accounts recycle bin', async () => {
+  const h = harness();
+  const telemetryEvents = [];
+  const pathStoreState = { scannedAt: '2026-12-01T00:00:00.000Z', entries: {} };
+  let cardState = { open: false, compact: false };
+  let cardPushCount = 0;
+  let capsulePushApps = [];
+  let recycleItems = [
+    { deletedId: 'del_0123456789abcdef', deletedAt: '2026-12-01T00:00:00.000Z', appId: 'antigravity', originalId: 'ag-old', label: 'old@dingtu.test' },
+  ];
+  let settingsState = { autoRefreshMinutes: 5, activeAppId: null, customDataDirs: {}, webContainerEngine: 'electron', antigravityComposerCapsule: false, codexComposerCapsule: false, floatingQuotaCard: false };
+  const quotaRefreshCalls = [];
+  let pickReturn = 'C:\\Custom\\Antigravity\\Antigravity.exe';
+
+  registerDesktopIpc({
+    ...h,
+    portalUrl: 'https://noyapi.cn/assistant/',
+    telemetry: {
+      recordEvent: ev => telemetryEvents.push(ev),
+    },
+    launchPaths: {
+      list: () => ({ ...pathStoreState, entries: { ...pathStoreState.entries } }),
+      setManual: (appId, filePath) => {
+        pathStoreState.entries[appId] = { path: filePath, source: 'manual', updatedAt: '2026-12-01T00:01:00.000Z' };
+        return pathStoreState.entries[appId];
+      },
+      clear: appId => {
+        delete pathStoreState.entries[appId];
+      },
+    },
+    pickExecutable: async () => pickReturn,
+    agents: {
+      inspect: async appId => {
+        const manual = pathStoreState.entries[appId];
+        if (manual?.path) {
+          return {
+            appId,
+            status: 'installed',
+            path: manual.path,
+            command: manual.path,
+            source: 'manual',
+            activation: 'restart-required',
+          };
+        }
+        return {
+          appId,
+          status: 'not-installed',
+          activation: 'restart-required',
+          command: appId,
+        };
+      },
+    },
+    floatingCard: {
+      status: () => ({ ...cardState }),
+      toggle: async visible => {
+        cardState.open = typeof visible === 'boolean' ? visible : !cardState.open;
+        return { ...cardState };
+      },
+      pushUpdate: () => { cardPushCount += 1; },
+    },
+    composerCapsule: {
+      pushQuotaSnapshot: async appId => { capsulePushApps.push(appId); return 1; },
+    },
+    accounts: {
+      settingsGet: async () => ({ ...settingsState }),
+      settingsUpdate: async patch => {
+        if (typeof patch.floatingQuotaCard === 'boolean') settingsState.floatingQuotaCard = patch.floatingQuotaCard;
+        if (patch.activeAppId !== undefined) settingsState.activeAppId = patch.activeAppId;
+        return { ...settingsState };
+      },
+      getAutoRefreshTarget: () => ({ appId: 'antigravity', accountId: 'ag-1' }),
+      refreshQuota: async args => { quotaRefreshCalls.push(args); return { refreshedCount: 1 }; },
+      recycleList: async () => ({ total: recycleItems.length, items: recycleItems }),
+      recycleRestore: async ({ deletedId }) => {
+        const idx = recycleItems.findIndex(x => x.deletedId === deletedId);
+        const restored = recycleItems.splice(idx, 1)[0];
+        return { restored: true, appId: restored.appId, account: { id: restored.originalId, appId: restored.appId } };
+      },
+      recyclePurge: async ({ deletedId, all }) => {
+        const before = recycleItems.length;
+        if (all) recycleItems = [];
+        else recycleItems = recycleItems.filter(x => x.deletedId !== deletedId);
+        return { purgedCount: before - recycleItems.length, total: recycleItems.length, items: recycleItems };
+      },
+    },
+  });
+  const invoke = h.handlers.get(DESKTOP_CHANNEL);
+
+  // 1. agent.inspect not-installed emits agent_not_installed telemetry ONCE per appId per session with zero local paths
+  const miss1 = await invoke(h.event(), { operation: 'agent.inspect', appId: 'claude-code' });
+  const miss2 = await invoke(h.event(), { operation: 'agent.inspect', appId: 'claude-code' });
+  assert.equal(miss1.ok, true);
+  assert.equal(miss1.value.status, 'not-installed');
+  assert.equal(miss2.ok, true);
+  const notInstalledEvents = telemetryEvents.filter(e => e.action === 'agent_not_installed' && e.appId === 'claude-code');
+  assert.equal(notInstalledEvents.length, 1);
+  assert.equal(notInstalledEvents[0].errorCode, 'APP_NOT_INSTALLED');
+  assert.doesNotMatch(JSON.stringify(notInstalledEvents), /C:\\|Users|Program Files|AppData/i);
+
+  // 2. agent.pathPick (cancelled & selected), pathSet, pathsList, pathClear
+  pickReturn = null;
+  const pickCancel = await invoke(h.event(), { operation: 'agent.pathPick', appId: 'antigravity' });
+  assert.equal(pickCancel.ok, true);
+  assert.equal(pickCancel.value.cancelled, true);
+
+  pickReturn = 'C:\\Custom\\Antigravity\\Antigravity.exe';
+  const pickOk = await invoke(h.event(), { operation: 'agent.pathPick', appId: 'antigravity' });
+  assert.equal(pickOk.ok, true);
+  assert.equal(pickOk.value.cancelled, false);
+  assert.equal(pickOk.value.entry.source, 'manual');
+  assert.equal(pickOk.value.inspection.source, 'manual');
+
+  const pathSetRes = await invoke(h.event(), { operation: 'agent.pathSet', appId: 'codex-cli', filePath: 'D:\\Tools\\codex.exe' });
+  assert.equal(pathSetRes.ok, true);
+  assert.equal(pathSetRes.value.entry.path, 'D:\\Tools\\codex.exe');
+
+  const pathsListRes = await invoke(h.event(), { operation: 'agent.pathsList' });
+  assert.equal(pathsListRes.ok, true);
+  assert.equal(pathsListRes.value.entries['codex-cli'].path, 'D:\\Tools\\codex.exe');
+
+  const pathClearRes = await invoke(h.event(), { operation: 'agent.pathClear', appId: 'codex-cli' });
+  assert.equal(pathClearRes.ok, true);
+  assert.equal(pathClearRes.value.cleared, true);
+  assert.equal(pathClearRes.value.inspection.status, 'not-installed');
+
+  // 3. floatingCard.* (status, toggle persists settingsUpdate, refresh updates card + codex capsule, focusMain focuses window)
+  assert.deepEqual((await invoke(h.event(), { operation: 'floatingCard.status' })).value, { open: false, compact: false });
+  const toggleOn = await invoke(h.event(), { operation: 'floatingCard.toggle', visible: true });
+  assert.equal(toggleOn.ok, true);
+  assert.equal(toggleOn.value.open, true);
+  assert.equal(settingsState.floatingQuotaCard, true);
+
+  const cardRefresh = await invoke(h.event(), { operation: 'floatingCard.refresh' });
+  assert.equal(cardRefresh.ok, true);
+  assert.deepEqual(quotaRefreshCalls, [{ appId: 'antigravity', accountId: 'ag-1' }]);
+  assert.ok(cardPushCount >= 1);
+  assert.ok(capsulePushApps.includes('codex-desktop'));
+
+  const setActiveApp = await invoke(h.event(), { operation: 'accounts.settingsUpdate', activeAppId: 'codex' });
+  assert.equal(setActiveApp.ok, true);
+  assert.equal(setActiveApp.value.activeAppId, 'codex');
+  const clearActiveApp = await invoke(h.event(), { operation: 'accounts.settingsUpdate', activeAppId: null });
+  assert.equal(clearActiveApp.ok, true);
+  assert.equal(clearActiveApp.value.activeAppId, null);
+
+  const focusRes = await invoke(h.event(), { operation: 'floatingCard.focusMain' });
+  assert.deepEqual(focusRes, { ok: true, value: { focused: true } });
+
+  // 4. accounts.recycleList, recycleRestore, recyclePurge
+  const recList = await invoke(h.event(), { operation: 'accounts.recycleList', appId: 'antigravity' });
+  assert.equal(recList.ok, true);
+  assert.equal(recList.value.items.length, 1);
+
+  const pushBeforeRestore = cardPushCount;
+  const recRestore = await invoke(h.event(), { operation: 'accounts.recycleRestore', deletedId: 'del_0123456789abcdef' });
+  assert.equal(recRestore.ok, true);
+  assert.equal(recRestore.value.restored, true);
+  assert.ok(cardPushCount > pushBeforeRestore);
+
+  recycleItems.push({ deletedId: 'del_fedcba9876543210', deletedAt: '2026-12-01T00:00:00.000Z', appId: 'codex', originalId: 'cx-old', label: 'cx@dingtu.test' });
+  const recPurge = await invoke(h.event(), { operation: 'accounts.recyclePurge', deletedId: 'del_fedcba9876543210' });
+  assert.equal(recPurge.ok, true);
+  assert.equal(recPurge.value.purgedCount, 1);
+  assert.equal(recPurge.value.total, 0);
 });

@@ -259,8 +259,9 @@ export function createLocalProxySupervisor({
     spawnedProc.once('exit', (code, signal) => {
       if (child !== spawnedProc) return;
       child = null;
+      let expectedStop = false;
       if (lastExit !== 'listen_timeout') {
-        const expectedStop = state === 'stopping' || code === 0;
+        expectedStop = state === 'stopping' || code === 0;
         state = expectedStop ? 'stopped' : 'failed';
         lastExit = signal ? `signal:${signal}` : `code:${code ?? 'unknown'}`;
         lastExitCategory = expectedStop ? null : classifyStderr('PROXY_FRONTEND_EXITED');
@@ -469,8 +470,9 @@ export function createLocalProxySupervisor({
           return;
         }
         child = null;
+        let expectedStop = false;
         if (lastExit !== 'listen_timeout') {
-          const expectedStop = state === 'stopping' || code === 0;
+          expectedStop = state === 'stopping' || code === 0;
           state = expectedStop ? 'stopped' : 'failed';
           lastExit = signal ? `signal:${signal}` : `code:${code ?? 'unknown'}`;
           lastExitCategory = expectedStop ? null : classifyNextStderr('PROXY_FRONTEND_EXITED');

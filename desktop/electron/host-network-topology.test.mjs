@@ -4,6 +4,8 @@ import {
   analyzeNetworkInterfaces,
   computeNetworkTopologyFingerprint,
   createHostNetworkTopologyDetector,
+  extractActiveThirdPartyTunRoutesFromPosix,
+  extractActiveThirdPartyTunRoutesFromWindows,
   isNonPhysicalInterfaceName,
   isThirdPartyTunInterfaceName,
   isUsablePhysicalIpv4,
@@ -11,6 +13,7 @@ import {
   parseDarwinScutilProxy,
   parseWindowsProxyServer,
   parseWindowsRegInternetSettings,
+  parseWindowsRoutePrint,
   pickPhysicalInterfaceFromPosixRoute,
   pickPhysicalInterfaceFromWindowsRoutes,
 } from './host-network-topology.mjs';
@@ -64,6 +67,24 @@ test('analyzeNetworkInterfaces detects Windows Clash Verge Meta TUN (198.18.0.1)
   }, { platform: 'darwin' });
   assert.equal(darwinIdle.thirdPartyTun.detected, false);
   assert.equal(darwinIdle.physicalCandidates[0].name, 'en0');
+
+  // Idle WireGuard / Tailscale / Clash virtual adapter without 198.18.0.0/16 and without active default route MUST NOT false-positive
+  const winIdleVpn = analyzeNetworkInterfaces({
+    WireGuard: [{ family: 'IPv4', address: '10.8.0.2', internal: false }],
+    Tailscale: [{ family: 'IPv4', address: '100.64.10.2', internal: false }],
+    Meta: [{ family: 'IPv4', address: '172.16.0.2', internal: false }],
+    '以太网': [{ family: 'IPv4', address: '192.168.1.4', internal: false }],
+  }, { platform: 'win32' });
+  assert.equal(winIdleVpn.thirdPartyTun.detected, false);
+  assert.deepEqual(winIdleVpn.thirdPartyTun.interfaces, []);
+
+  // When a third-party TUN adapter DOES hold an active 0.0.0.0/0 or 0.0.0.0/1 default route, detected IS true
+  const winActiveWg = analyzeNetworkInterfaces({
+    WireGuard: [{ family: 'IPv4', address: '10.8.0.2', internal: false }],
+    '以太网': [{ family: 'IPv4', address: '192.168.1.4', internal: false }],
+  }, { platform: 'win32', activeDefaultRouteInterfaces: ['WireGuard'] });
+  assert.equal(winActiveWg.thirdPartyTun.detected, true);
+  assert.deepEqual(winActiveWg.thirdPartyTun.interfaces, ['WireGuard']);
 
   // macOS active utun3 with 198.18.0.1 IS detected as third-party TUN
   const darwinClash = analyzeNetworkInterfaces({
@@ -152,8 +173,20 @@ test('createHostNetworkTopologyDetector caches within TTL and refreshes on force
     }),
     execFileAsync: async (cmd) => {
       execCalls += 1;
-      if (/powershell/i.test(cmd)) {
-        return { stdout: JSON.stringify([{ InterfaceAlias: '以太网', NextHop: '192.168.1.1', RouteMetric: 0, InterfaceMetric: 25 }]) };
+      if (/route(?:\.exe)?$/i.test(cmd)) {
+        return {
+          stdout: [
+            '===========================================================================',
+            'IPv4 Route Table',
+            '===========================================================================',
+            'Active Routes:',
+            'Network Destination        Netmask          Gateway       Interface  Metric',
+            '          0.0.0.0          0.0.0.0      192.168.1.1      192.168.1.4     25',
+            '===========================================================================',
+            'Persistent Routes:',
+            '  None',
+          ].join('\n'),
+        };
       }
       return {
         stdout: proxyEnabled
@@ -209,4 +242,93 @@ test('C2: computeNetworkTopologyFingerprint detects NIC/IPv4/DNS changes and ret
   assert.notEqual(wifiFp, hotspotFp);
   assert.notEqual(wifiFp, dnsChangedFp);
   assert.notEqual(wifiFp, ethFp);
+});
+
+test('Track A A2.1/A2.3: route.exe print parses EN/ZH routes, never blind-picks physicalCandidates[0], and detects only active default-route/Fake-IP TUN', async () => {
+  const sampleWinRoute = [
+    'IPv4 路由表',
+    '===========================================================================',
+    '活动路由:',
+    '网络目标        网络掩码          网关       接口   跃点数',
+    '          0.0.0.0          0.0.0.0      192.168.1.1      192.168.1.4     35',
+    '          0.0.0.0        128.0.0.0         On-link         10.8.0.2       5',
+    '===========================================================================',
+    '永久路由:',
+    '          0.0.0.0          0.0.0.0      192.168.99.1     192.168.99.2     1',
+  ].join('\n');
+  const parsed = parseWindowsRoutePrint(sampleWinRoute);
+  assert.equal(parsed.length, 2, 'must ignore Persistent Routes / 永久路由');
+  const picked = pickPhysicalInterfaceFromWindowsRoutes(sampleWinRoute, [
+    { name: 'WLAN', ipv4: '192.168.99.2', preferred: true },
+    { name: '以太网', ipv4: '192.168.1.4', preferred: true },
+  ]);
+  assert.equal(picked?.name, '以太网');
+
+  const nicsWithActiveWg = {
+    WireGuard: [{ family: 'IPv4', address: '10.8.0.2', internal: false }],
+    '以太网': [{ family: 'IPv4', address: '192.168.1.4', internal: false }],
+  };
+  assert.deepEqual(extractActiveThirdPartyTunRoutesFromWindows(sampleWinRoute, nicsWithActiveWg), ['WireGuard']);
+  assert.deepEqual(
+    extractActiveThirdPartyTunRoutesFromPosix('0.0.0.0/1 via 10.8.0.1 dev wg0 metric 5\ndefault via 192.168.1.1 dev eth0 metric 100\n', { platform: 'linux' }),
+    ['wg0'],
+  );
+
+  // When OS default route does not match any physical NIC (e.g. route.exe misses or returns only TUN gateway),
+  // detector MUST return physicalInterface: null and physicalSource: 'none' (no alphabetical physicalCandidates[0] blind fallback).
+  const commandsSeen = [];
+  const unresolvedDetector = createHostNetworkTopologyDetector({
+    platform: 'win32',
+    cacheTtlMs: 0,
+    networkInterfaces: () => ({
+      AdapterAlpha: [{ family: 'IPv4', address: '10.10.0.5', internal: false }],
+      WireGuard: [{ family: 'IPv4', address: '10.8.0.2', internal: false }],
+    }),
+    execFileAsync: async (cmd, args) => {
+      commandsSeen.push([cmd, ...args]);
+      if (/route\.exe$/i.test(cmd)) {
+        return { stdout: 'Active Routes:\n  0.0.0.0 0.0.0.0 198.18.0.1 10.8.0.2 1\n' };
+      }
+      return { stdout: '' };
+    },
+  });
+  const snap = await unresolvedDetector.probe({ forceRefresh: true });
+  assert.ok(commandsSeen.some(c => c[0] === 'route.exe' && c[1] === 'print' && c[2] === '0.0.0.0'), 'Windows detector must use route.exe print 0.0.0.0 instead of powershell.exe');
+  assert.equal(commandsSeen.some(c => /powershell/i.test(c[0])), false);
+  assert.equal(snap.physicalInterface, null);
+  assert.equal(snap.physicalIpv4, null);
+  assert.equal(snap.physicalSource, 'none');
+  assert.equal(snap.thirdPartyTun.detected, true);
+  assert.deepEqual(snap.thirdPartyTun.interfaces, ['WireGuard']);
+});
+
+test('all third-party TUN interface names remain non-physical without exempting utun199 or dingtu-tun0', () => {
+  assert.equal(isThirdPartyTunInterfaceName('utun3', 'darwin'), true);
+  assert.equal(isNonPhysicalInterfaceName('utun3', 'darwin'), true);
+  assert.equal(isValidPhysicalInterfaceName('utun3', 'darwin'), false);
+
+  assert.equal(isThirdPartyTunInterfaceName('utun4', 'darwin'), true);
+  assert.equal(isThirdPartyTunInterfaceName('utun3', 'win32'), true);
+
+  const macIfaces = {
+    en0: [{ family: 'IPv4', address: '192.168.1.50', internal: false }],
+  };
+  const cleanMac = analyzeNetworkInterfaces(macIfaces, {
+    platform: 'darwin',
+    activeDefaultRouteInterfaces: extractActiveThirdPartyTunRoutesFromPosix(
+      'default 192.168.1.1 UGScg en0\n',
+      { platform: 'darwin' },
+    ),
+  });
+  assert.equal(cleanMac.thirdPartyTun.detected, false);
+  assert.deepEqual(cleanMac.thirdPartyTun.interfaces, []);
+  assert.deepEqual(cleanMac.physicalCandidates.map(c => c.name), ['en0']);
+
+  const macWithThirdPartyUtun = {
+    en0: [{ family: 'IPv4', address: '192.168.1.50', internal: false }],
+    utun4: [{ family: 'IPv4', address: '198.18.0.1', internal: false }],
+  };
+  const conflictMac = analyzeNetworkInterfaces(macWithThirdPartyUtun, { platform: 'darwin' });
+  assert.equal(conflictMac.thirdPartyTun.detected, true);
+  assert.deepEqual(conflictMac.thirdPartyTun.interfaces, ['utun4']);
 });

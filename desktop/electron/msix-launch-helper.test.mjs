@@ -1,0 +1,216 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  MSIX_LAUNCH_JOB_ARG_PREFIX,
+  extractMsixLaunchJobArg,
+  filterMsixSafeArgs,
+  filterMsixSafeEnv,
+  getDefaultMsixJobDir,
+  isAllowedMsixArg,
+  isAllowedMsixExecutable,
+  runMsixLaunchHelperFromArgv,
+  writeMsixLaunchJob,
+} from './msix-launch-helper.mjs';
+
+test('msix launch helper strips secrets from job files, spawns detached GUI, deletes job, and writes atomic PID receipt', () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-msix-helper-'));
+  try {
+    const filtered = filterMsixSafeEnv({
+      HTTP_PROXY: 'http://127.0.0.1:17899',
+      http_proxy: 'http://127.0.0.1:17899',
+      HTTPS_PROXY: 'http://127.0.0.1:17899',
+      https_proxy: 'http://127.0.0.1:17899',
+      LANGUAGE: 'en_US:en',
+      LC_MESSAGES: 'en_US.UTF-8',
+      LC_CTYPE: 'en_US.UTF-8',
+      LC_NUMERIC: 'en_US.UTF-8',
+      CODEX_HOME: 'C:\\Users\\Demo\\profile',
+      OPENAI_API_KEY: 'sk-secret-must-never-persist',
+      ACCESS_TOKEN: 'nda-secret-must-never-persist',
+      COOKIE: 'session=secret',
+    });
+    assert.equal(filtered.HTTP_PROXY, 'http://127.0.0.1:17899');
+    assert.equal(filtered.LANGUAGE, 'en_US:en');
+    assert.equal(filtered.LC_MESSAGES, 'en_US.UTF-8');
+    assert.equal(filtered.LC_CTYPE, 'en_US.UTF-8');
+    assert.equal(filtered.LC_NUMERIC, 'en_US.UTF-8');
+    assert.equal(filtered.CODEX_HOME, 'C:\\Users\\Demo\\profile');
+    assert.equal(filtered.OPENAI_API_KEY, undefined);
+    assert.equal(filtered.ACCESS_TOKEN, undefined);
+    assert.equal(filtered.COOKIE, undefined);
+
+    const job = writeMsixLaunchJob({
+      jobDir: tmp,
+      executable: 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_1.0_x64__2p2nqsd0c76g0\\app\\ChatGPT.exe',
+      args: [
+        '--proxy-server=http://127.0.0.1:17899',
+        '--proxy-bypass-list=localhost;127.0.0.1;[::1]',
+        '--remote-debugging-port=42111',
+        '--disable-quic',
+        '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+        '--enforce-webrtc-ip-permission-check',
+        '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1, EXCLUDE localhost, EXCLUDE ::1',
+        '--lang=en-US',
+        '--host-resolver-rules=MAP * ~NOTFOUND;calc.exe',
+        '--lang=en_US;calc',
+        '--force-webrtc-ip-handling-policy=default',
+        '--gpu-launcher=calc.exe',
+      ],
+      env: {
+        HTTP_PROXY: 'http://127.0.0.1:17899',
+        http_proxy: 'http://127.0.0.1:17899',
+        LANGUAGE: 'en_US:en',
+        LC_MESSAGES: 'en_US.UTF-8',
+        CODEX_HOME: path.join(tmp, 'codex-home'),
+        REFRESH_TOKEN: '1//secret-must-strip',
+      },
+    });
+    assert.equal(existsSync(job.jobPath), true);
+    const jobDiskRaw = readFileSync(job.jobPath, 'utf8');
+    assert.doesNotMatch(jobDiskRaw, /REFRESH_TOKEN|secret-must-strip|gpu-launcher|receiptPath|calc/);
+    assert.equal(extractMsixLaunchJobArg(['electron.exe', job.arg]), job.jobPath);
+    assert.equal(extractMsixLaunchJobArg(['electron.exe', '--other']), null);
+
+    let spawnCall = null;
+    let unrefCalled = false;
+    const res = runMsixLaunchHelperFromArgv(['electron.exe', `${MSIX_LAUNCH_JOB_ARG_PREFIX}${job.jobPath}`], {
+      allowedJobDir: tmp,
+      baseEnv: { SystemRoot: 'C:\\Windows' },
+      spawn: (exe, args, opts) => {
+        spawnCall = { exe, args, opts };
+        return { pid: 54321, unref() { unrefCalled = true; } };
+      },
+    });
+    assert.equal(res.handled, true);
+    assert.equal(res.ok, true);
+    assert.equal(res.pid, 54321);
+    assert.equal(unrefCalled, true);
+    assert.equal(existsSync(job.jobPath), false, 'ephemeral job JSON must be unlinked after reading');
+    assert.equal(existsSync(job.receiptPath), true);
+    assert.deepEqual(JSON.parse(readFileSync(job.receiptPath, 'utf8')), { ok: true, pid: 54321 });
+    assert.equal(spawnCall.exe, 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_1.0_x64__2p2nqsd0c76g0\\app\\ChatGPT.exe');
+    assert.deepEqual(spawnCall.args, [
+      '--proxy-server=http://127.0.0.1:17899',
+      '--proxy-bypass-list=localhost;127.0.0.1;[::1]',
+      '--remote-debugging-port=42111',
+      '--disable-quic',
+      '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+      '--enforce-webrtc-ip-permission-check',
+      '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1, EXCLUDE localhost, EXCLUDE ::1',
+      '--lang=en-US',
+    ]);
+    assert.equal(spawnCall.opts.detached, true);
+    assert.equal(spawnCall.opts.shell, false);
+    assert.equal(spawnCall.opts.env.HTTP_PROXY, 'http://127.0.0.1:17899');
+    assert.equal(spawnCall.opts.env.http_proxy, 'http://127.0.0.1:17899');
+    assert.equal(spawnCall.opts.env.LANGUAGE, 'en_US:en');
+    assert.equal(spawnCall.opts.env.LC_MESSAGES, 'en_US.UTF-8');
+    assert.equal(existsSync(path.join(tmp, 'codex-home')), true);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('msix launch helper rejects arbitrary jobPath, non-UUID filenames, non-MSIX executables, arbitrary args, and spoofed JSON receiptPath', () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-msix-sec-'));
+  const outsideDir = mkdtempSync(path.join(os.tmpdir(), 'dingtu-msix-out-'));
+  try {
+    let spawned = 0;
+    const mockSpawn = () => { spawned += 1; return { pid: 999, unref() {} }; };
+
+    // 1. Default job dir lives cleanly under os.tmpdir()/dingtu-msix-jobs
+    assert.equal(path.basename(getDefaultMsixJobDir()), 'dingtu-msix-jobs');
+    assert.equal(path.dirname(getDefaultMsixJobDir()), os.tmpdir());
+
+    // 2. Rejects jobPath outside allowedJobDir and traversal / non-UUID filenames
+    const outsideJob = path.join(outsideDir, 'msix-job-11111111-1111-4111-8111-111111111111.json');
+    writeFileSync(outsideJob, JSON.stringify({ version: 1, executable: 'cmd.exe', args: [] }));
+    const outRes = runMsixLaunchHelperFromArgv(['electron.exe', `${MSIX_LAUNCH_JOB_ARG_PREFIX}${outsideJob}`], {
+      allowedJobDir: tmp,
+      spawn: mockSpawn,
+    });
+    assert.equal(outRes.handled, true);
+    assert.equal(outRes.ok, false);
+    assert.equal(outRes.errorCode, 'MSIX_JOB_PATH_NOT_ALLOWED');
+    assert.equal(existsSync(outsideJob), true, 'must never touch files outside allowedJobDir');
+
+    const badNameJob = path.join(tmp, 'evil.json');
+    writeFileSync(badNameJob, JSON.stringify({ version: 1, executable: 'cmd.exe', args: [] }));
+    const badNameRes = runMsixLaunchHelperFromArgv(['electron.exe', `${MSIX_LAUNCH_JOB_ARG_PREFIX}${badNameJob}`], {
+      allowedJobDir: tmp,
+      spawn: mockSpawn,
+    });
+    assert.equal(badNameRes.errorCode, 'MSIX_JOB_PATH_NOT_ALLOWED');
+
+    // 3. Rejects arbitrary executable (cmd.exe, powershell.exe, unknown WindowsApps, '..' traversal)
+    const allowedAlias = 'C:\\Users\\Demo\\AppData\\Local\\Microsoft\\WindowsApps\\claude-desktop.exe';
+    assert.equal(isAllowedMsixExecutable(allowedAlias, { LOCALAPPDATA: 'C:\\Users\\Demo\\AppData\\Local' }), true);
+    assert.equal(isAllowedMsixExecutable('C:\\Program Files\\WindowsApps\\Claude_4.23_x64__pzs8sxrjxfjjc\\app\\Claude.exe'), true);
+    assert.equal(isAllowedMsixExecutable('cmd.exe'), false);
+    assert.equal(isAllowedMsixExecutable('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'), false);
+    assert.equal(isAllowedMsixExecutable('C:\\Program Files\\WindowsApps\\OpenAI.Codex_1.0\\app\\..\\..\\Windows\\System32\\cmd.exe'), false);
+    assert.equal(isAllowedMsixExecutable('C:\\Program Files\\WindowsApps\\EvilPkg_1.0\\app\\Evil.exe'), false);
+
+    assert.throws(() => writeMsixLaunchJob({ jobDir: tmp, executable: 'C:\\Windows\\System32\\cmd.exe' }), { code: 'MSIX_EXECUTABLE_NOT_ALLOWED' });
+
+    const uuid = '22222222-2222-4222-8222-222222222222';
+    const spoofedReceipt = path.join(outsideDir, 'pwned.json');
+    const maliciousJobPath = path.join(tmp, `msix-job-${uuid}.json`);
+    writeFileSync(maliciousJobPath, JSON.stringify({
+      version: 1,
+      executable: 'C:\\Windows\\System32\\cmd.exe',
+      args: ['/c', 'calc.exe'],
+      receiptPath: spoofedReceipt,
+    }));
+    const evilExecRes = runMsixLaunchHelperFromArgv(['electron.exe', `${MSIX_LAUNCH_JOB_ARG_PREFIX}${maliciousJobPath}`], {
+      allowedJobDir: tmp,
+      spawn: mockSpawn,
+    });
+    assert.equal(evilExecRes.handled, true);
+    assert.equal(evilExecRes.ok, false);
+    assert.equal(evilExecRes.errorCode, 'MSIX_EXECUTABLE_NOT_ALLOWED');
+    assert.equal(spawned, 0);
+    assert.equal(existsSync(spoofedReceipt), false, 'spoofed JSON receiptPath must be ignored');
+    assert.equal(existsSync(path.join(tmp, `msix-receipt-${uuid}.json`)), true, 'receipt only written deterministically in allowedJobDir');
+
+    // 4. Ignores spoofed JSON receiptPath even on valid launch and filters args strictly
+    const uuid2 = '33333333-3333-4333-8333-333333333333';
+    const validJobPath = path.join(tmp, `msix-job-${uuid2}.json`);
+    writeFileSync(validJobPath, JSON.stringify({
+      version: 1,
+      executable: allowedAlias,
+      args: [
+        '--no-proxy-server',
+        '--remote-debugging-address=127.0.0.1',
+        '--remote-debugging-port=43210',
+        '--user-data-dir=C:\\Users\\Demo\\profile',
+        '--user-data-dir=C:\\Users\\Demo\\..\\escape',
+        '--utility-cmd-prefix=calc.exe',
+      ],
+      receiptPath: spoofedReceipt,
+    }));
+    let capturedArgs = null;
+    const okRes = runMsixLaunchHelperFromArgv(['electron.exe', `${MSIX_LAUNCH_JOB_ARG_PREFIX}${validJobPath}`], {
+      allowedJobDir: tmp,
+      baseEnv: { LOCALAPPDATA: 'C:\\Users\\Demo\\AppData\\Local' },
+      spawn: (_exe, args) => { capturedArgs = args; return { pid: 7777, unref() {} }; },
+    });
+    assert.equal(okRes.ok, true);
+    assert.equal(existsSync(spoofedReceipt), false);
+    assert.equal(existsSync(path.join(tmp, `msix-receipt-${uuid2}.json`)), true);
+    assert.deepEqual(capturedArgs, [
+      '--no-proxy-server',
+      '--remote-debugging-address=127.0.0.1',
+      '--remote-debugging-port=43210',
+      '--user-data-dir=C:\\Users\\Demo\\profile',
+    ]);
+    assert.equal(isAllowedMsixArg('--remote-debugging-port=99999'), false);
+    assert.deepEqual(filterMsixSafeArgs(['--js-flags=--evil', '--no-proxy-server']), ['--no-proxy-server']);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+  }
+});

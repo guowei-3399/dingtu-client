@@ -15,7 +15,24 @@ function loadSqlite() {
   }
 }
 
-export function resolveDefaultUsageDir(appId, { homeDir = os.homedir(), appDataDir = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming') } = {}) {
+function resolveDefaultAppDataDir(homeDir = os.homedir(), platform = process.platform) {
+  if (platform === 'darwin' || platform === 'macos') {
+    return path.join(homeDir, 'Library', 'Application Support');
+  }
+  if (platform === 'linux') {
+    return process.env.XDG_CONFIG_HOME || path.join(homeDir, '.config');
+  }
+  return process.env.APPDATA || path.join(homeDir, 'AppData', 'Roaming');
+}
+
+export function resolveDefaultUsageDir(appId, {
+  homeDir = os.homedir(),
+  appDataDir = undefined,
+  platform = process.platform,
+} = {}) {
+  const resolvedAppDataDir = typeof appDataDir === 'string' && appDataDir.trim()
+    ? appDataDir
+    : resolveDefaultAppDataDir(homeDir, platform);
   switch (appId) {
     case 'antigravity':
       return path.join(homeDir, '.gemini', 'antigravity');
@@ -30,9 +47,9 @@ export function resolveDefaultUsageDir(appId, { homeDir = os.homedir(), appDataD
     case 'gemini-cli':
       return path.join(homeDir, '.gemini');
     case 'cursor':
-      return path.join(appDataDir, 'Cursor', 'User', 'globalStorage');
+      return path.join(resolvedAppDataDir, 'Cursor', 'User', 'globalStorage');
     case 'windsurf':
-      return path.join(appDataDir, 'Windsurf', 'User', 'globalStorage');
+      return path.join(resolvedAppDataDir, 'Windsurf', 'User', 'globalStorage');
     case 'kiro':
       return path.join(homeDir, '.aws', 'sso', 'cache');
     case 'grok-cli':
@@ -600,7 +617,8 @@ async function walkJsonlFilesAsync(dir, maxDepth = 5) {
 
 export function createLocalUsageScanner({
   homeDir = os.homedir(),
-  appDataDir = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'),
+  appDataDir = undefined,
+  platform = process.platform,
   now = Date.now,
 } = {}) {
   const fileCache = new Map();
@@ -924,7 +942,7 @@ export function createLocalUsageScanner({
     const nowMs = typeof now === 'function' ? now() : Number(now) || Date.now();
     const dataDir = customDir && typeof customDir === 'string' && customDir.trim()
       ? customDir.trim()
-      : resolveDefaultUsageDir(appId, { homeDir, appDataDir });
+      : resolveDefaultUsageDir(appId, { homeDir, appDataDir, platform });
 
     let rawResult;
     if (appId === 'antigravity') rawResult = await scanAntigravityDirAsync(dataDir, forceRescan);
@@ -1194,7 +1212,7 @@ export function createLocalUsageScanner({
       const customDir = typeof customDataDirs?.[appId] === 'string' && customDataDirs[appId].trim()
         ? customDataDirs[appId].trim()
         : '';
-      const dataDir = customDir || resolveDefaultUsageDir(appId, { homeDir, appDataDir });
+      const dataDir = customDir || resolveDefaultUsageDir(appId, { homeDir, appDataDir, platform });
       let rawResult;
       if (appId === 'antigravity') rawResult = scanAntigravityDir(dataDir, false);
       else if (appId === 'codex' || appId === 'codex-desktop' || appId === 'codex-cli') rawResult = scanCodexDir(dataDir, false);

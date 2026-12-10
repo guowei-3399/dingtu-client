@@ -1,6 +1,10 @@
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createAgentInstanceHost } from './agent-instance-host.mjs';
+import { createAgentInstanceHost, resolveDefaultElectronUserDataDirs, seedSecondaryIdeStateDb } from './agent-instance-host.mjs';
 
 function child() { const listeners = {}; return { pid: 77, once(event, fn) { listeners[event] = fn; }, emit(event, ...args) { listeners[event]?.(...args); } }; }
 
@@ -219,4 +223,105 @@ test('instance host forwards synchronous extraArgs and invokes onInstanceExit on
   assert.deepEqual(seenExtraArgs[0].slice(-2), ['--remote-debugging-address=127.0.0.1', '--remote-debugging-port=45678']);
   spawnedProc.emit('exit', 0, null);
   assert.deepEqual(exited, [{ id: 'ag-cap', appId: 'antigravity' }]);
+});
+
+test('seedSecondaryIdeStateDb clones state.vscdb while stripping auth, account, and telemetry keys', () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-seed-vscdb-'));
+  try {
+    const appDataDir = path.join(tmp, 'appdata');
+    const sourceGlobal = path.join(appDataDir, 'Cursor', 'User', 'globalStorage');
+    const profileDir = path.join(tmp, 'profile-cursor-2');
+    mkdirSync(sourceGlobal, { recursive: true });
+    const sourceDbPath = path.join(sourceGlobal, 'state.vscdb');
+    const srcDb = new DatabaseSync(sourceDbPath);
+    srcDb.exec('CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value BLOB)');
+    const ins = srcDb.prepare('INSERT INTO ItemTable (key, value) VALUES (?, ?)');
+    ins.run('workbench.colorTheme', 'Default Dark Modern');
+    ins.run('cursorAuth/accessToken', 'secret-cursor-jwt');
+    ins.run('cursorAuth/cachedEmail', 'main@dingtu.test');
+    ins.run('antigravityAuthStatus', '{"token":"secret"}');
+    ins.run('telemetry.machineId', 'a'.repeat(64));
+    ins.run('telemetry.macMachineId', 'b'.repeat(64));
+    ins.run('telemetry.devDeviceId', '11111111-1111-4111-8111-111111111111');
+    ins.run('telemetry.sqmId', '{11111111-1111-4111-8111-111111111111}');
+    ins.run('storage.serviceMachineId', 'main-machine-id');
+    ins.run('secret://github.auth', 'gho_secret');
+    srcDb.close();
+
+    const ok = seedSecondaryIdeStateDb('cursor', profileDir, 'windows', appDataDir);
+    assert.equal(ok, true);
+    const clonedDbPath = path.join(profileDir, 'User', 'globalStorage', 'state.vscdb');
+    assert.equal(existsSync(clonedDbPath), true);
+
+    const dstDb = new DatabaseSync(clonedDbPath, { open: true, readOnly: true });
+    const rows = dstDb.prepare('SELECT key, value FROM ItemTable').all();
+    dstDb.close();
+    const map = new Map(rows.map(r => [r.key, String(r.value)]));
+    assert.equal(map.get('workbench.colorTheme'), 'Default Dark Modern');
+    assert.equal(map.has('cursorAuth/accessToken'), false);
+    assert.equal(map.has('cursorAuth/cachedEmail'), false);
+    assert.equal(map.has('antigravityAuthStatus'), false);
+    assert.equal(map.has('telemetry.machineId'), false);
+    assert.equal(map.has('telemetry.macMachineId'), false);
+    assert.equal(map.has('telemetry.devDeviceId'), false);
+    assert.equal(map.has('telemetry.sqmId'), false);
+    assert.equal(map.has('storage.serviceMachineId'), false);
+    assert.equal(map.has('secret://github.auth'), false);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('agent-instance-host resolves default Electron & MSIX userDataDirs and launches isolated profile without geo spoofing', () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-agent-geo-'));
+  try {
+    const appData = path.join(tmp, 'AppData', 'Roaming');
+    const localAppData = path.join(tmp, 'AppData', 'Local');
+    const msixCodexDir = path.join(localAppData, 'Packages', 'OpenAI.Codex_1.0_x64__pzs8', 'LocalCache', 'Roaming', 'Codex');
+    const agDir = path.join(appData, 'Antigravity');
+    mkdirSync(msixCodexDir, { recursive: true });
+    mkdirSync(agDir, { recursive: true });
+
+    const codexDirs = resolveDefaultElectronUserDataDirs('codex-desktop', {
+      platform: 'windows',
+      homeDir: tmp,
+      appDataDir: appData,
+      localAppDataDir: localAppData,
+    });
+    assert.deepEqual(codexDirs, [msixCodexDir]);
+    assert.deepEqual(resolveDefaultElectronUserDataDirs('antigravity', {
+      platform: 'windows',
+      homeDir: tmp,
+      appDataDir: appData,
+      localAppDataDir: localAppData,
+    }), [agDir]);
+
+    const launched = [];
+    const host = createAgentInstanceHost({
+      platform: 'linux',
+      profileRootDir: path.join(tmp, 'profiles'),
+      scopeProvider: () => 'scope-geo-1',
+      isAuthenticated: () => true,
+      isProxyReady: () => true,
+      environmentModeProvider: () => 'safe_tunnel',
+      launcher: {
+        plan: app => ({ appId: app.id, adapter: app.template.adapter, activation: 'restart-required', command: app.template.launch.argv[0] }),
+        launch: () => child(),
+        launchWithSafeContext: (app, aug) => {
+          launched.push({ app, aug });
+          return child();
+        },
+      },
+    });
+    host.create({ alias: 'ag-oss', appId: 'antigravity' });
+    host.start('ag-oss');
+    assert.equal(launched.length, 1);
+    const userDataArg = launched[0].aug.extraArgs.find(a => a.startsWith('--user-data-dir='));
+    assert.ok(userDataArg);
+    assert.equal(launched[0].aug.envPatch.TZ, undefined);
+    assert.equal(launched[0].aug.envPatch.LANGUAGE, undefined);
+    assert.equal(launched[0].aug.envPatch.LC_MESSAGES, undefined);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

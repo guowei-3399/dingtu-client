@@ -172,3 +172,109 @@ test('notification tab filtering, target action resolution, and ticket close pay
   assert.equal(helpers.validateTicketClosePayload({ rating: 6, comment: '' }).ok, false);
   assert.equal(helpers.validateTicketClosePayload({ rating: 4, comment: 'x'.repeat(501) }).ok, false);
 });
+
+test('v1.46 §40 classifySubscriptionState, tiered 7d/3d/24h & 10% low-traffic deduplication, and enterprise member guard', () => {
+  const memoryStorage = () => {
+    const map = new Map();
+    return {
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => map.set(k, String(v)),
+    };
+  };
+  const nowMs = Date.parse('2026-12-01T12:00:00.000Z');
+
+  // 1. Unsubscribed overview (status: unknown, non-member) -> unsubscribed + top banner
+  const unsubOv = {
+    customer: { id: 'cust_new_1', type: 'personal', role: 'owner' },
+    subscription: { status: 'unknown', primaryIpQuota: null, standbyIpQuota: null, expiresAt: null },
+    traffic: { status: 'unknown', limitBytes: null, usedBytes: null, remainingBytes: null, period: null, resetAt: null, lastReportedAt: null },
+  };
+  const unsubClassified = helpers.classifySubscriptionState({ overview: unsubOv, entitlement: null, nowMs });
+  assert.equal(unsubClassified.state, 'unsubscribed');
+  const unsubBanner = helpers.deriveQuotaExpiryBanner({ overview: unsubOv, entitlement: null, nowMs });
+  assert.equal(unsubBanner?.id, 'quota_expiry');
+  assert.equal(unsubBanner?.ctaAction, 'open_renew');
+  assert.equal(unsubBanner?.portalTarget, 'renew');
+
+  // 2. Enterprise member with null entitlement must NOT be misclassified as unsubscribed
+  const memberOv = {
+    customer: { id: 'cust_ent_1', type: 'enterprise', role: 'member' },
+    subscription: { status: 'unknown', primaryIpQuota: null, standbyIpQuota: null, expiresAt: null },
+    traffic: { status: 'unknown', limitBytes: null, usedBytes: null, remainingBytes: null, period: null, resetAt: null, lastReportedAt: null },
+  };
+  assert.equal(helpers.classifySubscriptionState({ overview: memberOv, entitlement: { customer: { id: 'cust_ent_1', type: 'enterprise', memberRole: 'member' }, entitlement: null }, nowMs }).state, 'unknown');
+
+  // 3. Account suspended interception overrides overview
+  const suspClassified = helpers.classifySubscriptionState({
+    overview: unsubOv,
+    authError: { code: 'ACCOUNT_DISABLED', details: { subscriptionReason: 'account_suspended', expiresAt: '2026-12-20T00:00:00.000Z' } },
+    nowMs,
+  });
+  assert.equal(suspClassified.state, 'account_suspended');
+  const suspDesc = helpers.describeDeviceRevocation({ code: 'ACCOUNT_DISABLED', details: { subscriptionReason: 'account_suspended' } });
+  assert.equal(suspDesc.ctaAction, 'open_console');
+
+  // 4. Tiered 7d / 3d / 24h expiry dedup by customerId:expiresAt:tier, resetting when expiresAt updates
+  const store = memoryStorage();
+  const expiresAt3d = new Date(nowMs + 2.5 * 86_400_000).toISOString();
+  const c3d = helpers.classifySubscriptionState({
+    overview: {
+      customer: { id: 'cust_1', type: 'personal', role: 'owner' },
+      subscription: { status: 'known', primaryIpQuota: 1, standbyIpQuota: 0, expiresAt: expiresAt3d },
+      traffic: { status: 'known', limitBytes: 1000, usedBytes: 100, remainingBytes: 900, period: 'monthly', resetAt: '2027-01-01T00:00:00.000Z' },
+    },
+    nowMs,
+  });
+  assert.equal(c3d.state, 'active');
+  assert.equal(c3d.expiryTier, '3d');
+  const d1 = helpers.decideSubscriptionPrompt({ classified: c3d, storage: store, trigger: 'overview' });
+  assert.equal(d1.shouldPrompt, true);
+  assert.equal(d1.mode, 'expiring_3d');
+  assert.equal(d1.dedupKey, `cust_1:${expiresAt3d}:3d`);
+  helpers.markSubscriptionPromptShown({ decision: d1, storage: store });
+  assert.equal(helpers.decideSubscriptionPrompt({ classified: c3d, storage: store, trigger: 'overview' }).shouldPrompt, false);
+
+  // Moving into <= 24h tier triggers 24h popup
+  const c24h = helpers.classifySubscriptionState({
+    overview: {
+      customer: { id: 'cust_1', type: 'personal', role: 'owner' },
+      subscription: { status: 'known', primaryIpQuota: 1, standbyIpQuota: 0, expiresAt: expiresAt3d },
+      traffic: { status: 'known', limitBytes: 1000, usedBytes: 100, remainingBytes: 900, period: 'monthly', resetAt: '2027-01-01T00:00:00.000Z' },
+    },
+    nowMs: Date.parse(expiresAt3d) - 12 * 3_600_000,
+  });
+  assert.equal(c24h.expiryTier, '24h');
+  const d2 = helpers.decideSubscriptionPrompt({ classified: c24h, storage: store, trigger: 'overview' });
+  assert.equal(d2.shouldPrompt, true);
+  assert.equal(d2.mode, 'expiring_24h');
+
+  // After renewal, new expiresAt inside <=7d clears dedup
+  const renewedExpires = new Date(nowMs + 6 * 86_400_000).toISOString();
+  const cRenewed = helpers.classifySubscriptionState({
+    overview: {
+      customer: { id: 'cust_1', type: 'personal', role: 'owner' },
+      subscription: { status: 'known', primaryIpQuota: 1, standbyIpQuota: 0, expiresAt: renewedExpires },
+      traffic: { status: 'known', limitBytes: 1000, usedBytes: 100, remainingBytes: 900, period: 'monthly', resetAt: '2027-01-01T00:00:00.000Z' },
+    },
+    nowMs,
+  });
+  assert.equal(cRenewed.expiryTier, '7d');
+  assert.equal(helpers.decideSubscriptionPrompt({ classified: cRenewed, storage: store, trigger: 'overview' }).shouldPrompt, true);
+
+  // 5. Low traffic <= 10% dedup by customerId:resetAt:traffic_low
+  const cLow = helpers.classifySubscriptionState({
+    overview: {
+      customer: { id: 'cust_2', type: 'personal', role: 'owner' },
+      subscription: { status: 'known', primaryIpQuota: 1, standbyIpQuota: 0, expiresAt: '2027-03-01T00:00:00.000Z' },
+      traffic: { status: 'known', limitBytes: 1000, usedBytes: 910, remainingBytes: 90, period: 'monthly', resetAt: '2026-12-31T00:00:00.000Z' },
+    },
+    nowMs,
+  });
+  assert.equal(cLow.trafficLow, true);
+  const dLow = helpers.decideSubscriptionPrompt({ classified: cLow, storage: store, trigger: 'overview' });
+  assert.equal(dLow.shouldPrompt, true);
+  assert.equal(dLow.mode, 'traffic_low');
+  assert.equal(dLow.dedupKey, 'cust_2:2026-12-31T00:00:00.000Z:traffic_low');
+  helpers.markSubscriptionPromptShown({ decision: dLow, storage: store });
+  assert.equal(helpers.decideSubscriptionPrompt({ classified: cLow, storage: store, trigger: 'overview' }).shouldPrompt, false);
+});

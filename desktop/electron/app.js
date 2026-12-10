@@ -143,14 +143,16 @@ async function copyDiagnostic(){const generation=authGeneration;const json=diagn
 function downloadDiagnostic(){const blob=new Blob([diagnosticJSON()],{type:'application/json;charset=utf-8'});const url=URL.createObjectURL(blob);const anchor=document.createElement('a');anchor.href=url;anchor.download='dingtu-assistant-diagnostic.json';document.body.append(anchor);anchor.click();anchor.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);notify('已生成本地诊断文件，未上传数据。')}
 
 const interactions=globalThis.DingtuInteractions||{};
-const DESKTOP_CLIENT_VERSION='0.2.5';
+const DESKTOP_CLIENT_VERSION='0.2.6';
 const DISMISSED_ANN_KEY='dingtu-dismissed-announcement-v1';
 const DISMISSED_UPD_KEY='dingtu-dismissed-update-v1';
 let desktopAuthBusy=false;
 const isMainSite=data.mainSite;const allowSettingsAuthPrompt=isMainSite&&(['','4174'].includes(location.port));
 const authState={phase:isMainSite?'loading':'preview',user:null,csrfToken:null,expiresAt:null,error:'',syncError:'',logoutBusy:false};
 const accountOverview={phase:'idle',data:null,error:'',entitlement:null,entitlementError:'',identityDirectory:null,identityDirectoryError:'',identityDirectoryLoading:false};
-const workbench={envMode:'safe_tunnel',webContainerEngine:'electron',switchingWebEngine:false,antigravityComposerCapsule:false,togglingComposerCapsule:false,exitGeo:null,localConflictHint:null,dismissedConflictHintKey:'',hostConflict:null,dismissedHostConflictKey:'',switchingMode:false,launchingApp:null,switchingAndLaunching:null,agentProfiles:[],browserInstances:[],relays:[],relaysPhase:'idle',relaysError:'',accounts:[],activeByApp:{},detectedApps:{},groups:[],refreshingQuota:false,refreshingAccountKey:null,verifyingAccountKey:null,manualVerifyExpanded:{},manualVerifyInputs:{},importingApp:null,switchingAccount:null,useManagedAcceleration:true,usageByApp:{},usageLoading:false,wakeupTasks:[],wakeupHistory:[],telemetryStatus:null,telemetrySyncing:false,tickets:[],ticketsLoading:false,activeTicketDetail:null,totpSaved:[],totpHistory:[],totpLiveResult:null};
+const workbench={envMode:'safe_tunnel',webContainerEngine:'electron',switchingWebEngine:false,antigravityComposerCapsule:false,togglingComposerCapsule:false,codexComposerCapsule:false,togglingCodexCapsule:false,floatingQuotaCard:false,togglingFloatingCard:false,launchPaths:{},recycleItems:[],exitGeo:null,localConflictHint:null,dismissedConflictHintKey:'',hostConflict:null,dismissedHostConflictKey:'',switchingMode:false,launchingApp:null,switchingAndLaunching:null,agentProfiles:[],browserInstances:[],relays:[],relaysPhase:'idle',relaysError:'',accounts:[],activeByApp:{},detectedApps:{},groups:[],refreshingQuota:false,refreshingAccountKey:null,verifyingAccountKey:null,manualVerifyExpanded:{},manualVerifyInputs:{},importingApp:null,switchingAccount:null,useManagedAcceleration:true,usageByApp:{},usageLoading:false,wakeupTasks:[],wakeupHistory:[],telemetryStatus:null,telemetrySyncing:false,tickets:[],ticketsLoading:false,activeTicketDetail:null,totpSaved:[],totpHistory:[],totpLiveResult:null};
+let pendingNotInstalledContext=null;
+let pendingMsixRetryContext=null;
 const inboxState={open:false,loading:false,items:[],unreadCount:0,unreadTicketCount:0,nextCursor:null,filterTab:'all',unreadOnly:false,error:'',loaded:false};
 const notificationPrefsState={loading:false,savingKey:null,preferences:{emailTicketUpdates:true,emailSubscriptionNotices:true,emailQuotaWarnings:true,emailEnterpriseNotices:true},lockedCategories:['device_security','exit_ip','account_security','subscription_expired'],loaded:false,error:''};
 const siteConfigState={loading:false,data:null,loaded:false};
@@ -164,7 +166,7 @@ const ticketCloseDraft={ticketId:null,rating:null,comment:'',busy:false};
 const isEnterpriseUser=()=>authState.user?.customerType==='enterprise';
 const isTunnelMode=(mode=workbench.envMode)=>mode==='safe_tunnel';
 const isSafeEnvReady=()=>workbench.envMode==='own_network'||isConnected();
-let authGeneration=0,lastUserId=null,lastAccountKey=null,accountBoundary=0,overviewRequest=0,expiryTimer=null,settingsAuthPromptPending=false,oauthPollTimer=null,totpTickTimer=null,autoRefreshTimer=null,autoRefreshScheduledMins=0,autoRefreshNextDueAt=0,inboxPollTimer=null,autoQuotaRefreshAttempted=false,autoLocalImportAttempted=false;
+let authGeneration=0,lastUserId=null,lastAccountKey=null,accountBoundary=0,overviewRequest=0,expiryTimer=null,settingsAuthPromptPending=false,oauthPollTimer=null,totpTickTimer=null,lastSyncedActiveAppId=undefined,inboxPollTimer=null,autoQuotaRefreshAttempted=false,autoLocalImportAttempted=false;
 function resetInboxAndPrefs(){
   if(inboxPollTimer){clearInterval(inboxPollTimer);inboxPollTimer=null;}
   Object.assign(inboxState,{open:false,loading:false,items:[],unreadCount:0,unreadTicketCount:0,nextCursor:null,error:'',loaded:false});
@@ -172,10 +174,205 @@ function resetInboxAndPrefs(){
   bindingChangeNotice=null;
 }
 function resetAccountOverview(){++accountBoundary;++overviewRequest;Object.assign(accountOverview,{phase:'idle',data:null,error:'',entitlement:null,entitlementError:'',identityDirectory:null,identityDirectoryError:'',identityDirectoryLoading:false});Object.assign(workbench,{exitGeo:null,launchingApp:null,switchingAndLaunching:null,agentProfiles:[],browserInstances:[],relays:[],relaysPhase:'idle',relaysError:'',accounts:[],activeByApp:{},groups:[],refreshingQuota:false,refreshingAccountKey:null,verifyingAccountKey:null,manualVerifyExpanded:{},manualVerifyInputs:{},importingApp:null,switchingAccount:null,usageByApp:{},usageLoading:false,wakeupTasks:[],wakeupHistory:[],telemetryStatus:null,telemetrySyncing:false,tickets:[],ticketsLoading:false,activeTicketDetail:null});resetInboxAndPrefs();credentialPool.bindScope(null);credentialPoolAvailable=false;}
+let pendingSubscriptionPrompt=null;
+const sessionShownSubPrompts=new Set();
+let subscriptionGuidanceContext={mode:null,classified:null,busy:false};
+function formatSubscriptionRemainingText(classified){
+  if(!classified)return '';
+  if(classified.expiryTier==='24h')return '套餐将在 24 小时内到期';
+  if(classified.expiryTier==='3d')return `套餐将在 ${Math.max(1,Math.ceil((classified.remainingMs||0)/86_400_000))} 天内到期`;
+  if(classified.expiryTier==='7d')return `套餐将于 ${Math.max(1,Math.ceil((classified.remainingMs||0)/86_400_000))} 天后到期`;
+  return '';
+}
+function openSubscriptionGuidanceDialog(mode,classified=null,{errorMessage=''}={}){
+  const dlg=document.getElementById('subscription-guidance-dialog');
+  if(!dlg)return;
+  const badgeEl=document.getElementById('subscription-guidance-badge');
+  const titleEl=document.getElementById('subscription-guidance-title');
+  const bodyEl=document.getElementById('subscription-guidance-body');
+  const statusEl=document.getElementById('subscription-guidance-status');
+  const actionsEl=document.getElementById('subscription-guidance-actions');
+  const footEl=document.getElementById('subscription-guidance-footnote');
+  subscriptionGuidanceContext={mode,classified,busy:false};
+  const expText=classified?.expiresAt&&Number.isFinite(Date.parse(classified.expiresAt))
+    ?new Date(classified.expiresAt).toLocaleString('zh-CN',{hour12:false})
+    :null;
+  const hasSession=Boolean(authState.user);
+  const refreshBtnLabel=hasSession?'已完成付款 · 立即刷新':'已完成付款 · 重新授权登录';
+  let badgeText='待开通套餐',badgeTone='warning',title='开通套餐后即可使用专属代理与沙箱隔离',bodyHtml='',actionsHtml='',footnoteHtml='';
+  if(mode==='unsubscribed'){
+    badgeText='未开通套餐';
+    badgeTone='warning';
+    title='仅注册账号无法连接代理';
+    bodyHtml=`<p>当前账号尚未开通定途套餐；<strong>开通套餐后方可使用定途沙箱隔离环境并分配独立出口 IP</strong>。</p><p>付款成功后系统将自动下发独立固定出口与签名隧道配置，返回桌面端点击「${refreshBtnLabel}」即可${hasSession?'立即连接':'完成授权并连接'}。</p>`;
+    actionsHtml=`<button type="button" class="button primary" data-action="sub-dialog-renew">立即开通套餐（配独立 IP + 沙箱隔离）</button><button type="button" class="button secondary" data-action="sub-dialog-refresh">${refreshBtnLabel}</button>`;
+    if(workbench.envMode!=='own_network'){
+      footnoteHtml=`<button type="button" class="sub-own-network-link" data-action="sub-dialog-own-network">仅使用自有网络模式</button>`;
+    }
+  }else if(mode==='subscription_expired'){
+    badgeText='套餐已到期';
+    badgeTone='critical';
+    title='当前订阅套餐已到期';
+    bodyHtml=`<p>您的定途订阅套餐${expText?`（到期时间：<code>${escapeHTML(expText)}</code>）`:''}已过有效期，已暂停新建安全隧道连接。</p><p>续费恢复后返回桌面端点击「${refreshBtnLabel}」即可自动同步权益。</p>`;
+    actionsHtml=`<button type="button" class="button primary" data-action="sub-dialog-renew">立即续费恢复套餐</button><button type="button" class="button secondary" data-action="sub-dialog-refresh">${refreshBtnLabel}</button>`;
+  }else if(mode==='account_suspended'){
+    badgeText='账号受限';
+    badgeTone='critical';
+    title='账号已停用或授权受限';
+    bodyHtml=`<p>${escapeHTML(errorMessage||'当前账号已被停用或授权受限，无法建立隧道连接或继续授权。')}</p><p>请联系定途运营支持确认账号状态，暂不支持通过自助下单恢复。</p>`;
+    actionsHtml=`<button type="button" class="button primary" data-action="close-subscription-dialog">知道了</button><button type="button" class="button secondary" data-action="open-portal-console">前往官网用户中心</button>`;
+  }else if(mode==='expiring_24h'||mode==='expiring_3d'||mode==='expiring_7d'){
+    const critical=mode==='expiring_24h';
+    badgeText=critical?'即将到期（24 小时内）':mode==='expiring_3d'?'临期提醒（3 天内）':'临期提醒（7 天内）';
+    badgeTone=critical?'critical':'warning';
+    title=formatSubscriptionRemainingText(classified)||'订阅套餐即将到期';
+    bodyHtml=`<p>您的套餐${expText?`将于 <strong>${escapeHTML(expText)}</strong> 到期`:'即将到期'}；提前续费可无缝延续当前专属固定出口 IP 与周期权益，避免工作台连接中断。</p>`;
+    actionsHtml=`<button type="button" class="button primary" data-action="sub-dialog-renew">立即续费套餐</button><button type="button" class="button secondary" data-action="close-subscription-dialog">稍后提醒</button>`;
+  }else if(mode==='traffic_low'){
+    const exhausted=Boolean(classified?.trafficExhausted)||(classified?.remainingBytes!==null&&classified?.remainingBytes<=0);
+    const pctLeft=classified?.remainingRatio!==null&&Number.isFinite(classified?.remainingRatio)
+      ?Math.max(0,Math.round(classified.remainingRatio*100))
+      :null;
+    badgeText=exhausted?'流量已耗尽':'低流量预警';
+    badgeTone='critical';
+    title=exhausted?'当前周期流量额度已耗尽':'当前周期剩余流量不足 10%';
+    bodyHtml=exhausted
+      ?'<p>本计费周期可用流量已用尽，新建隧道连接将被拒绝。</p><p>请前往官网增购流量加量包或升级套餐，付款后即可恢复使用。</p>'
+      :`<p>本周期剩余流量仅约 <strong>${escapeHTML(pctLeft!==null?`${pctLeft}%`:'不足 10%')}</strong>${classified?.remainingBytes!=null?`（约 ${escapeHTML(formatTraffic(classified.remainingBytes))}）`:''}，建议及时增购流量加量包以避免工作中途断连。</p>`;
+    actionsHtml=`<button type="button" class="button primary" data-action="sub-dialog-topup">立即增购流量</button><button type="button" class="button secondary" data-action="close-subscription-dialog">稍后提醒</button>`;
+  }
+  if(badgeEl){
+    badgeEl.textContent=badgeText;
+    badgeEl.className=`badge ${badgeTone==='critical'?'danger':'warning'}`;
+    badgeEl.hidden=false;
+  }
+  if(titleEl)titleEl.textContent=title;
+  if(bodyEl)bodyEl.innerHTML=bodyHtml;
+  if(statusEl){
+    statusEl.textContent='';
+    statusEl.className='sub-dialog-status';
+    statusEl.hidden=true;
+  }
+  if(actionsEl)actionsEl.innerHTML=actionsHtml;
+  if(footEl){
+    footEl.innerHTML=footnoteHtml;
+    footEl.hidden=!footnoteHtml;
+  }
+  if(!dlg.open){
+    dlg.showModal();
+  }
+  iconize();
+}
+function flushPendingSubscriptionPrompt(){
+  if(!pendingSubscriptionPrompt)return;
+  const item=pendingSubscriptionPrompt;
+  pendingSubscriptionPrompt=null;
+  const launchOpen=document.getElementById('launch-promotion-dialog')?.open;
+  if(launchOpen){
+    pendingSubscriptionPrompt=item;
+    return;
+  }
+  if(typeof interactions.markSubscriptionPromptShown==='function'){
+    interactions.markSubscriptionPromptShown({decision:item.decision,storage:localStorageHandle,sessionShownKeys:sessionShownSubPrompts});
+  }
+  openSubscriptionGuidanceDialog(item.decision.mode,item.classified,{errorMessage:item.errorMessage||''});
+}
+function evaluateAndMaybePromptSubscription({trigger='overview',authError=null}={}){
+  if(!globalThis.NoyaDesktop||typeof interactions.classifySubscriptionState!=='function'||typeof interactions.decideSubscriptionPrompt!=='function')return null;
+  const classified=interactions.classifySubscriptionState({
+    overview:accountOverview.data,
+    entitlement:accountOverview.entitlement,
+    user:authState.user,
+    authError,
+  });
+  const decision=interactions.decideSubscriptionPrompt({
+    classified,
+    storage:localStorageHandle,
+    trigger,
+    sessionShownKeys:sessionShownSubPrompts,
+  });
+  if(!decision?.shouldPrompt)return {classified,decision};
+  const launchOpen=document.getElementById('launch-promotion-dialog')?.open;
+  if(launchOpen){
+    pendingSubscriptionPrompt={decision,classified,errorMessage:authError?.message||''};
+    return {classified,decision,deferred:true};
+  }
+  if(trigger==='interception'){
+    for(const other of document.querySelectorAll('dialog[open]')){
+      if(other.id!=='subscription-guidance-dialog')other.close();
+    }
+  }else if(document.querySelector('dialog[open]')){
+    return {classified,decision,skippedBusyDialog:true};
+  }
+  if(typeof interactions.markSubscriptionPromptShown==='function'){
+    interactions.markSubscriptionPromptShown({decision,storage:localStorageHandle,sessionShownKeys:sessionShownSubPrompts});
+  }
+  openSubscriptionGuidanceDialog(decision.mode,classified,{errorMessage:authError?.message||''});
+  return {classified,decision,opened:true};
+}
+async function refreshSubscriptionGuidanceStatus(button){
+  const statusEl=document.getElementById('subscription-guidance-status');
+  const dlg=document.getElementById('subscription-guidance-dialog');
+  if(!dlg||subscriptionGuidanceContext.busy)return;
+  if(!authState.user){
+    dlg.close();
+    await desktopLogin();
+    return;
+  }
+  subscriptionGuidanceContext.busy=true;
+  if(button){button.disabled=true;button.textContent='正在刷新状态…';}
+  if(statusEl){
+    statusEl.textContent='正在从运营端同步最新账号与套餐状态…';
+    statusEl.className='sub-dialog-status';
+    statusEl.hidden=false;
+  }
+  try{
+    if(authState.user){
+      await loadOverview();
+      await loadInboxNotifications({silent:true});
+    }else{
+      await refreshAuth();
+    }
+    const classified=typeof interactions.classifySubscriptionState==='function'
+      ?interactions.classifySubscriptionState({overview:accountOverview.data,entitlement:accountOverview.entitlement,user:authState.user})
+      :null;
+    if(classified&&classified.state==='active'){
+      revocationState=null;
+      dlg.close();
+      renderPriorityBannersAndOverlays();
+      notify('套餐状态已刷新并生效，现可点击一键连接。');
+      return;
+    }
+    if(statusEl){
+      statusEl.textContent=authState.user
+        ?'暂未检测到有效套餐；如刚完成付款请等待数秒后再次点击刷新，或先登录/完成订单支付。'
+        :'请在系统浏览器完成注册与套餐开通后，点击登录授权桌面端。';
+      statusEl.className='sub-dialog-status';
+      statusEl.hidden=false;
+    }
+  }catch{
+    if(statusEl){
+      statusEl.textContent='刷新状态失败，请检查网络连接后重试。';
+      statusEl.className='sub-dialog-status is-error';
+      statusEl.hidden=false;
+    }
+  }finally{
+    subscriptionGuidanceContext.busy=false;
+    if(button){button.disabled=false;button.textContent='已完成付款 · 立即刷新';}
+  }
+}
 function openPortalTarget(target,fallbackPath='/console'){
+  const toastCopy={
+    recharge:'已在系统浏览器打开定途官网充值页面。',
+    register:'已在系统浏览器打开定途官网注册页面。',
+    renew:'已在系统浏览器打开定途官网套餐开通 / 续费页面。',
+    topup:'已在系统浏览器打开定途官网流量增购页面。',
+    pricing:'已在系统浏览器打开定途官网套餐介绍页面。',
+    console:'已在系统浏览器打开定途官网用户中心。',
+  };
   if(globalThis.NoyaDesktop?.portal?.open){
     void globalThis.NoyaDesktop.portal.open(target).then(res=>{
-      if(res?.ok)notify(target==='recharge'?'已在系统浏览器打开定途官网充值页面。':'已在系统浏览器打开定途官网。');
+      if(res?.ok)notify(toastCopy[target]||'已在系统浏览器打开定途官网。');
       else notify(res?.error?.message||'无法打开官网页面，请检查默认浏览器设置。');
     }).catch(()=>notify('无法打开官网页面，请检查默认浏览器设置。'));
   }else{
@@ -342,11 +539,15 @@ function renderRevocationCardHtml(info,{dismissible=false}={}){
   const desc=typeof interactions.describeDeviceRevocation==='function'
     ?interactions.describeDeviceRevocation(info)
     :{reason:info.code||'DEVICE_REVOKED',tone:'warning',title:'设备授权已失效，请重新登录',summary:info.message||'请重新授权登录。',hint:'',ctaLabel:'重新授权登录',ctaAction:'relogin',secondaryLabel:null,secondaryAction:null,revokedAt:null};
-  const ctaAttr=desc.ctaAction==='open_recharge'
-    ?'data-action="open-portal-recharge"'
-    :desc.ctaAction==='open_console'
-      ?'data-action="open-portal-console"'
-      :'data-auth-action="desktop-login"';
+  const ctaAttr=desc.ctaAction==='open_renew'
+    ?'data-action="open-portal-renew"'
+    :desc.ctaAction==='open_topup'
+      ?'data-action="open-portal-topup"'
+      :desc.ctaAction==='open_recharge'
+        ?'data-action="open-portal-recharge"'
+        :desc.ctaAction==='open_console'
+          ?'data-action="open-portal-console"'
+          :'data-auth-action="desktop-login"';
   const secAttr=desc.secondaryAction==='open_console'
     ?'data-action="open-portal-console"'
     :desc.secondaryAction==='refresh_auth'
@@ -539,18 +740,25 @@ function renderPriorityBannersAndOverlays(){
       let ctaHtml='';
       if(b.ctaAction==='exit_self_check'){
         ctaHtml=`<button type="button" class="button primary compact" data-action="banner-exit-self-check" ${b.notificationId?`data-notification-id="${escapeHTML(b.notificationId)}"`:''}>${escapeHTML(b.ctaLabel)}</button>`;
+      }else if(b.ctaAction==='open_renew'||(b.ctaAction==='open_recharge'&&b.portalTarget==='renew')){
+        ctaHtml=`<button type="button" class="button primary compact" data-action="open-portal-renew">${escapeHTML(b.ctaLabel)}</button>`;
+      }else if(b.ctaAction==='open_topup'||(b.ctaAction==='open_recharge'&&b.portalTarget==='topup')){
+        ctaHtml=`<button type="button" class="button primary compact" data-action="open-portal-topup">${escapeHTML(b.ctaLabel)}</button>`;
       }else if(b.ctaAction==='open_recharge'){
         ctaHtml=`<button type="button" class="button primary compact" data-action="open-portal-recharge">${escapeHTML(b.ctaLabel)}</button>`;
       }else if(b.ctaAction==='open_download'){
         ctaHtml=`<button type="button" class="button primary compact" data-action="open-release-download">${escapeHTML(b.ctaLabel)}</button>`;
       }
       let dismissHtml='';
+      if(b.secondaryAction==='refresh_overview'){
+        dismissHtml+=`<button type="button" class="button secondary compact" data-action="refresh-overview">${escapeHTML(b.secondaryLabel||'刷新状态')}</button>`;
+      }
       if(b.id==='system_announcement'&&b.dismissKey){
-        dismissHtml=`<button type="button" class="button secondary compact" data-action="dismiss-announcement" data-dismiss-key="${escapeHTML(b.dismissKey)}">${escapeHTML(b.dismissLabel||'收起公告')}</button>`;
+        dismissHtml+=`<button type="button" class="button secondary compact" data-action="dismiss-announcement" data-dismiss-key="${escapeHTML(b.dismissKey)}">${escapeHTML(b.dismissLabel||'收起公告')}</button>`;
       }else if(b.id==='update_available'&&b.version){
-        dismissHtml=`<button type="button" class="button secondary compact" data-action="dismiss-update-banner" data-update-version="${escapeHTML(b.version)}">${escapeHTML(b.dismissLabel||'暂不提醒')}</button>`;
+        dismissHtml+=`<button type="button" class="button secondary compact" data-action="dismiss-update-banner" data-update-version="${escapeHTML(b.version)}">${escapeHTML(b.dismissLabel||'暂不提醒')}</button>`;
       }else if(b.id==='exit_ip_changed'){
-        dismissHtml=`<button type="button" class="button secondary compact" data-action="dismiss-exit-banner" ${b.notificationId?`data-notification-id="${escapeHTML(b.notificationId)}"`:''}>知道了</button>`;
+        dismissHtml+=`<button type="button" class="button secondary compact" data-action="dismiss-exit-banner" ${b.notificationId?`data-notification-id="${escapeHTML(b.notificationId)}"`:''}>知道了</button>`;
       }
       parts.push(`<div class="priority-banner tone-${escapeHTML(b.tone||'info')}" role="${b.tone==='critical'?'alert':'status'}" data-priority-banner="${escapeHTML(b.id)}">
         <div class="priority-banner-copy"><strong>${escapeHTML(b.title)}</strong><p>${escapeHTML(b.body)}</p></div>
@@ -596,7 +804,7 @@ function initialOf(value){return Array.from(String(value))[0]||'访'}
 function accountInitial(){return initialOf(accountName())}
 function accountCaption(){return {loading:'正在同步账号',authorizing:'等待浏览器授权',preview:'独立预览',anonymous:'未登录',error:'账号同步失败',expired:'会话已过期',authenticated:authState.syncError?'同步失败 · 显示上次资料':'主站账号已登录'}[authState.phase]}
 function accountGreeting(){return authState.user?'你好，'+accountName():authState.phase==='loading'?'正在同步账号':'欢迎使用定途'}
-function clearAccountSimulation(){connectionToken++;state.status='disconnected';state.hasConnectionAction=false;state.permissionGranted=false;state.connectedAt=null;autoQuotaRefreshAttempted=false;autoLocalImportAttempted=false;if(autoRefreshTimer){clearInterval(autoRefreshTimer);autoRefreshTimer=null;}autoRefreshScheduledMins=0;autoRefreshNextDueAt=0;resetAccountOverview();data.reset();localEvents.clear();diagnosticFallback='';state.scenario='normal';document.getElementById('scenario-select').value='normal';clearInterval(oauthPollTimer);oauthPollTimer=null;state.oauthFlow=null;for(const id of ['permission-dialog','info-dialog','password-dialog','browser-instance-dialog','workbench-instance-dialog','add-account-dialog','account-meta-dialog','export-accounts-dialog','antigravity-launch-dialog','own-network-confirm-dialog'])document.getElementById(id)?.close()}
+function clearAccountSimulation(){connectionToken++;state.status='disconnected';state.hasConnectionAction=false;state.permissionGranted=false;state.connectedAt=null;pendingSubscriptionPrompt=null;sessionShownSubPrompts.clear();autoQuotaRefreshAttempted=false;autoLocalImportAttempted=false;pendingNotInstalledContext=null;pendingMsixRetryContext=null;lastSyncedActiveAppId=undefined;resetAccountOverview();data.reset();localEvents.clear();diagnosticFallback='';state.scenario='normal';document.getElementById('scenario-select').value='normal';clearInterval(oauthPollTimer);oauthPollTimer=null;state.oauthFlow=null;for(const id of ['permission-dialog','info-dialog','password-dialog','browser-instance-dialog','workbench-instance-dialog','add-account-dialog','account-meta-dialog','export-accounts-dialog','antigravity-launch-dialog','own-network-confirm-dialog','subscription-guidance-dialog','app-not-installed-dialog','msix-passthrough-dialog','recycle-bin-dialog'])document.getElementById(id)?.close()}
 function scheduleExpiry(){clearTimeout(expiryTimer);expiryTimer=null;const at=Date.parse(authState.expiresAt||'');if(!authState.user||!Number.isFinite(at))return;expiryTimer=setTimeout(()=>refreshAuth(),Math.min(Math.max(at-Date.now(),0)+1000,2147483647))}
 function signedOut(phase){clearTimeout(expiryTimer);expiryTimer=null;if(lastUserId!==null||authState.user)clearAccountSimulation();else resetAccountOverview();lastUserId=null;lastAccountKey=null;Object.assign(authState,{phase,user:null,csrfToken:null,expiresAt:null,syncError:'',error:''});if(globalThis.NoyaDesktop&&catalogApi?.previewApps)loadDesktopBuiltinCatalog(state.platform);}
 function commitAccount(payload){const accountKey=[payload.user.id,payload.user.customerType,payload.user.memberRole].join(':');const changed=lastAccountKey!==accountKey;if(changed&&lastAccountKey!==null)clearAccountSimulation();const unchanged=!changed&&authState.phase==='authenticated'&&!authState.syncError&&JSON.stringify(authState.user)===JSON.stringify(payload.user);lastUserId=payload.user.id;lastAccountKey=accountKey;revocationState=null;Object.assign(authState,{phase:'authenticated',user:payload.user,csrfToken:payload.csrfToken,expiresAt:payload.expiresAt||null,syncError:'',error:''});scheduleExpiry();scheduleInboxPolling();if(unchanged){const members=view('tenant');if(members.error&&members.error.code!=='ENTERPRISE_ONLY')loadMembers();if(catalogState.phase!=='ready')loadCatalog();if(globalThis.NoyaDesktop)void syncDesktopWorkbench();if((globalThis.NoyaDesktop||state.page==='settings'||state.page==='egress')&&accountOverview.phase==='idle')void loadOverview().then(()=>syncDesktopWorkbench());return}render();loadMembers();loadCatalog();if(globalThis.NoyaDesktop){void syncDesktopWorkbench();void loadRelays();void loadInboxNotifications({silent:true});}if((globalThis.NoyaDesktop||state.page==='settings'||state.page==='egress')&&accountOverview.phase==='idle')void loadOverview().then(()=>syncDesktopWorkbench())}
@@ -634,7 +842,12 @@ async function desktopLogin(){
       render();
       return;
     }
-    if(!result?.ok||result.value?.status!=='authenticated')throw new Error(result?.error?.message||'桌面授权尚未完成。');
+    if(!result?.ok||result.value?.status!=='authenticated'){
+      throw Object.assign(new Error(result?.error?.message||'桌面授权尚未完成。'),{
+        code:result?.error?.code||null,
+        details:result?.error?.details||null,
+      });
+    }
     authState.phase='loading';
     desktopAuthBusy=false;
     render();
@@ -642,6 +855,10 @@ async function desktopLogin(){
   }catch(error){
     authState.phase='error';
     authState.error=error?.message||'桌面授权未完成，请重试。';
+    if(error?.details?.subscriptionReason||['ACCOUNT_DISABLED','SUBSCRIPTION_DISABLED','DEVICE_LIMIT_NOT_CONFIGURED'].includes(error?.code)){
+      revocationState={code:error.code||'ACCOUNT_DISABLED',details:error.details||null,message:error.message||''};
+      evaluateAndMaybePromptSubscription({trigger:'interception',authError:error});
+    }
     recordLocalEvent('account_sync_failed',{simulated:false});
     render();
   }finally{
@@ -667,7 +884,7 @@ async function cancelDesktopLogin(button){
 document.addEventListener('click',event=>{const mode=event.target.closest('[data-auth-mode]');if(mode){setAuthMode(mode.dataset.authMode);return}const action=event.target.closest('[data-auth-action]')?.dataset.authAction;if(action==='desktop-login'){desktopLogin();return}if(action==='cancel-desktop-login'){void cancelDesktopLogin(event.target.closest('button'));return}if(action==='close')closeAssistantAuth();if(action==='toggle-password'&&!authFormBusy){const input=document.getElementById('auth-password');const visible=input.type==='password';input.type=visible?'text':'password';const button=event.target.closest('button');button.textContent=visible?'隐藏':'显示';button.setAttribute('aria-label',visible?'隐藏密码':'显示密码');button.setAttribute('aria-pressed',String(visible))}});
 let launchTimer=null,launchExitTimer=null,launchReturnFocus=null,launchGeneration=0;
 const launchSeenKey='dingtu-assistant-launch-seen-v3';
-function dismissLaunchPromotion(){const dialog=document.getElementById('launch-promotion-dialog');if(dialog?.classList.contains('is-closing'))return;++launchGeneration;clearInterval(launchTimer);clearTimeout(launchExitTimer);launchTimer=null;if(!dialog?.open){document.documentElement.classList.remove('splash-active');return;}go('connection');dialog.classList.add('is-closing');const finish=()=>{dialog.close();dialog.classList.remove('is-closing');document.documentElement.classList.remove('splash-active');document.getElementById('main-content').focus({preventScroll:true})};if(matchMedia('(prefers-reduced-motion: reduce)').matches)finish();else{const duration=parseFloat(getComputedStyle(dialog).getPropertyValue('--launch-exit-duration'))||1100;launchExitTimer=setTimeout(finish,duration)}}
+function dismissLaunchPromotion(){const dialog=document.getElementById('launch-promotion-dialog');if(dialog?.classList.contains('is-closing'))return;++launchGeneration;clearInterval(launchTimer);clearTimeout(launchExitTimer);launchTimer=null;if(!dialog?.open){document.documentElement.classList.remove('splash-active');flushPendingSubscriptionPrompt();return;}go('connection');dialog.classList.add('is-closing');const finish=()=>{dialog.close();dialog.classList.remove('is-closing');document.documentElement.classList.remove('splash-active');document.getElementById('main-content').focus({preventScroll:true});flushPendingSubscriptionPrompt()};if(matchMedia('(prefers-reduced-motion: reduce)').matches)finish();else{const duration=parseFloat(getComputedStyle(dialog).getPropertyValue('--launch-exit-duration'))||1100;launchExitTimer=setTimeout(finish,duration)}}
 function showLaunchPromotion({force=false}={}){if(document.querySelector('dialog[open]'))return;try{if(!force&&sessionStorage.getItem(launchSeenKey)==='1')return}catch{}const generation=++launchGeneration;const dialog=document.getElementById('launch-promotion-dialog');const artwork=document.getElementById('launch-promotion-image');const slogan=document.getElementById('launch-slogan-image');try{sessionStorage.setItem(launchSeenKey,'1')}catch{}launchReturnFocus=document.activeElement;dialog.classList.remove('is-closing');dialog.dataset.paused=String(document.hidden);document.getElementById('launch-promotion-countdown').textContent='4';document.documentElement.classList.add('splash-active');dialog.showModal();document.getElementById('launch-promotion-skip').focus({preventScroll:true});let seconds=4;launchTimer=setInterval(()=>{if(document.hidden)return;seconds--;document.getElementById('launch-promotion-countdown').textContent=String(Math.max(0,seconds));if(seconds<=0)dismissLaunchPromotion()},1000);Promise.all(Array.from(dialog.querySelectorAll('img'),image=>image.decode().catch(()=>{}))).then(()=>{if(generation!==launchGeneration)return;if(artwork.complete&&!artwork.naturalWidth){artwork.hidden=true;return}document.getElementById('launch-promotion-title').classList.toggle('artwork-unavailable',!slogan.naturalWidth)});}
 document.getElementById('launch-promotion-skip').addEventListener('click',dismissLaunchPromotion);
 document.getElementById('launch-promotion-dialog').addEventListener('cancel',event=>{event.preventDefault();dismissLaunchPromotion()});
@@ -676,7 +893,7 @@ document.getElementById('launch-slogan-image').addEventListener('error',()=>docu
 document.getElementById('launch-slogan-image').addEventListener('load',()=>document.getElementById('launch-promotion-title').classList.remove('artwork-unavailable'));
 document.addEventListener('visibilitychange',()=>{document.getElementById('launch-promotion-dialog').dataset.paused=String(document.hidden)});
 document.addEventListener('click',event=>{if(event.target.closest('[data-action="replay-launch"]'))showLaunchPromotion({force:true})});
-function authFormPanel(preview,expired){if(globalThis.NoyaDesktop)return (revocationState?renderRevocationCardHtml(revocationState,{dismissible:false}):(authState.error?'<p class="auth-error" role="alert">'+escapeHTML(authState.error)+'</p>':''))+'<section class="auth-panel auth-inline" aria-label="桌面账号授权"><span class="auth-avatar">'+svg('lock')+'</span><h2>登录定途桌面端</h2><p>内置浏览器完成主站授权后，账号权限会回到本机桌面端。</p><button class="button primary" type="button" data-auth-action="desktop-login">在内置浏览器中登录</button><p class="auth-form-note">账号权限与主站一致，授权信息仅由本机安全存储保管。</p></section>';const title=preview?'登录你的定途账号':expired?'会话已过期，请重新登录':'登录你的定途账号';const copy=preview?'这是独立助手预览；真实登录只在同源助手内提交。':expired?'主站会话已结束，请重新登录后继续使用助手。':'登录后在连接助手内管理账号、套餐与本机偏好。';return '<section class="auth-panel auth-inline" aria-label="账号登录"><span class="auth-avatar">'+svg(expired?'lock':'user')+'</span><h2 '+(expired?'role="alert"':'')+'>'+title+'</h2><p>'+escapeHTML(copy)+'</p><div class="auth-mode-options" role="group" aria-label="账号操作"><button type="button" data-auth-mode="login" aria-pressed="true">登录</button><button type="button" data-auth-mode="register" aria-pressed="false">注册</button></div><form id="assistant-auth-form"><label id="auth-name-label" hidden>昵称<input id="auth-display-name" name="displayName" autocomplete="nickname" maxlength="120" placeholder="你的昵称"></label><label>邮箱<input id="auth-email" name="email" type="email" autocomplete="email" maxlength="254" required placeholder="you@example.com"></label><label>密码<span class="auth-password-field"><input id="auth-password" name="password" type="password" autocomplete="current-password" maxlength="256" required aria-describedby="auth-password-rule"><button type="button" data-auth-action="toggle-password" aria-label="显示密码" aria-pressed="false">显示</button></span></label><p id="auth-password-rule" class="auth-form-note">输入你的账号密码。</p><label id="auth-confirm-label" hidden>确认密码<input id="auth-confirm-password" name="confirmPassword" type="password" autocomplete="new-password" maxlength="256" placeholder="再次输入密码"></label><p id="auth-form-message" class="auth-form-message" role="status" aria-live="polite" tabindex="-1"></p><button id="auth-form-submit" class="button primary" type="submit">登录</button></form><p id="auth-preview-note" class="auth-form-note" hidden>独立预览不接收口令；当前不会跳转或跨站提交。</p><p class="auth-dialog-footnote">注册为个人账号，套餐与出口需另行开通；企业成员使用已有邀请。</p></section>'}
+function authFormPanel(preview,expired){if(globalThis.NoyaDesktop)return (revocationState?renderRevocationCardHtml(revocationState,{dismissible:false}):(authState.error?'<p class="auth-error" role="alert">'+escapeHTML(authState.error)+'</p>':''))+'<section class="auth-panel auth-inline" aria-label="桌面账号授权"><span class="auth-avatar">'+svg('lock')+'</span><h2>登录定途桌面端</h2><p>内置浏览器完成主站授权后，账号权限会回到本机桌面端。</p><div class="auth-onboarding-callout" role="note" aria-label="开通说明与三步指引"><p class="auth-onboarding-notice">仅注册账号无法连接代理；开通套餐后方可使用定途沙箱隔离环境并分配独立出口 IP。</p><ol class="auth-onboarding-steps"><li><strong>注册定途账号</strong>：点击下方「注册账号」创建账号并完成邮箱验证。</li><li><strong>开通套餐权益</strong>：选购个人或企业套餐，系统自动配发独立出口 IP 与沙箱隔离环境。</li><li><strong>授权登录连接</strong>：返回桌面端点击「在内置浏览器中登录」，即可一键启动隧道与工作台。</li></ol></div><div class="auth-panel-actions"><button class="button primary" type="button" data-auth-action="desktop-login">在内置浏览器中登录</button><button class="button secondary" type="button" data-action="open-portal-register">注册账号</button></div><p class="auth-form-note">账号权限与主站一致，授权信息仅由本机安全存储保管。</p></section>';const title=preview?'登录你的定途账号':expired?'会话已过期，请重新登录':'登录你的定途账号';const copy=preview?'这是独立助手预览；真实登录只在同源助手内提交。':expired?'主站会话已结束，请重新登录后继续使用助手。':'登录后在连接助手内管理账号、套餐与本机偏好。';return '<section class="auth-panel auth-inline" aria-label="账号登录"><span class="auth-avatar">'+svg(expired?'lock':'user')+'</span><h2 '+(expired?'role="alert"':'')+'>'+title+'</h2><p>'+escapeHTML(copy)+'</p><div class="auth-mode-options" role="group" aria-label="账号操作"><button type="button" data-auth-mode="login" aria-pressed="true">登录</button><button type="button" data-auth-mode="register" aria-pressed="false">注册</button></div><form id="assistant-auth-form"><label id="auth-name-label" hidden>昵称<input id="auth-display-name" name="displayName" autocomplete="nickname" maxlength="120" placeholder="你的昵称"></label><label>邮箱<input id="auth-email" name="email" type="email" autocomplete="email" maxlength="254" required placeholder="you@example.com"></label><label>密码<span class="auth-password-field"><input id="auth-password" name="password" type="password" autocomplete="current-password" maxlength="256" required aria-describedby="auth-password-rule"><button type="button" data-auth-action="toggle-password" aria-label="显示密码" aria-pressed="false">显示</button></span></label><p id="auth-password-rule" class="auth-form-note">输入你的账号密码。</p><label id="auth-confirm-label" hidden>确认密码<input id="auth-confirm-password" name="confirmPassword" type="password" autocomplete="new-password" maxlength="256" placeholder="再次输入密码"></label><p id="auth-form-message" class="auth-form-message" role="status" aria-live="polite" tabindex="-1"></p><button id="auth-form-submit" class="button primary" type="submit">登录</button></form><p id="auth-preview-note" class="auth-form-note" hidden>独立预览不接收口令；当前不会跳转或跨站提交。</p><p class="auth-dialog-footnote">注册为个人账号，套餐与出口需另行开通；企业成员使用已有邀请。</p></section>'}
 function membersCard(){const user=authState.user;if(!user||user.customerType!=='enterprise')return '';const envelope=view('tenant');if(envelope.error?.code==='ENTERPRISE_ONLY')return '';const manager=['owner','admin'].includes(user.memberRole);let body,count='';if(envelope.error)body=`<p class="auth-error" role="alert">${escapeHTML(envelope.error.message)}</p>`;else if(!envelope.data)body='<p class="members-empty" aria-busy="true">正在读取企业成员…</p>';else{const all=Array.isArray(envelope.data.members)?envelope.data.members:[];const list=manager?all:all.filter(member=>member.userId===user.id);count=manager?list.length+' 人':'仅显示本人';body=list.length?`<ul class="member-list">${list.map(member=>{const name=member.displayName||member.email||'未命名成员';return `<li class="member-row" data-member-id="${escapeHTML(member.userId)}"><span class="member-avatar" aria-hidden="true">${escapeHTML(initialOf(name))}</span><div><strong>${escapeHTML(name)}${member.userId===user.id?' <small>（我）</small>':''}</strong><p>${escapeHTML(member.email||'')}</p></div><span class="badge neutral">${escapeHTML(data.labels.role(member.role))}</span><span class="badge ${member.status==='active'?'':'warning'}">${escapeHTML(data.labels.status(member.status))}</span></li>`}).join('')}</ul>`:'<p class="members-empty">暂无可显示的成员。</p>'}return `<section class="settings-section members-card" aria-label="企业成员"><div class="members-heading">${groupHeading('企业成员','user','green')}${count?`<span class="setting-value">${count}</span>`:''}</div>${body}<div class="members-footer"><p>成员邀请与停用在网站完成，助手内只读。</p><a class="button secondary" href="${mainSiteURL('/console')}" data-manage-members>在网站管理成员 ${svg('arrow-up-right')}</a></div></section>`}
 function accountPanel(){
   if(authState.phase==='authorizing')return '<section class="auth-panel auth-inline" aria-label="等待桌面授权"><span class="auth-avatar">'+svg('lock')+'</span><h2>请在内置授权窗口中完成登录</h2><p role="status">在内置授权窗口完成定途主站登录并点击允许，授权完成后会自动同步账号。</p><button class="button secondary" type="button" data-auth-action="cancel-desktop-login">取消授权</button></section>';
@@ -1796,7 +2013,8 @@ function appWorkspacePage(app){
         <button type="button" class="icon-pill-btn ${state.privacyMask?'active':''}" data-action="toggle-privacy-mask" title="隐藏 / 显示邮箱" aria-label="隐私开关">${svg(state.privacyMask?'eye-off':'eye')}</button>
         <button type="button" class="icon-pill-btn" data-action="export-app-accounts" data-app-id="${escapeHTML(app.id)}" title="${selectedIdsSet.size?`导出已选 ${selectedIdsSet.size} 个账号 JSON`:'导出账号 JSON'}" aria-label="${selectedIdsSet.size?`导出已选 ${selectedIdsSet.size} 个账号 JSON`:'导出账号 JSON'}">${svg('upload')}</button>
         <button type="button" class="icon-pill-btn" data-action="import-local-account" data-app-id="${escapeHTML(app.id)}" title="扫描导入本机账号" aria-label="导入本机账号">${svg('folder')}</button>
-        <button type="button" class="icon-pill-btn" data-action="open-auto-refresh-dialog" title="自动刷新间隔设置" aria-label="自动刷新设置">${svg('settings')}</button>
+        <button type="button" class="icon-pill-btn" data-action="open-recycle-bin" data-app-id="${escapeHTML(app.id)}" title="账号回收站（误删恢复）" aria-label="账号回收站">${svg('trash')}${(workbench.recycleItems||[]).length?`<span class="icon-pill-badge">${(workbench.recycleItems||[]).length}</span>`:''}</button>
+        <button type="button" class="icon-pill-btn" data-action="open-auto-refresh-dialog" title="自动刷新与启动路径设置" aria-label="自动刷新设置">${svg('settings')}</button>
       </div>
     </div>
     <div class="cockpit-selection-bar">
@@ -1818,7 +2036,7 @@ function appWorkspacePage(app){
       </div>
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
         ${quietChannelStatusPill()}
-        <span class="cockpit-version-pill">桌面版 v0.2.5</span>
+        <span class="cockpit-version-pill">桌面版 v0.2.6</span>
         <button type="button" class="plaza-pin-btn ${isPinned?'pinned':''}" data-toggle-pin="${escapeHTML(app.id)}">${isPinned?'✓ 已在常用':'+ 加入常用'}</button>
       </div>
     </div>
@@ -2039,8 +2257,11 @@ async function loadOverview(){
     credentialPool.bindScope(null);credentialPoolAvailable=false;
   }
   render();
+  if(accountOverview.phase==='ready'){
+    evaluateAndMaybePromptSubscription({trigger:'overview'});
+  }
 }
-function settingsInventory(){const row=(title,copy,value)=>'<div class="setting-row"><div><strong>'+title+'</strong><p>'+copy+'</p></div><span class="setting-value">'+value+'</span></div>';const summary=accountOverview.data;const ent=accountOverview.entitlement?.entitlement;const tv=resolveTrafficView(ent,summary);const traffic=tv.remaining!==null?`剩余 ${tv.primary}`:(tv.limit!==null?tv.primary:'未开通');const quota=summary?`${traffic} · ${summary.subscription.primaryIpQuota??'未提供'} 主出口 · ${summary.subscription.standbyIpQuota??'未提供'} 备用`:'点击上方刷新';const devices=escapeHTML(formatDevicesSummary(summary));const egress=summary?.egress?.binding==='server'?'服务端管理':'待接入';return '<section class="settings-section">'+groupHeading('套餐与设备','user','blue')+row('流量与到期','额度摘要、周期用量、重置日期与套餐到期时间',quota)+row('设备与客户端','已授权设备、在线客户端、套餐上限与撤销授权',devices)+'</section><section class="settings-section">'+groupHeading('网络与保护','shield','purple')+row('入口与重连','自动优选入口；网络恢复后重连，保持已绑定出口','已内置')+'<div class="setting-row"><div><strong>出口与备用策略</strong><p>独立 IP、备用池、故障切换与粘性由服务端统一控制</p></div><span class="setting-value">'+egress+'</span></div></section><section class="settings-section">'+groupHeading('应用与维护','grid','green')+row('应用接入','常用应用工作台与独立配置目录','连接页管理')+row('客户端版本','离线便携版本 · MIT 开源许可','v0.2.5')+row('日志与隐私','当前可导出本机脱敏诊断；不会上传账号凭据','本机诊断可用')+'</section>'}
+function settingsInventory(){const row=(title,copy,value)=>'<div class="setting-row"><div><strong>'+title+'</strong><p>'+copy+'</p></div><span class="setting-value">'+value+'</span></div>';const summary=accountOverview.data;const ent=accountOverview.entitlement?.entitlement;const tv=resolveTrafficView(ent,summary);const traffic=tv.remaining!==null?`剩余 ${tv.primary}`:(tv.limit!==null?tv.primary:'未开通');const quota=summary?`${traffic} · ${summary.subscription.primaryIpQuota??'未提供'} 主出口 · ${summary.subscription.standbyIpQuota??'未提供'} 备用`:'点击上方刷新';const devices=escapeHTML(formatDevicesSummary(summary));const egress=summary?.egress?.binding==='server'?'服务端管理':'待接入';return '<section class="settings-section">'+groupHeading('套餐与设备','user','blue')+row('流量与到期','额度摘要、周期用量、重置日期与套餐到期时间',quota)+row('设备与客户端','已授权设备、在线客户端、套餐上限与撤销授权',devices)+'</section><section class="settings-section">'+groupHeading('网络与保护','shield','purple')+row('入口与重连','自动优选入口；网络恢复后重连，保持已绑定出口','已内置')+'<div class="setting-row"><div><strong>出口与备用策略</strong><p>独立 IP、备用池、故障切换与粘性由服务端统一控制</p></div><span class="setting-value">'+egress+'</span></div></section><section class="settings-section">'+groupHeading('应用与维护','grid','green')+row('应用接入','常用应用工作台与独立配置目录','连接页管理')+row('客户端版本','离线便携版本 · MIT 开源许可','v0.2.6')+row('日志与隐私','当前可导出本机脱敏诊断；不会上传账号凭据','本机诊断可用')+'</section>'}
 function settingsPage(){
   if(!authState.user)return heading('我的','账号与设备设置。')+accountPanel();
   const isDesktop=Boolean(globalThis.NoyaDesktop);
@@ -2058,10 +2279,20 @@ function settingsPage(){
     ?'已开启：启动 Antigravity 时仅对 127.0.0.1 分配随机环回调试端口，在聊天底栏非侵入显示当前模型 5h/周额度、上下文占用环与 tok/s 输出速度（零外网请求）。'
     :'默认关闭（零调试参数原生态启动）；开启后可在 Antigravity 聊天底栏直接显示模型额度、上下文占用与输出速度胶囊。';
   const composerCapsuleRowHtml=platform().mobile?'':`<div class="setting-row composer-capsule-setting-row"><div><strong>Antigravity 输入框额度与速率胶囊（实验增强）</strong><p>${escapeHTML(composerCapsuleHint)}</p></div><button class="switch" role="switch" aria-checked="${composerCapsuleChecked}" aria-label="Antigravity 输入框额度与速率胶囊" data-action="toggle-antigravity-composer-capsule" ${workbench.togglingComposerCapsule?'disabled':''}></button></div>`;
+  const codexCapsuleChecked=Boolean(workbench.codexComposerCapsule);
+  const codexCapsuleHint=codexCapsuleChecked
+    ?'已开启：启动 Codex Desktop 时仅对 127.0.0.1 开启本地只读 CDP，在聊天底栏非侵入展示 5h/周额度与实时流式 tok/s 速度（零外网请求、零 Token 注入）。'
+    :'默认关闭（原生态启动 Codex Desktop）；开启后可在聊天底栏非侵入显示当前账号 5h/周额度与输出速度胶囊。';
+  const codexCapsuleRowHtml=platform().mobile?'':`<div class="setting-row composer-capsule-setting-row"><div><strong>Codex Desktop 聊天底栏额度与速率胶囊（实验增强）</strong><p>${escapeHTML(codexCapsuleHint)}</p></div><button class="switch" role="switch" aria-checked="${codexCapsuleChecked}" aria-label="Codex Desktop 聊天底栏额度与速率胶囊" data-action="toggle-codex-composer-capsule" ${workbench.togglingCodexCapsule?'disabled':''}></button></div>`;
+  const floatingCardChecked=Boolean(workbench.floatingQuotaCard);
+  const floatingCardHint=floatingCardChecked
+    ?'已开启：独立置顶小窗实时展示全部已绑定应用活跃账号的 5h/周配额，零侵入任何客户端（可切换紧凑条模式）。'
+    :'开启后打开独立的始终置顶桌面悬浮额度卡片，随时一眼查看 Claude / Codex / Antigravity 等多应用活跃额度。';
+  const floatingCardRowHtml=platform().mobile||!isDesktop?'':`<div class="setting-row floating-card-setting-row"><div><strong>跨应用桌面悬浮额度卡片（始终置顶）</strong><p>${escapeHTML(floatingCardHint)}</p></div><button class="switch" role="switch" aria-checked="${floatingCardChecked}" aria-label="跨应用桌面悬浮额度卡片" data-action="toggle-floating-card" ${workbench.togglingFloatingCard?'disabled':''}></button></div>`;
   const startupCopy=isDesktop?'偏好将保存在本机配置中（开机自启将在后续版本开放）。':'偏好可保存，原生客户端接入前不执行开机启动。';
   const autoConnectCopy=platform().mobile?'偏好可保存；原生权限与后台能力待接入。':(isDesktop?'偏好将保存在本机配置中（自动连接将在后续版本开放）。':'偏好可保存；当前不会自动建立真实连接。');
   const saveNoteCopy=storageAvailable?(isDesktop?'本机偏好已保存至客户端本地配置。':'偏好保存在此浏览器，刷新后保留。不会执行系统开机启动或自动连接。'):(isDesktop?'本地存储不可用，偏好仅临时生效。':'浏览器存储不可用，偏好仅临时生效。');
-  return heading('我的','定途账号、网络接入方式与本机偏好设置。')+accountPanel()+renderTelemetrySyncBar()+`<section class="settings-section" aria-label="连接与通道">${groupHeading('通道与出口','shield','purple')}${envRowHtml}${webEngineRowHtml}${composerCapsuleRowHtml}<div class="setting-row"><div><strong>优先使用后台托管加速通道</strong><p>启用后，启动支持的 AI 工具时自动选择更稳定的连接路径，无需手动配置。</p></div><button class="switch" role="switch" aria-checked="${accelChecked}" aria-label="优先使用后台托管加速通道" data-toggle-acceleration></button></div><button class="setting-help-row" data-page="egress"><span><strong>出口与备用节点详情</strong><small>查看当前分配的专属出口、身份绑定与备用池状态</small></span>${svg('arrow')}</button></section>`+overviewSection()+credentialPoolSection()+settingsInventory()+renderNotificationPreferencesSection()+`<section class="settings-section">${groupHeading('连接偏好','network','blue')}${platform().mobile?'':switchRow('startup','登录系统后启动',startupCopy)}${switchRow('autoConnect',platform().mobile?'打开助手后自动连接':'启动后自动连接',autoConnectCopy)}${switchRow('notify','连接异常时通知','暂停时仍记本机事件，但不新增未读提醒。')}</section><section class="settings-section">${groupHeading('外观','sun','purple')}<div class="setting-row"><div><strong>界面主题</strong><p>手机默认深色，Windows / Mac 默认浅色。</p></div><div class="theme-options" aria-label="界面主题"><button class="theme-option ${state.theme==='light'?'selected':''}" data-theme-choice="light" aria-pressed="${state.theme==='light'}">${svg('sun')}浅色</button><button class="theme-option ${state.theme==='dark'?'selected':''}" data-theme-choice="dark" aria-pressed="${state.theme==='dark'}">${svg('moon')}深色</button></div></div></section><section class="settings-section">${groupHeading('帮助与说明','help','green')}<button class="setting-help-row" data-page="tickets"><span><strong>工单支持</strong><small>提交故障工单（附带本机脱敏诊断）与查看运营回复</small></span>${svg('arrow')}</button><button class="setting-help-row" data-page="notifications"><span><strong>本机通知</strong><small>${localEvents.unreadCount()} 条未读，仅本页面的本地事件</small></span>${svg('arrow')}</button><button class="setting-help-row" data-page="help"><span><strong>帮助与故障排查</strong><small>开始使用、官方入口与常见问题</small></span>${svg('arrow')}</button><button class="setting-help-row" data-page="diagnostics"><span><strong>本机诊断</strong><small>脱敏 JSON 下载与复制，不上传</small></span>${svg('arrow')}</button><button class="setting-help-row" data-action="permission-help"><span><strong>系统网络权限</strong><small>${platform().label} 授权流程说明</small></span>${svg('arrow')}</button><button class="setting-help-row" data-action="replay-launch"><span><strong>重播开屏</strong><small>查看品牌字稿与开屏动画</small></span>${svg('arrow')}</button><div class="setting-row"><div><strong>关于定途客户端</strong><p>${isDesktop?'定途 AI 应用工作台 · MIT 开源底座（本机入口 127.0.0.1:17899）':'UI 交互原型，无真实网络客户端功能。'}</p></div><span class="setting-value">${isDesktop?'v0.2.5':'UI 原型'}</span></div></section><button class="text-button restore-preferences" data-action="reset-preferences">恢复本助手默认偏好</button><p class="settings-save-note" role="status">${saveNoteCopy}</p>`;
+  return heading('我的','定途账号、网络接入方式与本机偏好设置。')+accountPanel()+renderTelemetrySyncBar()+`<section class="settings-section" aria-label="连接与通道">${groupHeading('通道与出口','shield','purple')}${envRowHtml}${webEngineRowHtml}${composerCapsuleRowHtml}${codexCapsuleRowHtml}${floatingCardRowHtml}<div class="setting-row"><div><strong>优先使用后台托管加速通道</strong><p>启用后，启动支持的 AI 工具时自动选择更稳定的连接路径，无需手动配置。</p></div><button class="switch" role="switch" aria-checked="${accelChecked}" aria-label="优先使用后台托管加速通道" data-toggle-acceleration></button></div><button class="setting-help-row" data-page="egress"><span><strong>出口与备用节点详情</strong><small>查看当前分配的专属出口、身份绑定与备用池状态</small></span>${svg('arrow')}</button></section>`+overviewSection()+credentialPoolSection()+settingsInventory()+renderNotificationPreferencesSection()+`<section class="settings-section">${groupHeading('连接偏好','network','blue')}${platform().mobile?'':switchRow('startup','登录系统后启动',startupCopy)}${switchRow('autoConnect',platform().mobile?'打开助手后自动连接':'启动后自动连接',autoConnectCopy)}${switchRow('notify','连接异常时通知','暂停时仍记本机事件，但不新增未读提醒。')}</section><section class="settings-section">${groupHeading('外观','sun','purple')}<div class="setting-row"><div><strong>界面主题</strong><p>手机默认深色，Windows / Mac 默认浅色。</p></div><div class="theme-options" aria-label="界面主题"><button class="theme-option ${state.theme==='light'?'selected':''}" data-theme-choice="light" aria-pressed="${state.theme==='light'}">${svg('sun')}浅色</button><button class="theme-option ${state.theme==='dark'?'selected':''}" data-theme-choice="dark" aria-pressed="${state.theme==='dark'}">${svg('moon')}深色</button></div></div></section><section class="settings-section">${groupHeading('帮助与说明','help','green')}<button class="setting-help-row" data-page="tickets"><span><strong>工单支持</strong><small>提交故障工单（附带本机脱敏诊断）与查看运营回复</small></span>${svg('arrow')}</button><button class="setting-help-row" data-page="notifications"><span><strong>本机通知</strong><small>${localEvents.unreadCount()} 条未读，仅本页面的本地事件</small></span>${svg('arrow')}</button><button class="setting-help-row" data-page="help"><span><strong>帮助与故障排查</strong><small>开始使用、官方入口与常见问题</small></span>${svg('arrow')}</button><button class="setting-help-row" data-page="diagnostics"><span><strong>本机诊断</strong><small>脱敏 JSON 下载与复制，不上传</small></span>${svg('arrow')}</button><button class="setting-help-row" data-action="permission-help"><span><strong>系统网络权限</strong><small>${platform().label} 授权流程说明</small></span>${svg('arrow')}</button><button class="setting-help-row" data-action="replay-launch"><span><strong>重播开屏</strong><small>查看品牌字稿与开屏动画</small></span>${svg('arrow')}</button><div class="setting-row"><div><strong>关于定途客户端</strong><p>${isDesktop?'定途 AI 应用工作台 · MIT 开源底座（本机入口 127.0.0.1:17899）':'UI 交互原型，无真实网络客户端功能。'}</p></div><span class="setting-value">${isDesktop?'v0.2.6':'UI 原型'}</span></div></section><button class="text-button restore-preferences" data-action="reset-preferences">恢复本助手默认偏好</button><p class="settings-save-note" role="status">${saveNoteCopy}</p>`;
 }
 
 const TICKET_STATUS_META={
@@ -2401,7 +2632,7 @@ async function connect(){
       if(!result?.ok) throw Object.assign(new Error(result?.error?.message||'本机代理启动失败。'),{code:result?.error?.code,details:result?.error?.details||null});
       let runtime=result.value;for(let attempt=0;runtime?.state==='starting'&&attempt<180;attempt++){await wait(125);const check=await globalThis.NoyaDesktop.proxy.invoke('proxy.status');if(!check?.ok)throw new Error('无法确认本机代理状态。');if(attemptId!==connectionToken)return;runtime=check.value;}if(runtime?.state!=='running')throw new Error(describeProxyExitFailure(runtime));
       state.status='connected'; state.connectedAt=Date.now(); autoQuotaRefreshAttempted=false; recordLocalEvent('connection_connected',{simulated:false}); void syncDesktopWorkbench().then(()=>render()); render(); notify('定途本机代理已连接，应用可使用 17899。'); void watchDesktopConnection(attemptId);
-    } catch(error) { if(attemptId!==connectionToken)return;if(['DEVICE_REVOKED','SUBSCRIPTION_DISABLED','TRAFFIC_QUOTA_EXHAUSTED'].includes(error?.code)){revocationState={code:error.code,details:error.details||null,message:error.message||''};}state.status=error?.code==='AUTH_REQUIRED'?'unavailable':'failed'; state.connectionError=error?.message||'本机代理启动失败。'; recordLocalEvent('connection_failed',{simulated:false}); render(); notify(state.connectionError); }
+    } catch(error) { if(attemptId!==connectionToken)return;const isSubscriptionBlock=Boolean(error?.details?.subscriptionReason)||['ACCOUNT_DISABLED','SUBSCRIPTION_DISABLED','DEVICE_LIMIT_NOT_CONFIGURED','TRAFFIC_QUOTA_EXHAUSTED'].includes(error?.code);if(error?.code==='DEVICE_REVOKED'||isSubscriptionBlock){revocationState={code:error.code,details:error.details||null,message:error.message||''};}state.status=error?.code==='AUTH_REQUIRED'?'unavailable':'failed'; state.connectionError=error?.message||'本机代理启动失败。'; recordLocalEvent('connection_failed',{simulated:false}); render(); notify(state.connectionError); if(isSubscriptionBlock){evaluateAndMaybePromptSubscription({trigger:'interception',authError:error});} }
     return;
   }
   if(isMainSite){state.status='unavailable';state.permissionGranted=false;render();return}render();if(state.status==='expired'){recordLocalEvent('connection_expired');explain('服务方案','正式产品会打开网页账号中心处理续费。当前仅为套餐到期的交互示例。');return}if(state.status==='no-spare'){recordLocalEvent('no_spare');explain('联系支持','正式产品会携带当前连接的诊断编号进入支持流程，不会上传 Agent 登录信息。当前仅展示支持入口。');return}if(state.status==='connecting'||isConnected()){const wasConnected=isConnected();connectionToken++;state.status='disconnected';state.connectedAt=null;recordLocalEvent(wasConnected?'connection_disconnected':'connection_cancelled');render();notify(wasConnected?'模拟连接已断开。':'模拟连接已取消。');return}if(!state.permissionGranted){showPermission();return}const token=++connectionToken;state.status='connecting';recordLocalEvent('connection_started');state.step=0;render();for(let i=0;i<3;i++){state.step=i;render();await wait(750);if(token!==connectionToken)return}if(state.scenario==='failed'){state.status='failed';recordLocalEvent('connection_failed')}else if(state.scenario==='expired'){state.status='expired';recordLocalEvent('connection_expired')}else if(state.scenario==='no-spare'){state.status='no-spare';recordLocalEvent('no_spare')}else if(state.scenario==='failover'&&!spareAvailable()){state.status='no-spare';recordLocalEvent('no_spare')}else{state.status='connected';recordLocalEvent('connection_connected');state.connectedAt=Date.now();if(state.scenario==='failover'&&!adopted()&&data.mock.failover(state.connectedAt))recordLocalEvent('failover')}data.mock.setRuntime(state.status);render()}
@@ -2479,6 +2710,7 @@ function resolveActiveAutoRefreshTarget(){
     &&!PURE_WEB_CONTAINER_APPS.has(acct.appId)
     &&acct.status!=='banned'
     &&acct.status!=='invalid'
+    &&acct.status!=='verification_required'
   );
   const pickActiveForApp=targetApp=>{
     if(!targetApp||PURE_WEB_CONTAINER_APPS.has(targetApp))return null;
@@ -2501,38 +2733,12 @@ function resolveActiveAutoRefreshTarget(){
   return null;
 }
 
-function runScheduledAutoRefreshTick(){
-  if(!globalThis.NoyaDesktop?.accounts||!authState.user||!isSafeEnvReady()||workbench.refreshingQuota)return false;
-  const target=resolveActiveAutoRefreshTarget();
-  if(!target)return false;
-  const mins=Number(state.autoRefreshMinutes)||0;
-  if(mins>0)autoRefreshNextDueAt=Date.now()+mins*60_000;
-  void refreshQuotas(target.appId,target.accountId,{silent:true});
-  return true;
-}
-
-function scheduleAutoRefresh({reset=false}={}){
-  const mins=Number(state.autoRefreshMinutes)||0;
-  if(mins<=0||!globalThis.NoyaDesktop?.accounts||!authState.user){
-    if(autoRefreshTimer){clearInterval(autoRefreshTimer);autoRefreshTimer=null;}
-    autoRefreshScheduledMins=0;
-    autoRefreshNextDueAt=0;
-    return;
-  }
-  const intervalMs=mins*60_000;
-  const nowTs=Date.now();
-  if(!reset&&autoRefreshTimer&&autoRefreshScheduledMins===mins&&autoRefreshNextDueAt>0){
-    if(nowTs>=autoRefreshNextDueAt)runScheduledAutoRefreshTick();
-    return;
-  }
-  if(autoRefreshTimer){clearInterval(autoRefreshTimer);autoRefreshTimer=null;}
-  autoRefreshScheduledMins=mins;
-  autoRefreshNextDueAt=nowTs+intervalMs;
-  autoRefreshTimer=setInterval(()=>{
-    if(autoRefreshScheduledMins>0&&autoRefreshNextDueAt>0&&Date.now()>=autoRefreshNextDueAt){
-      runScheduledAutoRefreshTick();
-    }
-  },15_000);
+function syncActiveWorkspaceAppToMain(appId){
+  if(!globalThis.NoyaDesktop?.accounts||!authState.user)return;
+  const normalized=typeof appId==='string'&&appId.trim()?appId.trim():null;
+  if(lastSyncedActiveAppId===normalized)return;
+  lastSyncedActiveAppId=normalized;
+  void globalThis.NoyaDesktop.accounts.invoke('accounts.settingsUpdate',{activeAppId:normalized}).catch(()=>{});
 }
 
 async function syncDesktopWorkbench(){
@@ -2565,6 +2771,12 @@ async function syncDesktopWorkbench(){
           workbench.webContainerEngine=settingsRes.value.webContainerEngine;
         }
         workbench.antigravityComposerCapsule=Boolean(settingsRes.value?.antigravityComposerCapsule);
+        workbench.codexComposerCapsule=Boolean(settingsRes.value?.codexComposerCapsule);
+        workbench.floatingQuotaCard=Boolean(settingsRes.value?.floatingQuotaCard);
+      }
+      if(globalThis.NoyaDesktop.agent?.invoke){
+        const pathRes=await globalThis.NoyaDesktop.agent.invoke('agent.pathsList').catch(()=>null);
+        if(pathRes?.ok&&pathRes.value?.entries)workbench.launchPaths=pathRes.value.entries;
       }
       const wakeRes=await globalThis.NoyaDesktop.accounts.invoke('accounts.wakeupList',state.activeWorkspaceApp?{appId:state.activeWorkspaceApp}:{}).catch(()=>null);
       if(wakeRes?.ok){
@@ -2581,6 +2793,10 @@ async function syncDesktopWorkbench(){
           workbench.accounts=Array.isArray(acctRes.value?.accounts)?acctRes.value.accounts:[];
           workbench.activeByApp=acctRes.value?.activeByApp||{};
         }
+        const recRes=await globalThis.NoyaDesktop.accounts.invoke('accounts.recycleList').catch(()=>null);
+        if(recRes?.ok&&Array.isArray(recRes.value?.items)){
+          workbench.recycleItems=recRes.value.items;
+        }
         if(!autoLocalImportAttempted){
           autoLocalImportAttempted=true;
           const autoRes=await globalThis.NoyaDesktop.accounts.invoke('accounts.importLocal',{all:true,silent:true}).catch(()=>null);
@@ -2592,7 +2808,7 @@ async function syncDesktopWorkbench(){
             }
           }
         }
-        scheduleAutoRefresh();
+        syncActiveWorkspaceAppToMain(state.activeWorkspaceApp);
         if(isSafeEnvReady()&&!autoQuotaRefreshAttempted&&!workbench.refreshingQuota){
           const nowTs=Date.now();
           const activeTarget=resolveActiveAutoRefreshTarget();
@@ -2631,6 +2847,9 @@ async function syncDesktopWorkbench(){
     }
   }catch{}
   render();
+  if(accountOverview.phase==='ready'){
+    evaluateAndMaybePromptSubscription({trigger:'overview'});
+  }
 }
 
 async function loadRelays(){
@@ -2736,6 +2955,110 @@ async function toggleAntigravityComposerCapsule(){
   }
 }
 
+async function toggleCodexComposerCapsule(){
+  if(workbench.togglingCodexCapsule)return;
+  const next=!Boolean(workbench.codexComposerCapsule);
+  if(!globalThis.NoyaDesktop?.accounts?.invoke){
+    workbench.codexComposerCapsule=next;
+    render();
+    notify(next?'已开启 Codex Desktop 聊天底栏胶囊（预览）。':'已关闭 Codex Desktop 聊天底栏胶囊（预览）。');
+    return;
+  }
+  workbench.togglingCodexCapsule=true;render();
+  try{
+    const res=await globalThis.NoyaDesktop.accounts.invoke('accounts.settingsUpdate',{codexComposerCapsule:next});
+    if(!res?.ok)throw new Error(res?.error?.message||'Codex 胶囊开关保存失败。');
+    workbench.codexComposerCapsule=Boolean(res.value?.codexComposerCapsule);
+    notify(workbench.codexComposerCapsule
+      ?'已开启 Codex Desktop 聊天底栏额度与速率胶囊（下次从定途启动 Codex Desktop 生效）。'
+      :'已关闭 Codex Desktop 聊天底栏胶囊。');
+  }catch(error){
+    notify(error?.message||'Codex 胶囊开关更新失败。');
+  }finally{
+    workbench.togglingCodexCapsule=false;
+    render();
+  }
+}
+
+async function toggleFloatingQuotaCard(){
+  if(workbench.togglingFloatingCard)return;
+  const next=!Boolean(workbench.floatingQuotaCard);
+  if(!globalThis.NoyaDesktop?.floatingCard?.invoke){
+    workbench.floatingQuotaCard=next;
+    render();
+    notify(next?'已模拟打开跨应用桌面悬浮额度卡片。':'已关闭跨应用桌面悬浮额度卡片。');
+    return;
+  }
+  workbench.togglingFloatingCard=true;render();
+  try{
+    const res=await globalThis.NoyaDesktop.floatingCard.invoke('floatingCard.toggle',{visible:next});
+    if(!res?.ok)throw new Error(res?.error?.message||'悬浮额度卡片切换失败。');
+    workbench.floatingQuotaCard=Boolean(res.value?.open);
+    notify(workbench.floatingQuotaCard?'已打开跨应用桌面悬浮额度卡片（始终置顶）。':'已关闭桌面悬浮额度卡片。');
+  }catch(error){
+    notify(error?.message||'桌面悬浮卡片切换失败。');
+  }finally{
+    workbench.togglingFloatingCard=false;
+    render();
+  }
+}
+
+const LOCAL_CREDENTIAL_ACCOUNT_POOL={
+  antigravity:'antigravity',
+  'antigravity-cli':'antigravity',
+  codex:'codex',
+  'codex-desktop':'codex-desktop',
+  'codex-cli':'codex',
+  'claude-code':'claude-code',
+  cursor:'cursor',
+  windsurf:'windsurf',
+  kiro:'kiro',
+  copilot:'copilot',
+  'gemini-cli':'gemini-cli',
+  'grok-cli':'grok-cli',
+};
+
+async function preSwitchLocalAccountIfPresent(rawAppId,adapterId,overrideAlias=null){
+  const poolAppId=LOCAL_CREDENTIAL_ACCOUNT_POOL[adapterId]||LOCAL_CREDENTIAL_ACCOUNT_POOL[rawAppId]||null;
+  if(!poolAppId||!globalThis.NoyaDesktop?.accounts?.invoke)return {switched:false,poolAppId:null};
+  const currentActive=activeAccountForApp(poolAppId);
+  const targetAccountId=overrideAlias||currentActive?.id||null;
+  if(!targetAccountId)return {switched:false,poolAppId};
+  const res=await globalThis.NoyaDesktop.accounts.invoke('accounts.switch',{appId:poolAppId,accountId:targetAccountId});
+  if(!res?.ok){
+    throw new Error(res?.error?.message||'启动前自动同步账号凭据失败，已中止启动以避免错号登录。');
+  }
+  return {switched:true,poolAppId,accountId:targetAccountId};
+}
+
+function openNotInstalledFallbackDialog(ctx){
+  pendingNotInstalledContext=ctx||null;
+  const dlg=document.getElementById('app-not-installed-dialog');
+  if(!dlg){
+    notify(`本机未检测到 ${ctx?.appName||'该客户端'}，请先安装或手动配置路径。`);
+    return;
+  }
+  const titleEl=document.getElementById('app-not-installed-title');
+  const copyEl=document.getElementById('app-not-installed-copy');
+  const errEl=document.getElementById('app-not-installed-error');
+  const portalBtn=document.getElementById('app-not-installed-portal-btn');
+  if(titleEl)titleEl.textContent=`未检测到 ${ctx?.appName||'客户端'} 可执行文件`;
+  if(copyEl)copyEl.textContent=`本机自动探测暂未找到 ${ctx?.appName||'该客户端'}。若已安装至非默认目录，可点击「手动指定可执行文件路径」一次性绑定并立即启动；仅记录于本机，不上传任何路径。`;
+  if(errEl){errEl.textContent='';errEl.hidden=true;}
+  if(portalBtn)portalBtn.hidden=!officialPortalBrowserMap[ctx?.appId];
+  dlg.showModal();
+}
+
+function openMsixPassthroughDialog(ctx){
+  pendingMsixRetryContext=ctx||null;
+  const dlg=document.getElementById('msix-passthrough-dialog');
+  if(!dlg){
+    notify('商店版桌面应用代理透传通道暂不可用，请在「我的」切换至「强代理 TUN」模式。');
+    return;
+  }
+  dlg.showModal();
+}
+
 async function quickLaunchApp(appId,overrideAlias=null,options={}){
   const app=availableApps().find(a=>a.id===appId)||selectedApplication();
   if(!app?.id)return;
@@ -2753,6 +3076,7 @@ async function quickLaunchApp(appId,overrideAlias=null,options={}){
   workbench.launchingApp=launchKey;
   render();
   notify(preferShell?(requestedEngine==='chrome_app'?`正在使用隔离 Chrome/Edge 打开 ${app.name}…`:`正在打开 ${app.name} 安全容器…`):`正在启动 ${app.name}…`);
+  let didPreSwitch=false;
   try{
     if(preferShell){
       const containerAlias=overrideAlias||activeAccountId||'main';
@@ -2767,23 +3091,24 @@ async function quickLaunchApp(appId,overrideAlias=null,options={}){
         :`已打开 ${app.name} 独立安全容器 (${containerAlias})。`);
       return;
     }
-    if(app.id==='antigravity'&&!options?.skipPreSwitch&&globalThis.NoyaDesktop.accounts&&activeAccountForApp('antigravity')){
-      await globalThis.NoyaDesktop.accounts.invoke('accounts.switch',{appId:'antigravity',accountId:activeAccountId}).catch(()=>null);
-    }
     const bridge=globalThis.NoyaDesktop?.agent;
     let adapterId=desktopAdapterIds[app.id]||app.id;
-    if(app.id==='codex'&&!options?.forceCli&&!/mac|darwin|linux/i.test(state.platform||navigator.platform||'')){
-      const desktopCheck=await bridge.invoke('agent.inspect',{appId:'codex-desktop'}).catch(()=>null);
-      if(desktopCheck?.ok&&desktopCheck.value?.status==='installed')adapterId='codex-desktop';
-    }
     if(app.id==='antigravity'&&options?.forceCli){
       adapterId='antigravity-cli';
     }
     const instanceAlias=options?.instanceAlias||`${adapterId}-main`;
     const inspection=await bridge.invoke('agent.inspect',{appId:adapterId});
     if(!inspection?.ok)throw new Error(inspection?.error?.message||'应用环境检测未完成。');
-    if(inspection.value.status==='not-installed')throw new Error(`本机未检测到 ${app.name} 客户端，可先安装官方应用或进入官网管理。`);
+    if(inspection.value.status==='not-installed'){
+      openNotInstalledFallbackDialog({appId:app.id,adapterId,appName:app.name,overrideAlias,options});
+      return;
+    }
     if(inspection.value.status==='unknown')throw new Error('暂时无法确认客户端安装路径。');
+    if(!options?.skipPreSwitch){
+      const sw=await preSwitchLocalAccountIfPresent(app.id,adapterId,overrideAlias);
+      didPreSwitch=Boolean(sw.switched);
+      if(didPreSwitch)await syncDesktopWorkbench();
+    }
     const createPayload={alias:instanceAlias,appId:adapterId,credentialSlotIds:[]};
     const silentRelay=silentMatchingRelayId(app.id);
     if(silentRelay)createPayload.relayId=silentRelay;
@@ -2800,7 +3125,14 @@ async function quickLaunchApp(appId,overrideAlias=null,options={}){
         return;
       }
     }
-    if(!started?.ok)throw new Error(started?.error?.message||'实例启动失败。');
+    if(!started?.ok){
+      if(started?.error?.code==='MSIX_PROXY_PASSTHROUGH_UNAVAILABLE'){
+        openMsixPassthroughDialog({appId:app.id,overrideAlias,options});
+        return;
+      }
+      const errMsg=started?.error?.message||'实例启动失败。';
+      throw new Error(didPreSwitch?`已切换至目标账号，但应用启动失败：${errMsg}`:errMsg);
+    }
     recordLocalEvent('agent_instance_started',{appId:app.id,simulated:false});
     await syncDesktopWorkbench();
     notify(`已受控启动 ${app.name} (${instanceAlias})。`);
@@ -2859,8 +3191,6 @@ async function refreshQuotas(appId=null,accountId=null,{silent=false}={}){
     if(accountId)args.accountId=accountId;
     const res=await globalThis.NoyaDesktop.accounts.invoke('accounts.refreshQuota',args);
     if(!res?.ok)throw new Error(res?.error?.message||'额度刷新未完成。');
-    const mins=Number(state.autoRefreshMinutes)||0;
-    if(mins>0&&autoRefreshScheduledMins===mins)autoRefreshNextDueAt=Date.now()+mins*60_000;
     await syncDesktopWorkbench();
     if(silent)return;
     if(appId&&accountId){
@@ -2898,10 +3228,12 @@ async function switchAppAccount(appId,accountId,andLaunch=false,options={}){
   const appName=availableApps().find(a=>a.id===appId)?.name||appId;
   const preferShell=Boolean(browserShellAppMap[appId])&&!(appId==='metamuse'&&state.platform==='macos');
   const isAntigravityCliLaunch=appId==='antigravity'&&Boolean(options?.forceCli);
+  const closeAdapterId=desktopAdapterIds[appId]||appId;
+  const shouldCloseOldProcesses=(andLaunch&&!preferShell&&!isAntigravityCliLaunch)||(!andLaunch&&appId==='codex-desktop');
   try{
-    if(andLaunch&&!preferShell&&!isAntigravityCliLaunch&&globalThis.NoyaDesktop?.agent?.invoke){
+    if(shouldCloseOldProcesses&&globalThis.NoyaDesktop?.agent?.invoke){
       notify(`正在优雅关闭旧 ${appName} 进程并切换凭据…`);
-      const closeRes=await globalThis.NoyaDesktop.agent.invoke('agent.closeApp',{appId:desktopAdapterIds[appId]||appId});
+      const closeRes=await globalThis.NoyaDesktop.agent.invoke('agent.closeApp',{appId:closeAdapterId});
       if(!closeRes?.ok)throw new Error(closeRes?.error?.message||`旧 ${appName} 进程未能关闭，请先手动关闭或重试。`);
       const timedOut=closeRes.value?.timedOut===true;
       const remaining=Number(closeRes.value?.remainingCount??0);
@@ -3110,7 +3442,7 @@ async function submitExportAccountsForm(form){
 async function quickSwitchApp(appId){
   const list=accountsForApp(appId);
   if(list.length<2){
-    state.page='connection';state.libraryExpanded=false;state.activeWorkspaceApp=appId;state.workspaceTab='accounts';render();
+    state.page='connection';state.libraryExpanded=false;state.activeWorkspaceApp=appId;state.workspaceTab='accounts';syncActiveWorkspaceAppToMain(appId);render();
     notify(list.length===0?'尚未添加账号，请先导入或添加多个账号后即可一键切换。':'当前只有 1 个账号，点击「+ 添加账号」后即可一键切换。');
     return;
   }
@@ -3522,12 +3854,56 @@ function openWakeupDialog(appId,taskId=null){
   dlg.showModal();
 }
 
+function renderAdvancedLaunchPathSection(){
+  const sec=document.getElementById('advanced-app-path-section');
+  const body=document.getElementById('advanced-app-path-body');
+  if(!sec||!body)return;
+  const rawAppId=state.activeWorkspaceApp||state.selectedApp||'';
+  const adapterId=desktopAdapterIds[rawAppId]||rawAppId;
+  const hasEntry=Object.prototype.hasOwnProperty.call(workbench.launchPaths||{},adapterId);
+  if(!globalThis.NoyaDesktop?.agent||!hasEntry||browserShellAppMap[rawAppId]){
+    sec.hidden=true;
+    body.innerHTML='';
+    return;
+  }
+  sec.hidden=false;
+  const entry=workbench.launchPaths?.[adapterId]||null;
+  const sourceLabel=entry?.source==='manual'?'手动指定':(entry?.path?'自动探测':'尚未探测');
+  body.innerHTML=`<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;"><span>当前应用 <strong>${escapeHTML(adapterId)}</strong>（${escapeHTML(sourceLabel)}）</span></div><code class="advanced-path-value">${escapeHTML(entry?.path||'未记录可执行路径')}</code><div class="dialog-actions" style="justify-content:flex-start;"><button type="button" class="button secondary compact" data-action="pick-advanced-app-path" data-adapter-id="${escapeHTML(adapterId)}">修改路径</button>${entry?.path?`<button type="button" class="button secondary compact" data-action="clear-advanced-app-path" data-adapter-id="${escapeHTML(adapterId)}">恢复自动探测</button>`:''}</div>`;
+}
+
 function openAutoRefreshDialog(){
   const dlg=document.getElementById('auto-refresh-dialog');
   const form=document.getElementById('auto-refresh-form');
   if(!dlg||!form)return;
   form.elements.autoRefreshMinutes.value=String(state.autoRefreshMinutes||0);
+  renderAdvancedLaunchPathSection();
   dlg.showModal();
+}
+
+function renderRecycleBinDialog(){
+  const body=document.getElementById('recycle-bin-body');
+  const purgeBtn=document.getElementById('recycle-purge-all-btn');
+  if(!body)return;
+  const list=(workbench.recycleItems||[]);
+  if(purgeBtn)purgeBtn.hidden=!list.length;
+  if(!list.length){
+    body.innerHTML='<p style="margin:8px 0;font-size:13px;color:var(--muted);">回收站暂无已删除账号。</p>';
+    return;
+  }
+  body.innerHTML=`<div class="recycle-bin-list">${list.map(item=>{
+    const appLabel=availableApps().find(a=>a.id===item.appId)?.name||item.appId;
+    const when=formatShortTime(item.deletedAt)||'刚刚';
+    return `<div class="recycle-bin-row"><div class="recycle-bin-meta"><strong>${escapeHTML(item.email||item.label||item.originalId)}</strong><small>${escapeHTML(appLabel)} · 删除于 ${escapeHTML(when)}${item.plan?` · ${escapeHTML(item.plan)}`:''}</small></div><div class="recycle-bin-actions"><button type="button" class="button primary compact" data-action="restore-recycle-account" data-deleted-id="${escapeHTML(item.deletedId)}">恢复</button><button type="button" class="button secondary compact" data-action="purge-recycle-account" data-deleted-id="${escapeHTML(item.deletedId)}">彻底删除</button></div></div>`;
+  }).join('')}</div>`;
+}
+
+async function openRecycleBinDialog(){
+  if(!globalThis.NoyaDesktop?.accounts?.invoke){notify('请在桌面客户端中使用账号回收站。');return;}
+  const res=await globalThis.NoyaDesktop.accounts.invoke('accounts.recycleList').catch(()=>null);
+  if(res?.ok&&Array.isArray(res.value?.items))workbench.recycleItems=res.value.items;
+  renderRecycleBinDialog();
+  document.getElementById('recycle-bin-dialog')?.showModal();
 }
 
 function closeTotpQrDialog(){
@@ -3740,14 +4116,17 @@ async function submitWorkbenchInstance(event){
       notify(`已打开独立安全容器 · ${safeAlias}`);
       return;
     }
-    if(rawAppId==='antigravity'&&globalThis.NoyaDesktop.accounts&&activeAccountForApp('antigravity')){
-      await globalThis.NoyaDesktop.accounts.invoke('accounts.switch',{appId:'antigravity',accountId:activeAccountId}).catch(()=>null);
-    }
     const bridge=globalThis.NoyaDesktop?.agent;
     const adapterId=desktopAdapterIds[rawAppId]||rawAppId;
+    const sw=await preSwitchLocalAccountIfPresent(rawAppId,adapterId,null);
+    if(sw.switched)await syncDesktopWorkbench();
     const inspection=await bridge.invoke('agent.inspect',{appId:adapterId});
     if(!inspection?.ok)throw new Error(inspection?.error?.message||'应用环境检测未完成。');
-    if(inspection.value.status==='not-installed')throw new Error('本机尚未检测到该客户端安装，请先安装官方客户端或使用安全容器。');
+    if(inspection.value.status==='not-installed'){
+      document.getElementById('workbench-instance-dialog')?.close();
+      openNotInstalledFallbackDialog({appId:rawAppId,adapterId,appName:rawAppId});
+      return;
+    }
     if(inspection.value.status==='unknown')throw new Error('暂时无法确认客户端可执行路径。');
     const listed=await bridge.invoke('agent.list').catch(()=>null);
     const existingProfile=Array.isArray(listed?.value?.profiles)
@@ -3892,7 +4271,6 @@ document.addEventListener('submit',async event=>{
     event.preventDefault();
     const mins=Number(event.target.elements.autoRefreshMinutes.value)||0;
     state.autoRefreshMinutes=mins;
-    scheduleAutoRefresh({reset:true});
     if(globalThis.NoyaDesktop?.accounts){
       await globalThis.NoyaDesktop.accounts.invoke('accounts.settingsUpdate',{autoRefreshMinutes:mins}).catch(()=>null);
     }
@@ -4007,7 +4385,7 @@ document.addEventListener('change',async event=>{
   const t=event.target;
   if(t.id==='workspace-platform-select'){
     const nextApp=t.value;
-    state.activeWorkspaceApp=nextApp;state.selectedApp=nextApp;state.accountPage=1;state.accountTierFilter='all';state.accountTagFilter='all';state.accountGroupFilter='all';state.selectedAccountIds=[];
+    state.activeWorkspaceApp=nextApp;state.selectedApp=nextApp;state.accountPage=1;state.accountTierFilter='all';state.accountTagFilter='all';state.accountGroupFilter='all';state.selectedAccountIds=[];syncActiveWorkspaceAppToMain(nextApp);
     render();return;
   }
   if(t.id==='usage-range-select'){state.usageRange=t.value;if(state.activeWorkspaceApp)void loadUsageForApp(state.activeWorkspaceApp);render();return;}
@@ -4059,8 +4437,8 @@ if(target.dataset.overviewSelectApp){
   saveDevicePreferences('');
   return;
 }
-if(target.dataset.openWorkspace){const nextApp=target.dataset.openWorkspace;state.page='connection';state.libraryExpanded=false;state.activeWorkspaceApp=nextApp;state.workspaceTab='accounts';state.platformDropdownOpen=false;state.accountSearch='';state.accountFilter='all';state.accountGroupFilter='all';state.accountTierFilter='all';state.accountTagFilter='all';state.accountPage=1;state.selectedAccountIds=[];state.selectedApp=nextApp;render();void loadUsageForApp(nextApp);document.getElementById('main-content').focus({preventScroll:true});return;}
-if(target.dataset.selectWorkspacePlatform){const nextApp=target.dataset.selectWorkspacePlatform;state.activeWorkspaceApp=nextApp;state.selectedApp=nextApp;state.platformDropdownOpen=false;state.accountPage=1;state.accountGroupFilter='all';state.accountTierFilter='all';state.accountTagFilter='all';state.selectedAccountIds=[];state.usageModel='all';state.usageWorkspace='all';render();void loadUsageForApp(nextApp);return;}
+if(target.dataset.openWorkspace){const nextApp=target.dataset.openWorkspace;state.page='connection';state.libraryExpanded=false;state.activeWorkspaceApp=nextApp;state.workspaceTab='accounts';state.platformDropdownOpen=false;state.accountSearch='';state.accountFilter='all';state.accountGroupFilter='all';state.accountTierFilter='all';state.accountTagFilter='all';state.accountPage=1;state.selectedAccountIds=[];state.selectedApp=nextApp;syncActiveWorkspaceAppToMain(nextApp);render();void loadUsageForApp(nextApp);document.getElementById('main-content').focus({preventScroll:true});return;}
+if(target.dataset.selectWorkspacePlatform){const nextApp=target.dataset.selectWorkspacePlatform;state.activeWorkspaceApp=nextApp;state.selectedApp=nextApp;state.platformDropdownOpen=false;state.accountPage=1;state.accountGroupFilter='all';state.accountTierFilter='all';state.accountTagFilter='all';state.selectedAccountIds=[];state.usageModel='all';state.usageWorkspace='all';syncActiveWorkspaceAppToMain(nextApp);render();void loadUsageForApp(nextApp);return;}
 if(target.dataset.togglePin){const pinId=target.dataset.togglePin;if(state.pinnedApps.includes(pinId)){savePinnedApps(state.pinnedApps.filter(x=>x!==pinId));notify('已从左侧常用接入中取消固定。');}else{savePinnedApps([...state.pinnedApps,pinId]);notify('已固定到左侧常用接入与概览页。');}render();return;}
 if(target.dataset.ticketStatusFilter){state.ticketStatusFilter=target.dataset.ticketStatusFilter;void loadTickets();return;}
 if(target.dataset.workspaceTab){state.workspaceTab=target.dataset.workspaceTab;if(state.workspaceTab==='usage'&&state.activeWorkspaceApp)void loadUsageForApp(state.activeWorkspaceApp);if(state.workspaceTab==='wakeup'&&globalThis.NoyaDesktop?.accounts&&state.activeWorkspaceApp){void globalThis.NoyaDesktop.accounts.invoke('accounts.wakeupList',{appId:state.activeWorkspaceApp}).then(r=>{if(r?.ok){workbench.wakeupTasks=r.value.tasks||[];workbench.wakeupHistory=r.value.history||[];render();}});}render();return;}
@@ -4083,7 +4461,7 @@ if(target.dataset.selectApp){state.selectedApp=target.dataset.selectApp;devicePr
 if(target.dataset.setting){if(!authState.user){go('settings');return}const key=target.dataset.setting;state.settings[key]=!state.settings[key];target.setAttribute('aria-checked',state.settings[key]);saveDevicePreferences();return}
 if(target.dataset.themeChoice){setTheme(target.dataset.themeChoice);return}
 const action=target.dataset.action;
-if(action==='back-overview'){state.page='connection';state.libraryExpanded=false;state.activeWorkspaceApp=null;render();return;}
+if(action==='back-overview'){state.page='connection';state.libraryExpanded=false;state.activeWorkspaceApp=null;syncActiveWorkspaceAppToMain(null);render();return;}
 if(action==='toggle-privacy-mask'){state.privacyMask=!state.privacyMask;render();notify(state.privacyMask?'已开启隐私模式（隐藏邮箱标识）。':'已关闭隐私模式。');return;}
 if(action==='toggle-sort-dir'){state.accountSortDir=state.accountSortDir==='asc'?'desc':'asc';render();return;}
 if(action==='toggle-select-all-accounts'){
@@ -4107,6 +4485,95 @@ if(action==='export-app-accounts'){
   return;
 }
 if(action==='toggle-antigravity-composer-capsule'){void toggleAntigravityComposerCapsule();return;}
+if(action==='toggle-codex-composer-capsule'){void toggleCodexComposerCapsule();return;}
+if(action==='toggle-floating-card'){void toggleFloatingQuotaCard();return;}
+if(action==='open-recycle-bin'){void openRecycleBinDialog();return;}
+if(action==='close-recycle-bin-dialog'){document.getElementById('recycle-bin-dialog')?.close();return;}
+if(action==='restore-recycle-account'){
+  const deletedId=target.dataset.deletedId;if(!deletedId||!globalThis.NoyaDesktop?.accounts)return;
+  void globalThis.NoyaDesktop.accounts.invoke('accounts.recycleRestore',{deletedId}).then(async r=>{
+    if(r?.ok){
+      await syncDesktopWorkbench();
+      renderRecycleBinDialog();
+      notify(`已恢复账号至 ${r.value?.appId||'原应用'}。`);
+    }else notify(r?.error?.message||'恢复失败。');
+  });
+  return;
+}
+if(action==='purge-recycle-account'){
+  const deletedId=target.dataset.deletedId;if(!deletedId||!globalThis.NoyaDesktop?.accounts)return;
+  void globalThis.NoyaDesktop.accounts.invoke('accounts.recyclePurge',{deletedId}).then(async r=>{
+    if(r?.ok){
+      workbench.recycleItems=r.value?.items||[];
+      renderRecycleBinDialog();
+      render();
+      notify('已彻底删除该回收站条目。');
+    }
+  });
+  return;
+}
+if(action==='purge-all-recycle-bin'){
+  if(!globalThis.NoyaDesktop?.accounts)return;
+  void globalThis.NoyaDesktop.accounts.invoke('accounts.recyclePurge',{all:true}).then(async r=>{
+    if(r?.ok){
+      workbench.recycleItems=[];
+      renderRecycleBinDialog();
+      render();
+      notify('已清空回收站。');
+    }
+  });
+  return;
+}
+if(action==='close-not-installed-dialog'){pendingNotInstalledContext=null;document.getElementById('app-not-installed-dialog')?.close();return;}
+if(action==='open-missing-app-portal'){
+  const appId=pendingNotInstalledContext?.appId;
+  document.getElementById('app-not-installed-dialog')?.close();
+  if(appId&&globalThis.NoyaDesktop?.browser&&officialPortalBrowserMap[appId])void quickLaunchApp(officialPortalBrowserMap[appId]);
+  pendingNotInstalledContext=null;
+  return;
+}
+if(action==='pick-missing-app-path'){
+  const ctx=pendingNotInstalledContext;
+  if(!ctx?.adapterId||!globalThis.NoyaDesktop?.agent?.invoke)return;
+  const errEl=document.getElementById('app-not-installed-error');
+  if(errEl){errEl.textContent='';errEl.hidden=true;}
+  void globalThis.NoyaDesktop.agent.invoke('agent.pathPick',{appId:ctx.adapterId}).then(async r=>{
+    if(!r?.ok){
+      if(errEl){errEl.textContent=r?.error?.message||'路径无效，请重新选择有效可执行文件。';errEl.hidden=false;}
+      return;
+    }
+    if(r.value?.cancelled)return;
+    await syncDesktopWorkbench();
+    document.getElementById('app-not-installed-dialog')?.close();
+    pendingNotInstalledContext=null;
+    notify(`已保存 ${ctx.appName} 启动路径，正在继续启动…`);
+    void quickLaunchApp(ctx.appId,ctx.overrideAlias||null,ctx.options||{});
+  });
+  return;
+}
+if(action==='close-msix-passthrough-dialog'){pendingMsixRetryContext=null;document.getElementById('msix-passthrough-dialog')?.close();return;}
+if(action==='switch-own-and-relaunch'){
+  const ctx=pendingMsixRetryContext;
+  document.getElementById('msix-passthrough-dialog')?.close();
+  pendingMsixRetryContext=null;
+  void switchEnvironmentMode('own_network').then(()=>{
+    if(ctx&&workbench.envMode==='own_network')void quickLaunchApp(ctx.appId,ctx.overrideAlias||null,ctx.options||{});
+  });
+  return;
+}
+if(action==='pick-advanced-app-path'||action==='clear-advanced-app-path'){
+  const adapterId=target.dataset.adapterId;
+  if(!adapterId||!globalThis.NoyaDesktop?.agent?.invoke)return;
+  const op=action==='pick-advanced-app-path'?'agent.pathPick':'agent.pathClear';
+  void globalThis.NoyaDesktop.agent.invoke(op,{appId:adapterId}).then(async r=>{
+    if(!r?.ok){notify(r?.error?.message||'操作失败。');return;}
+    if(r.value?.cancelled)return;
+    await syncDesktopWorkbench();
+    renderAdvancedLaunchPathSection();
+    notify(action==='pick-advanced-app-path'?'已更新本机启动路径（手动优先级最高）。':'已清除手动路径，恢复自动探测。');
+  });
+  return;
+}
 if(action==='export-single-account'){openExportAccountsDialog(target.dataset.appId,[target.dataset.accountId]);return;}
 if(action==='close-export-accounts-dialog'){closeExportAccountsDialog();return;}
 if(action==='refresh-single-quota'){if(!target.dataset.accountId){notify('当前应用尚未绑定活跃账号。');return;}void refreshQuotas(target.dataset.appId,target.dataset.accountId);return;}
@@ -4212,6 +4679,12 @@ if(action==='dismiss-revocation-card'){
 }
 if(action==='open-release-download'){openReleaseDownload();return;}
 if(action==='open-portal-console'){openPortalTarget('console','/console');return;}
+if(action==='open-portal-register'){openPortalTarget('register','/register');return;}
+if(action==='open-portal-renew'||action==='sub-dialog-renew'){openPortalTarget('renew','/console?tab=orders&focus=plans');return;}
+if(action==='open-portal-topup'||action==='sub-dialog-topup'){openPortalTarget('topup','/console?tab=orders&focus=traffic_topup');return;}
+if(action==='sub-dialog-refresh'){void refreshSubscriptionGuidanceStatus(target.closest('button'));return;}
+if(action==='sub-dialog-own-network'){document.getElementById('subscription-guidance-dialog')?.close();openOwnNetworkConfirmDialog();return;}
+if(action==='close-subscription-dialog'){document.getElementById('subscription-guidance-dialog')?.close();return;}
 if(action==='ticket-close'||action==='ticket-reopen'){
   const tid=target.dataset.ticketId;if(!tid||!globalThis.NoyaDesktop?.tickets?.invoke)return;
   if(action==='ticket-close'){openTicketCloseDialog(tid);return;}
@@ -4490,6 +4963,8 @@ document.getElementById('export-accounts-dialog')?.addEventListener('close',()=>
   resetExportAccountsDialog();
 });
 if(globalThis.NoyaDesktop){
+  const fcBtn=document.getElementById('topbar-floating-card-btn');
+  if(fcBtn&&globalThis.NoyaDesktop.floatingCard)fcBtn.hidden=false;
   void loadPublicSiteConfig({silent:true});
   void syncDesktopWorkbench();
   if(globalThis.NoyaDesktop.accounts?.onUpdated){

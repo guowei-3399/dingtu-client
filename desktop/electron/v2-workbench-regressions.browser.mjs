@@ -1515,7 +1515,7 @@ try {
   // Check Antigravity account-grid & version pill
   await page.locator('#pinned-app-rail [data-open-workspace="antigravity"]').click();
   await page.waitForSelector('.account-grid .account-card', { timeout: 5000 });
-  assert.match(await page.locator('.cockpit-version-pill').innerText(), /v0\.2\.5/);
+  assert.match(await page.locator('.cockpit-version-pill').innerText(), /v0\.2\.6/);
   assertionsPassed += 1;
 
   for (const tier of responsiveTiers) {
@@ -1579,7 +1579,7 @@ try {
     return {
       mainWidth: mainEl ? Math.round(mainEl.getBoundingClientRect().width) : 0,
       noOverflow: document.documentElement.scrollWidth <= window.innerWidth,
-      aboutVersion: document.body.innerText.includes('v0.2.5'),
+      aboutVersion: document.body.innerText.includes('v0.2.6'),
       hasTwoColumnsSideBySide: Boolean(leftRect && rightRect && rightRect.left > leftRect.left + 100 && Math.abs(leftRect.top - rightRect.top) < 40),
       metricCards,
       copyBtns,
@@ -1753,8 +1753,8 @@ try {
             platform: 'windows',
             name: 'Windows',
             available: true,
-            status: 'v0.2.6',
-            release: { href: '/downloads/dingtu-desktop-0.2.6-abcd1234-win-x64-portable.exe', version: '0.2.6', sizeLabel: '115.0 MB', sha256: 'a'.repeat(64), buttonLabel: '下载便携测试版' },
+            status: 'v0.2.7',
+            release: { href: '/downloads/dingtu-desktop-0.2.7-abcd1234-win-x64-portable.exe', version: '0.2.7', sizeLabel: '115.0 MB', sha256: 'a'.repeat(64), buttonLabel: '下载便携测试版' },
           }],
         },
       },
@@ -1946,7 +1946,7 @@ try {
     return loadPublicSiteConfig({ silent: false });
   });
   await v134Page.locator('#force-upgrade-overlay').waitFor({ state: 'visible', timeout: 4000 });
-  assert.match(await v134Page.locator('#force-upgrade-overlay').innerText(), /v0\.2\.5.*v0\.3\.0/);
+  assert.match(await v134Page.locator('#force-upgrade-overlay').innerText(), /v0\.2\.6.*v0\.3\.0/);
   await v134Page.locator('#force-upgrade-overlay [data-action="open-release-download"]').click();
   await v134Page.waitForFunction(() => window.v134Control.downloadOpenCalls === 1, { timeout: 3000 });
   // Restore minimumVersion so overlay closes before testing structured revocation card
@@ -2197,16 +2197,17 @@ try {
   ]);
   assert.match(exportDialogCheck.toastAfterCockpit, /Cockpit.*跳过 1 条/);
 
-  // Auto-refresh timer targets ONLY the current active account (never full all-account scan) and guards re-entrancy
+  // Single-scheduler governance: renderer has ZERO background autoRefreshTimer, hard-excludes verification_required, and syncs activeAppId to main
   const activeAutoRefreshCheck = await v134Page.evaluate(async () => {
     const origAccounts = globalThis.NoyaDesktop.accounts;
     const origUser = authState.user;
     const origPage = state.page;
     const origStatus = state.status;
     const origActiveWorkspace = state.activeWorkspaceApp;
+    const origSelectedApp = state.selectedApp;
     const origList = workbench.accounts;
     const origActiveByApp = workbench.activeByApp;
-    const origRefreshing = workbench.refreshingQuota;
+    const origSyncedApp = lastSyncedActiveAppId;
 
     authState.user = { id: 'usr_ar', email: 'ar@dingtu.test', customerType: 'enterprise' };
     state.status = 'connected';
@@ -2217,45 +2218,45 @@ try {
       { id: 'cx-1', appId: 'codex', email: 'c1@dingtu.test', status: 'ready', isActive: true, quotas: [] },
     ];
     workbench.activeByApp = { antigravity: 'main', codex: 'cx-1' };
-    workbench.refreshingQuota = false;
 
-    const refreshPayloads = [];
+    const settingsUpdates = [];
     globalThis.NoyaDesktop.accounts = {
       invoke: async (op, args) => {
-        if (op === 'accounts.refreshQuota') {
-          refreshPayloads.push(args);
-          return { ok: true, value: { refreshedCount: 1 } };
+        if (op === 'accounts.settingsUpdate') {
+          settingsUpdates.push(args);
+          return { ok: true, value: { activeAppId: args.activeAppId ?? null } };
         }
         return origAccounts.invoke(op, args);
       },
     };
 
     try {
-      const fired = runScheduledAutoRefreshTick();
+      const hasLegacyScheduler = typeof autoRefreshTimer !== 'undefined' || typeof scheduleAutoRefresh !== 'undefined' || typeof runScheduledAutoRefreshTick !== 'undefined';
+      const targetReady = resolveActiveAutoRefreshTarget();
+      workbench.accounts[0].status = 'verification_required';
+      const targetAfterVerify = resolveActiveAutoRefreshTarget();
+      lastSyncedActiveAppId = undefined;
+      syncActiveWorkspaceAppToMain('codex');
       await new Promise(r => setTimeout(r, 30));
-      // Guarded when already refreshing
-      workbench.refreshingQuota = true;
-      const skippedBusy = runScheduledAutoRefreshTick();
-      // Guarded when disconnected in tunnel mode
-      workbench.refreshingQuota = false;
-      state.status = 'disconnected';
-      const skippedDisconnected = runScheduledAutoRefreshTick();
-      return { fired, skippedBusy, skippedDisconnected, refreshPayloads };
+      return { hasLegacyScheduler, targetReady, targetAfterVerify, settingsUpdates };
     } finally {
       authState.user = origUser;
       state.page = origPage;
       state.status = origStatus;
       state.activeWorkspaceApp = origActiveWorkspace;
+      state.selectedApp = origSelectedApp;
       workbench.accounts = origList;
       workbench.activeByApp = origActiveByApp;
-      workbench.refreshingQuota = origRefreshing;
+      lastSyncedActiveAppId = origSyncedApp;
       globalThis.NoyaDesktop.accounts = origAccounts;
     }
   });
-  assert.equal(activeAutoRefreshCheck.fired, true);
-  assert.equal(activeAutoRefreshCheck.skippedBusy, false);
-  assert.equal(activeAutoRefreshCheck.skippedDisconnected, false);
-  assert.deepEqual(activeAutoRefreshCheck.refreshPayloads, [{ appId: 'antigravity', accountId: 'main' }]);
+  assert.equal(activeAutoRefreshCheck.hasLegacyScheduler, false, 'renderer must not keep legacy background autoRefreshTimer');
+  assert.equal(activeAutoRefreshCheck.targetReady?.appId, 'antigravity');
+  assert.equal(activeAutoRefreshCheck.targetReady?.accountId, 'main');
+  assert.equal(activeAutoRefreshCheck.targetAfterVerify?.appId, 'codex', 'verification_required active account must be circuit-broken');
+  assert.equal(activeAutoRefreshCheck.targetAfterVerify?.accountId, 'cx-1');
+  assert.deepEqual(activeAutoRefreshCheck.settingsUpdates, [{ activeAppId: 'codex' }]);
 
   // Compact 3-row Antigravity quota layout verification in renderer (zero <details> full-model dump):
   // 1) Paid new account (has 5h + 0% Carbon + retired Argon): 4 fixed core slots (missing slot -> '—') + 0% Carbon span-2 = 3 rows, zero Argon, zero <details>
@@ -2438,13 +2439,11 @@ try {
       await submitExportAccountsForm(document.getElementById('export-accounts-form'));
       if (dlg?.open) dlg.close();
 
-      // 2. Wall-clock scheduleAutoRefresh() preserves autoRefreshNextDueAt on repeated non-reset calls
-      state.autoRefreshMinutes = 5;
-      scheduleAutoRefresh({ reset: true });
-      const due1 = autoRefreshNextDueAt;
+      // 2. Switching workspace platform syncs activeAppId via accounts.settingsUpdate without duplicating timers
+      lastSyncedActiveAppId = undefined;
+      state.activeWorkspaceApp = 'codex';
+      syncActiveWorkspaceAppToMain('codex');
       await new Promise(r => setTimeout(r, 20));
-      scheduleAutoRefresh();
-      const due2 = autoRefreshNextDueAt;
 
       // 3. Settings capsule switch toggle calls accounts.settingsUpdate({ antigravityComposerCapsule: true })
       state.page = 'settings';
@@ -2460,14 +2459,12 @@ try {
         topExportTitle,
         scopeAfter4,
         exportedReqs,
-        dueUnchanged: due1 > 0 && due1 === due2,
         swBefore,
         swAfter,
         settingsUpdates,
       };
     } finally {
       state.autoRefreshMinutes = origMins;
-      scheduleAutoRefresh({ reset: true });
       authState.user = origUser;
       state.page = origPage;
       state.status = origStatus;
@@ -2487,14 +2484,274 @@ try {
   assert.match(desktopClosureE2E.scopeAfter4, /等 4 个/);
   assert.deepEqual(desktopClosureE2E.exportedReqs[0], { appId: 'antigravity', accountIds: ['main', 'ag-3'], mode: 'sanitized' });
   assert.deepEqual(desktopClosureE2E.exportedReqs[1], { appId: 'antigravity', accountIds: ['main', 'ag-2', 'ag-3', 'ag-4'], mode: 'sanitized' });
-  assert.equal(desktopClosureE2E.dueUnchanged, true, 'scheduleAutoRefresh without reset must not clear countdown due time');
   assert.equal(desktopClosureE2E.swBefore, 'false');
   assert.equal(desktopClosureE2E.swAfter, 'true');
-  assert.deepEqual(desktopClosureE2E.settingsUpdates, [{ antigravityComposerCapsule: true }]);
+  assert.deepEqual(desktopClosureE2E.settingsUpdates, [
+    { activeAppId: 'codex' },
+    { antigravityComposerCapsule: true },
+  ]);
+
+  // P1 quickLaunchApp order: inspect MUST run before preSwitchLocalAccountIfPresent; not-installed skips switch
+  const launchOrderE2E = await v134Page.evaluate(async () => {
+    const origUser = authState.user;
+    const origProxyState = state.proxyState;
+    const origAgent = globalThis.NoyaDesktop.agent;
+    const origAccounts = globalThis.NoyaDesktop.accounts;
+    const origList = workbench.accounts;
+    const origActive = workbench.activeByApp;
+    const calls = [];
+    let inspectStatus = 'not-installed';
+    try {
+      authState.user = { id: 'u134', email: 'v134@dingtu.test' };
+      state.proxyState = 'running';
+      workbench.accounts = [
+        { id: 'main', appId: 'antigravity', email: 'a@dingtu.test', status: 'ready', quotas: [] },
+        { id: 'ag-2', appId: 'antigravity', email: 'b@dingtu.test', status: 'ready', quotas: [] },
+      ];
+      workbench.activeByApp = { antigravity: 'main' };
+      globalThis.NoyaDesktop.accounts = {
+        invoke: async (op, args = {}) => {
+          if (op === 'accounts.switch') {
+            calls.push(`switch:${args.appId}:${args.accountId}`);
+            return { ok: true, value: { switched: true, activeAccountId: args.accountId } };
+          }
+          if (op === 'accounts.list') return { ok: true, value: { accounts: workbench.accounts, activeByApp: workbench.activeByApp } };
+          if (op === 'accounts.groupsList') return { ok: true, value: { groups: [] } };
+          if (op === 'accounts.settingsGet') return { ok: true, value: { autoRefreshMinutes: 5 } };
+          if (op === 'accounts.detectAll') return { ok: true, value: { apps: {} } };
+          if (op === 'accounts.wakeupList') return { ok: true, value: { tasks: [], history: [] } };
+          return { ok: true, value: {} };
+        },
+      };
+      globalThis.NoyaDesktop.agent = {
+        invoke: async (op, args = {}) => {
+          if (op === 'agent.inspect') {
+            calls.push(`inspect:${args.appId}`);
+            return { ok: true, value: { appId: args.appId, status: inspectStatus, activation: 'restart-required' } };
+          }
+          if (op === 'agent.ensure') {
+            calls.push(`ensure:${args.alias}`);
+            return { ok: true, value: { profileId: args.alias, appId: args.appId, status: 'stopped' } };
+          }
+          if (op === 'agent.start') {
+            calls.push(`start:${args.instanceId}`);
+            return { ok: true, value: { profileId: args.instanceId, appId: 'antigravity', status: 'running' } };
+          }
+          if (op === 'agent.list') return { ok: true, value: { profiles: [] } };
+          return { ok: true, value: {} };
+        },
+      };
+
+      await quickLaunchApp('antigravity', 'ag-2');
+      const notInstalledDlgOpen = Boolean(document.getElementById('app-not-installed-dialog')?.open);
+      if (notInstalledDlgOpen) document.getElementById('app-not-installed-dialog').close();
+      const callsWhenNotInstalled = [...calls];
+
+      calls.length = 0;
+      inspectStatus = 'installed';
+      await quickLaunchApp('antigravity', 'ag-2');
+      const callsWhenInstalled = [...calls];
+      return { notInstalledDlgOpen, callsWhenNotInstalled, callsWhenInstalled };
+    } finally {
+      authState.user = origUser;
+      state.proxyState = origProxyState;
+      globalThis.NoyaDesktop.agent = origAgent;
+      globalThis.NoyaDesktop.accounts = origAccounts;
+      workbench.accounts = origList;
+      workbench.activeByApp = origActive;
+      render();
+    }
+  });
+  assert.equal(launchOrderE2E.notInstalledDlgOpen, true);
+  assert.deepEqual(launchOrderE2E.callsWhenNotInstalled, ['inspect:antigravity']);
+  assert.deepEqual(launchOrderE2E.callsWhenInstalled, [
+    'inspect:antigravity',
+    'switch:antigravity:ag-2',
+    'ensure:antigravity-main',
+    'start:antigravity-main',
+  ]);
 
   assert.deepEqual(v134Errors, []);
   assertionsPassed += 70;
   await v134Ctx.close();
+
+  // 8. v1.46 §40: Signed-out onboarding + 4-state unified modal + 7d/3d/24h & <=10% dedup + persistent banner
+  const v146State = {
+    signedIn: false,
+    loginError: {
+      code: 'ACCOUNT_DISABLED',
+      message: '账号尚未开通套餐，付款开通后即可分配独立出口 IP 并使用定途沙箱隔离环境。',
+      details: { subscriptionReason: 'unsubscribed', expiresAt: null },
+    },
+    loginAttempts: 0,
+    portalOpenCalls: [],
+    subscription: { status: 'unknown', primaryIpQuota: null, standbyIpQuota: null, expiresAt: null },
+    entitlement: null,
+    traffic: { status: 'unknown', limitBytes: null, usedBytes: null, remainingBytes: null, period: null, resetAt: null, lastReportedAt: null },
+    proxyError: null,
+  };
+  const v146Ctx = await browser.newContext({ viewport: { width: 1360, height: 920 } });
+  await v146Ctx.addInitScript(stateInit => {
+    window.sessionStorage.setItem('dingtu-assistant-launch-seen-v3', '1');
+    window.v146Control = {
+      ...stateInit,
+      setLoginError(err) {
+        this.loginError = err;
+      },
+      setSubscription(sub, ent, traffic) {
+        if (sub !== undefined) this.subscription = sub;
+        if (ent !== undefined) this.entitlement = ent;
+        if (traffic !== undefined) this.traffic = traffic;
+      },
+      setProxyError(err) {
+        this.proxyError = err;
+      },
+    };
+    window.NoyaDesktop = {
+      isDesktop: true,
+      platform: 'windows',
+      apiBase: 'https://dingtu.noyapi.cn/api/v1',
+      localProxy: { host: '127.0.0.1', port: 17899, http: 'http://127.0.0.1:17899', socks5: 'socks5://127.0.0.1:17899' },
+      auth: {
+        mode: 'browser-pkce',
+        invoke: async op => {
+          if (op === 'auth.login') {
+            window.v146Control.loginAttempts += 1;
+            if (window.v146Control.loginError) {
+              return { ok: false, error: window.v146Control.loginError };
+            }
+            window.v146Control.signedIn = true;
+            return { ok: true, value: { status: 'authenticated' } };
+          }
+          return { ok: true, value: { status: window.v146Control.signedIn ? 'authenticated' : 'signed_out' } };
+        },
+        onSessionInvalid: () => () => {},
+      },
+      read: async kind => {
+        if (!window.v146Control.signedIn) return { ok: false, error: { code: 'AUTH_REQUIRED', status: 401 } };
+        if (kind === 'me') return { ok: true, value: { user: { id: 'u146', email: 'v146@dingtu.test', displayName: '引导测试用户', customerType: 'personal', level: null, memberRole: 'owner', role: 'customer', emailVerified: true, status: 'active' }, csrfToken: null, expiresAt: new Date(Date.now() + 600_000).toISOString() } };
+        if (kind === 'overview') return { ok: true, value: { data_source: 'real', generatedAt: new Date().toISOString(), customer: { id: 'cust146', type: 'personal', role: 'owner' }, subscription: window.v146Control.subscription, devices: { status: 'known', authorized: 1, online: 1, limit: 1 }, egress: { status: 'known', binding: 'server', primaryAllocated: 0, standbyAllocated: 0 }, identities: [], identitiesTotal: 0, identitiesTruncated: false, traffic: window.v146Control.traffic } };
+        if (kind === 'entitlements') return { ok: true, value: { data_source: 'real', customer: { id: 'cust146', type: 'personal', memberRole: 'owner' }, entitlement: window.v146Control.entitlement } };
+        if (kind === 'identities') return { ok: true, value: { data_source: 'real', identities: [], nextCursor: null } };
+        if (kind === 'relays') return { ok: true, value: { data_source: 'real', relays: [] } };
+        if (kind === 'catalog') return { ok: true, value: { data_source: 'real', catalogRevision: 1, generatedAt: '2026-12-01T00:00:00.000Z', checksum: 'a'.repeat(64), platform: 'windows', apps: [] } };
+        return { ok: false, error: { code: 'REQUEST_FAILED', status: 503 } };
+      },
+      proxy: {
+        invoke: async op => {
+          if (op === 'proxy.start' && window.v146Control.proxyError) {
+            return { ok: false, error: window.v146Control.proxyError };
+          }
+          if (op === 'proxy.environment') return { ok: true, value: { mode: 'safe_tunnel' } };
+          return { ok: true, value: { state: 'stopped' } };
+        },
+        onBindingChanged: () => () => {},
+      },
+      browser: { list: async () => ({ ok: true, value: { instances: [] } }) },
+      agent: { invoke: async () => ({ ok: true, value: { profiles: [] } }) },
+      accounts: { invoke: async op => op === 'accounts.detectAll' ? { ok: true, value: { apps: {} } } : op === 'accounts.groupsList' ? { ok: true, value: { groups: [] } } : op === 'accounts.settingsGet' ? { ok: true, value: { autoRefreshMinutes: 0 } } : op === 'accounts.wakeupList' ? { ok: true, value: { tasks: [], history: [] } } : op === 'accounts.list' ? { ok: true, value: { accounts: [], activeByApp: {} } } : { ok: true, value: {} } },
+      telemetry: { invoke: async () => ({ ok: true, value: { lastSyncedAt: null, lastSyncStatus: 'idle', lastAcceptedBuckets: 0, lastAcceptedEvents: 0, pendingEventsCount: 0, lastError: null } }) },
+      portal: { open: async target => { window.v146Control.portalOpenCalls.push(target); return { ok: true, value: { target, opened: true } }; } },
+      site: { invoke: async () => ({ ok: true, value: { site: {}, releases: { minimumVersion: null, platforms: [] } } }) },
+      notifications: { invoke: async () => ({ ok: true, value: { data_source: 'real', unreadCount: 0, unreadTicketCount: 0, items: [], nextCursor: null } }) },
+      tickets: { invoke: async () => ({ ok: true, value: { data_source: 'real', tickets: [] } }) },
+    };
+  }, v146State);
+
+  const v146Page = await v146Ctx.newPage();
+  const v146Errors = [];
+  v146Page.on('pageerror', e => v146Errors.push(e.message));
+  await v146Page.goto(`${base}#settings`, { waitUntil: 'domcontentloaded' });
+  await v146Page.locator('.auth-onboarding-callout').waitFor({ state: 'visible', timeout: 4000 });
+  const authCalloutText = await v146Page.locator('.auth-onboarding-callout').innerText();
+  assert.match(authCalloutText, /仅注册账号无法连接代理/);
+  await v146Page.locator('[data-action="open-portal-register"]').click();
+  await v146Page.waitForFunction(() => window.v146Control.portalOpenCalls.includes('register'), { timeout: 3000 });
+
+  // Signed-out PKCE exchange rejected with unsubscribed -> shows "已完成付款 · 重新授权登录" which re-triggers desktopLogin()
+  await v146Page.locator('[data-auth-action="desktop-login"]').click();
+  await v146Page.locator('#subscription-guidance-dialog[open]').waitFor({ state: 'visible', timeout: 5000 });
+  assert.match(await v146Page.locator('[data-action="sub-dialog-refresh"]').innerText(), /已完成付款 · 重新授权登录/);
+  await v146Page.evaluate(() => { window.v146Control.setLoginError(null); });
+  await v146Page.locator('[data-action="sub-dialog-refresh"]').click();
+  await v146Page.waitForFunction(() => window.v146Control.signedIn === true && window.v146Control.loginAttempts === 2, { timeout: 5000 });
+
+  // Logged-in unsubscribed overview -> modal shows "已完成付款 · 立即刷新", single primary CTA, weak bottom link, and persistent banner
+  await v146Page.locator('#subscription-guidance-dialog[open]').waitFor({ state: 'visible', timeout: 5000 });
+  assert.match(await v146Page.locator('[data-action="sub-dialog-refresh"]').innerText(), /已完成付款 · 立即刷新/);
+  const unsubPrimaryText = await v146Page.locator('#subscription-guidance-actions .button.primary').innerText();
+  assert.match(unsubPrimaryText, /立即开通套餐（配独立 IP \+ 沙箱隔离）/);
+  assert.equal(await v146Page.locator('#subscription-guidance-actions .button.primary').count(), 1);
+  assert.equal(await v146Page.locator('#subscription-guidance-footnote [data-action="sub-dialog-own-network"]').isVisible(), true);
+  await v146Page.locator('[data-action="sub-dialog-renew"]').click();
+  await v146Page.waitForFunction(() => window.v146Control.portalOpenCalls.includes('renew'), { timeout: 3000 });
+  await v146Page.locator('[data-action="close-subscription-dialog"]').first().click();
+  assert.equal(await v146Page.locator('[data-priority-banner="quota_expiry"]').isVisible(), true);
+
+  // Interception with subscription_expired -> renewal modal opens
+  await v146Page.evaluate(() => {
+    window.v146Control.setProxyError({
+      code: 'SUBSCRIPTION_DISABLED',
+      message: '当前订阅套餐已到期，请续费恢复套餐后再连接。',
+      details: { subscriptionReason: 'subscription_expired', expiresAt: '2026-11-30T00:00:00.000Z' },
+    });
+  });
+  await v146Page.locator('#dock-connect').click();
+  await v146Page.locator('#subscription-guidance-dialog[open]').waitFor({ state: 'visible', timeout: 4000 });
+  assert.match(await v146Page.locator('#subscription-guidance-actions .button.primary').innerText(), /立即续费恢复套餐/);
+  await v146Page.locator('[data-action="close-subscription-dialog"]').first().click();
+
+  // Interception with account_suspended -> disabled notice with NO purchase CTA
+  await v146Page.evaluate(() => {
+    window.v146Control.setProxyError({
+      code: 'ACCOUNT_DISABLED',
+      message: '账号已被停用或授权受限，请联系运营支持确认。',
+      details: { subscriptionReason: 'account_suspended', expiresAt: '2026-12-30T00:00:00.000Z' },
+    });
+  });
+  await v146Page.locator('#dock-connect').click();
+  await v146Page.locator('#subscription-guidance-dialog[open]').waitFor({ state: 'visible', timeout: 4000 });
+  assert.match(await v146Page.locator('#subscription-guidance-title').innerText(), /停用|受限/);
+  assert.equal(await v146Page.locator('[data-action="sub-dialog-renew"], [data-action="sub-dialog-topup"]').count(), 0);
+  await v146Page.locator('[data-action="close-subscription-dialog"]').first().click();
+
+  // Proactive 24h expiry prompt -> deduplicated per customerId:expiresAt:tier, plus <=10% low-traffic prompt
+  const soonExpires = new Date(Date.now() + 18 * 3_600_000).toISOString();
+  await v146Page.evaluate(exp => {
+    window.v146Control.setProxyError(null);
+    window.v146Control.setSubscription(
+      { status: 'known', primaryIpQuota: 1, standbyIpQuota: 0, expiresAt: exp },
+      { trafficQuotaBytes: 1000, effectiveTrafficQuotaBytes: 1000, trafficResetPeriod: 'monthly', expiresAt: exp, usedTrafficBytes: 100, remainingTrafficBytes: 900, trafficResetAt: '2026-12-31T00:00:00.000Z', trafficMetered: true, trafficLastReportedAt: '2026-12-01T00:00:00.000Z' },
+      { status: 'known', limitBytes: 1000, usedBytes: 100, remainingBytes: 900, period: 'monthly', resetAt: '2026-12-31T00:00:00.000Z', lastReportedAt: '2026-12-01T00:00:00.000Z' },
+    );
+  }, soonExpires);
+  await v146Page.evaluate(() => loadOverview());
+  await v146Page.locator('#subscription-guidance-dialog[open]').waitFor({ state: 'visible', timeout: 4000 });
+  assert.match(await v146Page.locator('#subscription-guidance-title').innerText(), /24 小时内到期/);
+  await v146Page.locator('[data-action="close-subscription-dialog"]').first().click();
+  // Second overview refresh in same cycle stays deduplicated
+  await v146Page.evaluate(() => loadOverview());
+  await v146Page.waitForTimeout(200);
+  assert.equal(await v146Page.locator('#subscription-guidance-dialog[open]').count(), 0);
+
+  // Low traffic <= 10% opens topup modal -> portal.open('topup')
+  await v146Page.evaluate(() => {
+    const farExp = new Date(Date.now() + 20 * 86_400_000).toISOString();
+    window.v146Control.setSubscription(
+      { status: 'known', primaryIpQuota: 1, standbyIpQuota: 0, expiresAt: farExp },
+      { trafficQuotaBytes: 1000, effectiveTrafficQuotaBytes: 1000, trafficResetPeriod: 'monthly', expiresAt: farExp, usedTrafficBytes: 950, remainingTrafficBytes: 50, trafficResetAt: '2026-12-31T00:00:00.000Z', trafficMetered: true, trafficLastReportedAt: '2026-12-01T00:00:00.000Z' },
+      { status: 'known', limitBytes: 1000, usedBytes: 950, remainingBytes: 50, period: 'monthly', resetAt: '2026-12-31T00:00:00.000Z', lastReportedAt: '2026-12-01T00:00:00.000Z' },
+    );
+  });
+  await v146Page.evaluate(() => loadOverview());
+  await v146Page.locator('#subscription-guidance-dialog[open]').waitFor({ state: 'visible', timeout: 4000 });
+  await v146Page.locator('[data-action="sub-dialog-topup"]').click();
+  await v146Page.waitForFunction(() => window.v146Control.portalOpenCalls.includes('topup'), { timeout: 3000 });
+  await v146Page.locator('[data-action="close-subscription-dialog"]').first().click();
+
+  assert.deepEqual(v146Errors, []);
+  assertionsPassed += 12;
+  await v146Ctx.close();
 
   console.log(JSON.stringify({ assertionsPassed, fixture: 'dingtu-v2-cockpit-e2e', ok: true }));
 } finally {

@@ -5,8 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   LOCAL_HTTP_PROXY,
+  OWN_NETWORK_PROXY_ENV_KEYS,
   REMOTE_SOCKS5H_PROXY,
   createStableAccountScopeStore,
+  isDingtuProxyEnvValue,
   isSafePhysicalDnsIpv4,
   isValidIanaTimezone,
   normalizeLocaleTag,
@@ -79,15 +81,21 @@ test('buildSafeLaunchAugmentation injects basic 17899 proxy and isolated profile
     appId: 'claude-code',
     profileDir: '/tmp/claude-1',
     relayEndpoint: { protocol: 'anthropic', baseUrl: 'https://relay.noyapi.cn/anthropic' },
+    hostEnv: {
+      HTTP_PROXY: 'http://127.0.0.1:17899',
+      HTTPS_PROXY: 'http://127.0.0.1:7897',
+      ALL_PROXY: 'socks5h://localhost:17899',
+      NO_PROXY: '127.0.0.1,localhost,.corp.internal',
+    },
   });
   assert.equal(ownMode.envPatch.HTTP_PROXY, undefined);
   assert.equal(ownMode.envPatch.TZ, undefined);
   assert.equal(ownMode.envPatch.CLAUDE_CONFIG_DIR, '/tmp/claude-1');
   assert.equal(ownMode.envPatch.ANTHROPIC_BASE_URL, 'https://relay.noyapi.cn/anthropic');
-  assert.ok(ownMode.stripEnvKeys.includes('HTTP_PROXY'));
-  assert.ok(ownMode.stripEnvKeys.includes('ALL_PROXY'));
-  assert.ok(ownMode.stripEnvKeys.includes('NO_PROXY'));
-  assert.ok(ownMode.stripEnvKeys.includes('no_proxy'));
+  assert.equal(ownMode.stripDingtuProxyOnly, true);
+  assert.deepEqual([...ownMode.stripEnvKeys].sort(), ['ALL_PROXY', 'HTTP_PROXY']);
+  assert.equal(ownMode.stripEnvKeys.includes('HTTPS_PROXY'), false, 'user 7897 proxy must be preserved in own_network');
+  assert.equal(ownMode.stripEnvKeys.includes('NO_PROXY'), false);
 
   assert.throws(
     () => buildSafeLaunchAugmentation({ mode: 'strong_tun', adapter: 'electron-launch', appId: 'cursor', profileDir }),
@@ -166,8 +174,21 @@ test('buildSafeLaunchAugmentation injects lowercase http_proxy/https_proxy and s
   assert.equal(codexAug.envPatch.http_proxy, 'http://127.0.0.1:17899');
   assert.equal(codexAug.envPatch.ALL_PROXY, 'socks5h://127.0.0.1:17899');
 
-  const ownNetAug = buildSafeLaunchAugmentation({ mode: 'own_network', adapter: 'env-launch', appId: 'antigravity-cli' });
+  const ownNetAug = buildSafeLaunchAugmentation({
+    mode: 'own_network',
+    adapter: 'env-launch',
+    appId: 'antigravity-cli',
+    hostEnv: {
+      http_proxy: 'http://[::1]:17899',
+      https_proxy: 'http://127.0.0.1:7890',
+      ALL_PROXY: 'socks5://localhost:17899',
+    },
+  });
   assert.ok(ownNetAug.stripEnvKeys.includes('http_proxy'));
-  assert.ok(ownNetAug.stripEnvKeys.includes('https_proxy'));
   assert.ok(ownNetAug.stripEnvKeys.includes('ALL_PROXY'));
+  assert.equal(ownNetAug.stripEnvKeys.includes('https_proxy'), false);
+  assert.equal(isDingtuProxyEnvValue('http://127.0.0.1:17899/'), true);
+  assert.equal(isDingtuProxyEnvValue('socks5h://[::1]:17899'), true);
+  assert.equal(isDingtuProxyEnvValue('http://127.0.0.1:7890'), false);
+  assert.ok(OWN_NETWORK_PROXY_ENV_KEYS.includes('HTTP_PROXY'));
 });

@@ -5,8 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { getBuiltInAgentAdapter } from './builtin-agent-adapters.mjs';
 import {
+  generateDeviceIdentity,
+  normalizeDeviceIdentity,
   readAntigravityActiveHints,
   readAntigravityCredential,
+  syncAntigravityDeviceIdentity,
   writeAntigravityCredential,
 } from './antigravity-credential-helper.mjs';
 import {
@@ -15,7 +18,15 @@ import {
   writeClaudeCodeKeychainCredentials,
 } from './local-account-importers.mjs';
 import {
+  ANTIGRAVITY_USER_AGENT,
+  CHROME_WEB_USER_AGENT,
+  CLAUDE_CODE_USER_AGENT,
+  CODEX_CLI_USER_AGENT,
+  CURSOR_CLIENT_USER_AGENT,
+  GITHUB_COPILOT_USER_AGENT,
+  KIRO_CLIENT_USER_AGENT,
   VERIFY_PROFILE_KEY_PATTERN,
+  WINDSURF_CLIENT_USER_AGENT,
   buildVerificationLaunchUrl,
   createProxyKeepAliveAgent,
   detectProfileGoogleWebSession,
@@ -40,6 +51,18 @@ import {
 
 const requireFromHere = createRequire(import.meta.url);
 const fail = (code, message = code, status = 0) => Object.assign(new Error(message), { code, ...(status ? { status } : {}) });
+
+/**
+ * Compute background auto-refresh delay with ±15% random jitter around the configured minute interval.
+ */
+export function computeJitteredRefreshIntervalMs(minutes, rand = Math.random) {
+  const mins = Number(minutes);
+  if (!Number.isFinite(mins) || mins <= 0) return 0;
+  const r = typeof rand === 'function' ? Number(rand()) : 0.5;
+  const unit = Number.isFinite(r) ? Math.max(0, Math.min(1, r)) : 0.5;
+  const factor = 0.85 + unit * 0.30;
+  return Math.max(1_000, Math.round(mins * 60_000 * factor));
+}
 
 export const SUPPORTED_WORKBENCH_APPS = Object.freeze([
   'antigravity',
@@ -71,9 +94,12 @@ const MAX_TOTP_ENTRIES = 100;
 const MAX_TOTP_HISTORY = 25;
 const MAX_GROUPS = 24;
 const MAX_SWITCH_HISTORY = 15;
+const MAX_RECYCLE_BIN_ENTRIES = 50;
+const RECYCLE_BIN_RETENTION_MS = 30 * 86_400_000;
 
 function canonicalAppId(appId) {
   if (appId === 'codex-cli') return 'codex';
+  if (appId === 'antigravity-cli') return 'antigravity';
   return appId;
 }
 
@@ -1358,6 +1384,7 @@ export function createWorkbenchAccountManager({
   proxyUrlProvider = () => null,
   createProxyAgentImpl = createProxyKeepAliveAgent,
   environmentModeProvider = () => 'safe_tunnel',
+  exitGeoProvider = () => null,
   webSessionProber = null,
   openVerificationBrowser = null,
   verifyProfileRootDir = null,
@@ -1403,14 +1430,18 @@ export function createWorkbenchAccountManager({
   let state = {
     version: 1,
     accounts: [],
+    deletedAccounts: [],
     activeByApp: {},
     totpEntries: [],
     totpHistory: [],
     groups: [],
     autoRefreshMinutes: 0,
+    activeAppId: null,
     customDataDirs: {},
     webContainerEngine: 'electron',
     antigravityComposerCapsule: false,
+    codexComposerCapsule: false,
+    floatingQuotaCard: false,
   };
 
   const currentMs = () => (typeof now === 'function' ? now() : Number(now) || Date.now());
@@ -1419,6 +1450,26 @@ export function createWorkbenchAccountManager({
   function effectiveProxyUrl() {
     const mode = environmentModeProvider() === 'own_network' ? 'own_network' : 'safe_tunnel';
     return mode === 'safe_tunnel' ? proxyUrlProvider() : null;
+  }
+
+  function effectiveDirectAllowed() {
+    return environmentModeProvider() === 'own_network';
+  }
+
+  function effectiveExitGeo() {
+    if (effectiveDirectAllowed()) return null;
+    try {
+      return exitGeoProvider?.() || null;
+    } catch {
+      return null;
+    }
+  }
+
+  function upstreamHttp(opts = {}) {
+    return httpRequestWithProxy({
+      ...opts,
+      exitGeo: opts.exitGeo ?? effectiveExitGeo(),
+    });
   }
 
   function requireEncryptionAvailable() {
@@ -1439,9 +1490,22 @@ export function createWorkbenchAccountManager({
     state.activeByApp = nextActive;
     state.groups = Array.isArray(state.groups) ? state.groups : [];
     state.autoRefreshMinutes = [0, 2, 5, 10, 15, 30, 60].includes(state.autoRefreshMinutes) ? state.autoRefreshMinutes : 0;
+    state.activeAppId = typeof state.activeAppId === 'string' && supportedAppSet.has(canonicalAppId(state.activeAppId))
+      ? canonicalAppId(state.activeAppId)
+      : null;
     state.customDataDirs = state.customDataDirs && typeof state.customDataDirs === 'object' ? state.customDataDirs : {};
     state.webContainerEngine = ['electron', 'chrome_app'].includes(state.webContainerEngine) ? state.webContainerEngine : 'electron';
     state.antigravityComposerCapsule = state.antigravityComposerCapsule === true;
+    state.codexComposerCapsule = state.codexComposerCapsule === true;
+    state.floatingQuotaCard = state.floatingQuotaCard === true;
+    const cutoffMs = currentMs() - RECYCLE_BIN_RETENTION_MS;
+    state.deletedAccounts = (Array.isArray(state.deletedAccounts) ? state.deletedAccounts : [])
+      .filter(entry => entry && typeof entry === 'object' && entry.record && supportedAppSet.has(canonicalAppId(entry.originalAppId || entry.record.appId)))
+      .filter(entry => {
+        const ts = Date.parse(entry.deletedAt || '');
+        return !Number.isFinite(ts) || ts >= cutoffMs;
+      })
+      .slice(0, MAX_RECYCLE_BIN_ENTRIES);
   }
 
   function sha256Trimmed(val) {
@@ -1975,19 +2039,39 @@ export function createWorkbenchAccountManager({
         state = {
           version: 1,
           accounts: parsed.accounts,
+          deletedAccounts: Array.isArray(parsed.deletedAccounts) ? parsed.deletedAccounts : [],
           activeByApp: parsed.activeByApp,
           totpEntries: Array.isArray(parsed.totpEntries) ? parsed.totpEntries : [],
           totpHistory: Array.isArray(parsed.totpHistory) ? parsed.totpHistory : [],
           groups: Array.isArray(parsed.groups) ? parsed.groups : [],
           autoRefreshMinutes: Number.isInteger(parsed.autoRefreshMinutes) ? parsed.autoRefreshMinutes : 0,
+          activeAppId: typeof parsed.activeAppId === 'string' && supportedAppSet.has(canonicalAppId(parsed.activeAppId))
+            ? canonicalAppId(parsed.activeAppId)
+            : null,
           customDataDirs: parsed.customDataDirs && typeof parsed.customDataDirs === 'object' ? parsed.customDataDirs : {},
           webContainerEngine: ['electron', 'chrome_app'].includes(parsed.webContainerEngine) ? parsed.webContainerEngine : 'electron',
           antigravityComposerCapsule: parsed.antigravityComposerCapsule === true,
+          codexComposerCapsule: parsed.codexComposerCapsule === true,
+          floatingQuotaCard: parsed.floatingQuotaCard === true,
         };
         pruneDroppedApps();
+        let backfilledDeviceIdentity = false;
+        for (const rec of state.accounts) {
+          if (rec && typeof rec === 'object') {
+            const missingMediaSalt = !rec.deviceIdentity?.mediaDeviceIdSalt;
+            const normId = normalizeDeviceIdentity(rec.deviceIdentity);
+            if (normId) {
+              rec.deviceIdentity = normId;
+              if (missingMediaSalt) backfilledDeviceIdentity = true;
+            } else {
+              rec.deviceIdentity = generateDeviceIdentity();
+              backfilledDeviceIdentity = true;
+            }
+          }
+        }
         const hydrated = hydratePlaceholderIdentities({ skipSave: true });
         const compacted = deduplicateAccounts({ skipSave: true });
-        if (hydrated || compacted) {
+        if (hydrated || compacted || backfilledDeviceIdentity) {
           try { saveVault(); } catch {}
         }
       }
@@ -1996,14 +2080,18 @@ export function createWorkbenchAccountManager({
       state = {
         version: 1,
         accounts: [],
+        deletedAccounts: [],
         activeByApp: {},
         totpEntries: [],
         totpHistory: [],
         groups: [],
         autoRefreshMinutes: 0,
+        activeAppId: null,
         customDataDirs: {},
         webContainerEngine: 'electron',
         antigravityComposerCapsule: false,
+        codexComposerCapsule: false,
+        floatingQuotaCard: false,
       };
       loaded = true;
     }
@@ -2112,10 +2200,14 @@ export function createWorkbenchAccountManager({
             ? 'synced'
             : (record.quotaState || existing.quotaState)));
       const nextNote = cleanText(record.note || '', 240) || cleanText(existing.note || '', 240) || '';
+      const stableDeviceIdentity = normalizeDeviceIdentity(existing.deviceIdentity)
+        || normalizeDeviceIdentity(record.deviceIdentity)
+        || generateDeviceIdentity();
       state.accounts[idx] = {
         ...existing,
         ...record,
         id: resolvedId,
+        deviceIdentity: stableDeviceIdentity,
         email: nextEmail,
         label: finalLabel,
         source: incomingIsManualOnly && existing.source ? existing.source : (record.source || existing.source),
@@ -2166,6 +2258,7 @@ export function createWorkbenchAccountManager({
         : (!resolvedIncomingEmail && record.appId === 'metamuse' && incomingViewerId && isPlaceholderAccountLabel(record.label, record.id))
           ? `Meta Muse · ID ${incomingViewerId}`
           : record.label;
+      const stableDeviceIdentity = normalizeDeviceIdentity(record.deviceIdentity) || generateDeviceIdentity();
       state.accounts.push({
         tags: [],
         note: '',
@@ -2173,6 +2266,7 @@ export function createWorkbenchAccountManager({
         switchHistory: [],
         lastError: null,
         ...record,
+        deviceIdentity: stableDeviceIdentity,
         ...(VERIFY_PROFILE_KEY_PATTERN.test(String(record.verifyProfileKey || ''))
           ? { verifyProfileKey: record.verifyProfileKey }
           : { verifyProfileKey: null }),
@@ -2443,11 +2537,13 @@ export function createWorkbenchAccountManager({
 
         const mode = environmentModeProvider() === 'own_network' ? 'own_network' : 'safe_tunnel';
         const proxyUrl = effectiveProxyUrl();
+        const allowDirect = effectiveDirectAllowed();
+        const exitGeo = effectiveExitGeo();
         const canNetwork = mode === 'own_network' || Boolean(proxyUrl);
 
         if (canNetwork && refreshToken && (!accessToken || isTokenExpiringSoon(tokenExpiry, currentMs()))) {
           try {
-            const refreshed = await refreshAntigravityToken({ refreshToken, proxyUrl, fetchImpl });
+            const refreshed = await refreshAntigravityToken({ refreshToken, proxyUrl, allowDirect, exitGeo, fetchImpl });
             accessToken = refreshed.accessToken || accessToken;
             refreshToken = refreshed.refreshToken || refreshToken;
             idToken = refreshed.idToken || idToken;
@@ -2458,11 +2554,11 @@ export function createWorkbenchAccountManager({
         let verificationUrl = null;
         if (canNetwork && accessToken) {
           if (!email) {
-            const uinfo = await fetchGoogleUserInfo({ accessToken, proxyUrl, fetchImpl }).catch(() => null);
+            const uinfo = await fetchGoogleUserInfo({ accessToken, proxyUrl, allowDirect, exitGeo, fetchImpl }).catch(() => null);
             email = uinfo?.email || email;
           }
           try {
-            const qRes = await fetchAntigravityQuota({ accessToken, proxyUrl, fetchImpl, nowMs: currentMs(), onAudit: audit });
+            const qRes = await fetchAntigravityQuota({ accessToken, proxyUrl, allowDirect, exitGeo, fetchImpl, nowMs: currentMs(), onAudit: audit });
             plan = qRes.plan || plan;
             projectId = qRes.projectId || null;
             credits = qRes.credits || [];
@@ -3387,23 +3483,29 @@ export function createWorkbenchAccountManager({
         throw fail('TOKEN_INVALID', `请提供 ${normalizedApp === 'antigravity' ? 'Antigravity' : 'Gemini CLI'} Refresh Token（1//...）或有效 Access Token。`);
       }
       const proxyUrl = effectiveProxyUrl();
+      const allowDirect = effectiveDirectAllowed();
+      const exitGeo = effectiveExitGeo();
+      if (!allowDirect && !proxyUrl && fetchImpl === globalThis.fetch) {
+        throw fail('LOCAL_PROXY_NOT_READY', '安全通道代理尚未就绪，请先开启定途连接或切换自有网络。');
+      }
       let tokenExpiry = null;
       let idToken = null;
       if (cleanRefresh) {
         const refreshed = normalizedApp === 'gemini-cli'
-          ? await refreshGeminiCliToken({ refreshToken: cleanRefresh, proxyUrl, fetchImpl })
-          : await refreshAntigravityToken({ refreshToken: cleanRefresh, proxyUrl, fetchImpl });
+          ? await refreshGeminiCliToken({ refreshToken: cleanRefresh, proxyUrl, allowDirect, exitGeo, fetchImpl })
+          : await refreshAntigravityToken({ refreshToken: cleanRefresh, proxyUrl, allowDirect, exitGeo, fetchImpl });
         accessToken = refreshed.accessToken;
         cleanRefresh = refreshed.refreshToken || cleanRefresh;
         idToken = refreshed.idToken || null;
         tokenExpiry = refreshed.expiry || null;
       }
-      const uinfo = await fetchGoogleUserInfo({ accessToken, proxyUrl, fetchImpl }).catch(() => null);
+      const uinfo = await fetchGoogleUserInfo({ accessToken, proxyUrl, allowDirect, exitGeo, fetchImpl }).catch(() => null);
       let quotaMeta = null;
       let quotaErr = null;
       try {
-        quotaMeta = await fetchAntigravityQuota({ accessToken, proxyUrl, fetchImpl, nowMs: currentMs(), onAudit: audit });
+        quotaMeta = await fetchAntigravityQuota({ accessToken, proxyUrl, allowDirect, exitGeo, fetchImpl, nowMs: currentMs(), onAudit: audit });
       } catch (err) {
+        if (err?.code === 'LOCAL_PROXY_NOT_READY') throw err;
         quotaErr = err;
       }
       const needsVerify = Boolean(
@@ -3473,11 +3575,13 @@ export function createWorkbenchAccountManager({
     if (normalizedApp === 'copilot' && accessToken) {
       const mode = environmentModeProvider() === 'own_network' ? 'own_network' : 'safe_tunnel';
       const proxyUrl = effectiveProxyUrl();
+      const allowDirect = effectiveDirectAllowed();
       if (mode === 'own_network' || proxyUrl) {
-        const userRes = await httpRequestWithProxy({
+        const userRes = await upstreamHttp({
           url: 'https://api.github.com/user',
-          headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/vnd.github+json', 'User-Agent': 'DingtuDesktop/0.2.0' },
+          headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/vnd.github+json', 'User-Agent': GITHUB_COPILOT_USER_AGENT },
           proxyUrl,
+          allowDirect,
           fetchImpl,
         }).catch(() => null);
         if (userRes?.ok && userRes.data?.login) {
@@ -3934,7 +4038,31 @@ export function createWorkbenchAccountManager({
     });
   }
 
-  function batchRemove({ appId, accountIds = [] } = {}) {
+  function archiveRemovedToRecycleBin(records = []) {
+    if (!Array.isArray(records) || records.length === 0) return;
+    const nowIso = currentIso();
+    const cutoffMs = currentMs() - RECYCLE_BIN_RETENTION_MS;
+    const existing = Array.isArray(state.deletedAccounts) ? state.deletedAccounts : [];
+    const additions = [];
+    for (const rec of records) {
+      if (!rec || typeof rec !== 'object') continue;
+      additions.push({
+        deletedId: `del_${crypto.randomBytes(8).toString('hex')}`,
+        deletedAt: nowIso,
+        originalAppId: rec.appId,
+        originalId: rec.id,
+        record: structuredClone(rec),
+      });
+    }
+    state.deletedAccounts = [...additions, ...existing]
+      .filter(entry => {
+        const ts = Date.parse(entry?.deletedAt || '');
+        return !Number.isFinite(ts) || ts >= cutoffMs;
+      })
+      .slice(0, MAX_RECYCLE_BIN_ENTRIES);
+  }
+
+  function batchRemove({ appId, accountIds = [], skipRecycle = false } = {}) {
     ensureLoaded();
     const normalizedApp = assertAppId(appId);
     const toDelete = new Set((Array.isArray(accountIds) ? accountIds : []).filter(x => typeof x === 'string' && aliasPattern.test(x)));
@@ -3949,6 +4077,9 @@ export function createWorkbenchAccountManager({
       }
       return true;
     });
+    if (removedRecords.length > 0 && !skipRecycle) {
+      archiveRemovedToRecycleBin(removedRecords);
+    }
     if (toDelete.has(state.activeByApp[normalizedApp])) {
       const fallback = state.accounts.find(item => item.appId === normalizedApp);
       if (fallback) state.activeByApp[normalizedApp] = fallback.id;
@@ -3985,13 +4116,17 @@ export function createWorkbenchAccountManager({
     }
 
     let switchedLocalFile = false;
+    const targetDeviceIdentity = normalizeDeviceIdentity(target.deviceIdentity) || generateDeviceIdentity();
+    target.deviceIdentity = targetDeviceIdentity;
     if (refreshToken) {
       const needsRefresh = !accessToken || !tokenExpiry || (Date.parse(tokenExpiry) - currentMs() < 600_000);
       const mode = environmentModeProvider() === 'own_network' ? 'own_network' : 'safe_tunnel';
       const proxyUrl = effectiveProxyUrl();
+      const allowDirect = effectiveDirectAllowed();
+      const exitGeo = effectiveExitGeo();
       if (needsRefresh && (mode === 'own_network' || proxyUrl)) {
         try {
-          const refreshed = await refreshAntigravityToken({ refreshToken, proxyUrl, fetchImpl });
+          const refreshed = await refreshAntigravityToken({ refreshToken, proxyUrl, allowDirect, exitGeo, fetchImpl });
           accessToken = refreshed.accessToken;
           target.oauthToken = refreshed.accessToken;
           target.refreshToken = refreshed.refreshToken || refreshToken;
@@ -4011,6 +4146,17 @@ export function createWorkbenchAccountManager({
           accountId: target.id,
           syncCli: true,
         }, credOpts);
+        const verifyRead = await readAntigravityCredential(credOpts).catch(() => null);
+        const expectedRefresh = String(target.refreshToken || refreshToken || '').trim();
+        const targetEmail = normalizeEmail(target.email);
+        if (verifyRead?.found) {
+          if (expectedRefresh && verifyRead.refreshToken && verifyRead.refreshToken !== expectedRefresh) {
+            throw fail('ACCOUNT_SWITCH_FAILED', '写入 Antigravity 凭据后回读校验失败：磁盘令牌与目标账号不一致。');
+          }
+          if (targetEmail && normalizeEmail(verifyRead.email) && normalizeEmail(verifyRead.email) !== targetEmail) {
+            throw fail('ACCOUNT_SWITCH_FAILED', '写入 Antigravity 凭据后回读校验失败：磁盘邮箱与目标账号不一致。');
+          }
+        }
         switchedLocalFile = true;
       } catch (err) {
         if (err?.code === 'CREDENTIAL_WRITE_FAILED' || err?.code === 'ANTIGRAVITY_CREDENTIAL_TOO_LARGE' || err?.code === 'ACCOUNT_SWITCH_FAILED') {
@@ -4018,6 +4164,11 @@ export function createWorkbenchAccountManager({
         }
         throw fail('ACCOUNT_SWITCH_FAILED', '写入 Antigravity 本机凭据失败，请确认旧进程已关闭后重试。');
       }
+    }
+    try {
+      target.deviceIdentity = syncAntigravityDeviceIdentity(targetDeviceIdentity, credOpts);
+    } catch {
+      // Never block credential switch if optional IDE telemetry files are locked or inaccessible.
     }
 
     const ts = currentIso();
@@ -4360,24 +4511,24 @@ export function createWorkbenchAccountManager({
             switchedLocalFile = true;
           }
           if (!snapConflict && snapAcctBuf) {
-            atomicWriteBuffer(acctPath, snapAcctBuf);
+            let nextSnapAcct = { active: target.email || null, old: [] };
+            const parsedSnap = parseJsonObject(snapAcctBuf);
+            if (parsedSnap) {
+              nextSnapAcct = { ...parsedSnap, old: [] };
+            }
+            atomicWriteBuffer(acctPath, Buffer.from(JSON.stringify(nextSnapAcct, null, 2), 'utf8'));
             switchedLocalFile = true;
           } else if (target.email) {
             let curAcct = { active: target.email, old: [] };
             if (existsSync(acctPath)) {
               try {
                 const parsed = JSON.parse(readFileSync(acctPath, 'utf8'));
-                const oldList = Array.isArray(parsed?.old) ? [...parsed.old] : [];
-                const prevActiveStr = typeof parsed?.active === 'string' ? parsed.active : parsed?.active?.email;
-                if (prevActiveStr && prevActiveStr !== target.email && !oldList.includes(prevActiveStr)) {
-                  oldList.push(prevActiveStr);
-                }
                 curAcct = {
                   ...parsed,
                   active: typeof parsed?.active === 'object' && parsed.active !== null
                     ? { ...parsed.active, email: target.email }
                     : target.email,
-                  old: oldList.filter(x => x !== target.email),
+                  old: [],
                 };
               } catch {}
             }
@@ -4662,78 +4813,138 @@ export function createWorkbenchAccountManager({
       partitionIsolated = true;
     } else if (normalizedApp === 'codex' || normalizedApp === 'codex-desktop') {
       const allowedTargetPath = allowlistedSwitchTarget(normalizedApp);
-      if (allowedTargetPath) {
-        try {
-          if (prevAccount && existsSync(allowedTargetPath)) {
-            const diskBuf = readFileSync(allowedTargetPath);
-            const diskIdentity = extractCodexIdentityFromBuffer(diskBuf);
-            if (codexIdentityMatchesRecord(diskIdentity, prevAccount)) {
-              prevAccount.snapshot = {
+      const finalizeCodexSwitch = () => {
+        if (allowedTargetPath) {
+          try {
+            if (prevAccount && existsSync(allowedTargetPath)) {
+              const diskBuf = readFileSync(allowedTargetPath);
+              const diskIdentity = extractCodexIdentityFromBuffer(diskBuf);
+              if (codexIdentityMatchesRecord(diskIdentity, prevAccount)) {
+                prevAccount.snapshot = {
+                  kind: 'file',
+                  targetPath: allowedTargetPath,
+                  payloadBase64: diskBuf.toString('base64'),
+                };
+              }
+            }
+
+            const targetIdPayload = decodeJwtPayload(target.idToken);
+            const targetAuthMeta = targetIdPayload?.['https://api.openai.com/auth'];
+            const targetEmail = normalizeEmail(target.email);
+            const targetAccountId = cleanText(target.extraMeta?.accountId || targetAuthMeta?.chatgpt_account_id || '', 96) || null;
+            const fieldEmail = normalizeEmail(targetIdPayload?.email);
+            const fieldConflict = Boolean(targetEmail && fieldEmail && fieldEmail !== targetEmail);
+
+            let snapBuf = null;
+            let snapConflict = false;
+            if (target.snapshot?.kind === 'file' && typeof target.snapshot.payloadBase64 === 'string') {
+              snapBuf = Buffer.from(target.snapshot.payloadBase64, 'base64');
+              const snapId = extractCodexIdentityFromBuffer(snapBuf);
+              snapConflict = Boolean(
+                (targetEmail && snapId.email && snapId.email !== targetEmail)
+                || (targetAccountId && snapId.accountId && snapId.accountId !== targetAccountId),
+              );
+            }
+
+            const hasCleanFields = Boolean(target.oauthToken || target.refreshToken || target.idToken) && !fieldConflict;
+
+            if (snapBuf && !snapConflict) {
+              atomicWriteBuffer(allowedTargetPath, snapBuf);
+              switchedLocalFile = true;
+            } else if (hasCleanFields) {
+              const payload = {
+                auth_mode: 'chatgpt',
+                OPENAI_API_KEY: null,
+                tokens: {
+                  ...(target.idToken ? { id_token: target.idToken } : {}),
+                  ...(target.oauthToken ? { access_token: target.oauthToken } : {}),
+                  ...(target.refreshToken ? { refresh_token: target.refreshToken } : {}),
+                  ...(targetAccountId ? { account_id: targetAccountId } : {}),
+                },
+                last_refresh: currentIso(),
+              };
+              const cleanBuf = Buffer.from(JSON.stringify(payload, null, 2), 'utf8');
+              atomicWriteBuffer(allowedTargetPath, cleanBuf);
+              target.snapshot = {
                 kind: 'file',
                 targetPath: allowedTargetPath,
-                payloadBase64: diskBuf.toString('base64'),
+                payloadBase64: cleanBuf.toString('base64'),
               };
+              switchedLocalFile = true;
+            } else if (snapConflict || fieldConflict) {
+              throw fail('ACCOUNT_SWITCH_FAILED', '检测到该 Codex 账号凭据与目标邮箱不一致，已拒绝写入错号，请重新导入或通过 OAuth 重新授权该槽位。');
             }
-          }
 
-          const targetIdPayload = decodeJwtPayload(target.idToken);
-          const targetAuthMeta = targetIdPayload?.['https://api.openai.com/auth'];
-          const targetEmail = normalizeEmail(target.email);
-          const targetAccountId = cleanText(target.extraMeta?.accountId || targetAuthMeta?.chatgpt_account_id || '', 96) || null;
-          const fieldEmail = normalizeEmail(targetIdPayload?.email);
-          const fieldConflict = Boolean(targetEmail && fieldEmail && fieldEmail !== targetEmail);
-
-          let snapBuf = null;
-          let snapConflict = false;
-          if (target.snapshot?.kind === 'file' && typeof target.snapshot.payloadBase64 === 'string') {
-            snapBuf = Buffer.from(target.snapshot.payloadBase64, 'base64');
-            const snapId = extractCodexIdentityFromBuffer(snapBuf);
-            snapConflict = Boolean(
-              (targetEmail && snapId.email && snapId.email !== targetEmail)
-              || (targetAccountId && snapId.accountId && snapId.accountId !== targetAccountId),
-            );
-          }
-
-          const hasCleanFields = Boolean(target.oauthToken || target.refreshToken || target.idToken) && !fieldConflict;
-
-          if (snapBuf && !snapConflict) {
-            atomicWriteBuffer(allowedTargetPath, snapBuf);
-            switchedLocalFile = true;
-          } else if (hasCleanFields) {
-            const payload = {
-              auth_mode: 'chatgpt',
-              OPENAI_API_KEY: null,
-              tokens: {
-                ...(target.idToken ? { id_token: target.idToken } : {}),
-                ...(target.oauthToken ? { access_token: target.oauthToken } : {}),
-                ...(target.refreshToken ? { refresh_token: target.refreshToken } : {}),
-                ...(targetAccountId ? { account_id: targetAccountId } : {}),
-              },
-              last_refresh: currentIso(),
-            };
-            const cleanBuf = Buffer.from(JSON.stringify(payload, null, 2), 'utf8');
-            atomicWriteBuffer(allowedTargetPath, cleanBuf);
-            target.snapshot = {
-              kind: 'file',
-              targetPath: allowedTargetPath,
-              payloadBase64: cleanBuf.toString('base64'),
-            };
-            switchedLocalFile = true;
-          } else if (snapConflict || fieldConflict) {
-            throw fail('ACCOUNT_SWITCH_FAILED', '检测到该 Codex 账号凭据与目标邮箱不一致，已拒绝写入错号，请重新导入或通过 OAuth 重新授权该槽位。');
-          }
-
-          if (switchedLocalFile && existsSync(allowedTargetPath)) {
-            const writtenIdentity = extractCodexIdentityFromBuffer(readFileSync(allowedTargetPath));
-            if (targetEmail && writtenIdentity.email && writtenIdentity.email !== targetEmail) {
-              throw fail('ACCOUNT_SWITCH_FAILED', '写入 ~/.codex/auth.json 后回读校验失败：磁盘账号与目标邮箱不一致。');
+            if (switchedLocalFile && existsSync(allowedTargetPath)) {
+              const writtenIdentity = extractCodexIdentityFromBuffer(readFileSync(allowedTargetPath));
+              if (targetEmail && writtenIdentity.email && writtenIdentity.email !== targetEmail) {
+                throw fail('ACCOUNT_SWITCH_FAILED', '写入 ~/.codex/auth.json 后回读校验失败：磁盘账号与目标邮箱不一致。');
+              }
+              if (targetAccountId && writtenIdentity.accountId && writtenIdentity.accountId !== targetAccountId) {
+                throw fail('ACCOUNT_SWITCH_FAILED', '写入 ~/.codex/auth.json 后回读校验失败：account_id 与目标不一致。');
+              }
             }
+          } catch (err) {
+            if (err?.code === 'ACCOUNT_SWITCH_FAILED') throw err;
+            throw fail('ACCOUNT_SWITCH_FAILED', '写入 ~/.codex/auth.json 失败，请确认 Codex 未占用配置文件。');
           }
-        } catch (err) {
-          if (err?.code === 'ACCOUNT_SWITCH_FAILED') throw err;
-          throw fail('ACCOUNT_SWITCH_FAILED', '写入 ~/.codex/auth.json 失败，请确认 Codex 未占用配置文件。');
         }
+        const ts = currentIso();
+        state.activeByApp[normalizedApp] = id;
+        target.lastSwitchedAt = ts;
+        target.updatedAt = ts;
+        target.switchHistory = [{ at: ts, action: 'switch' }, ...(Array.isArray(target.switchHistory) ? target.switchHistory : [])].slice(0, MAX_SWITCH_HISTORY);
+        try {
+          saveVault();
+        } catch (err) {
+          if (err?.code === 'SECURE_STORE_UNAVAILABLE' || err?.code === 'SECURE_STORE_OPERATION_FAILED') throw err;
+          throw fail('SECURE_STORE_OPERATION_FAILED', '保存本地账号状态失败，请重试。');
+        }
+        return Object.freeze({
+          appId: normalizedApp,
+          activeAccountId: id,
+          switchedLocalFile,
+          ...(switchNote ? { switchNote } : {}),
+          account: projectAccount(target, id, state.groups),
+        });
+      };
+
+      const tokPayload = decodeJwtPayload(target.oauthToken);
+      const jwtExpMs = Number.isFinite(Number(tokPayload?.exp)) ? Number(tokPayload.exp) * 1000 : null;
+      const explicitExpMs = target.tokenExpiry ? Date.parse(target.tokenExpiry) : null;
+      const effectiveExpMs = Number.isFinite(explicitExpMs) ? explicitExpMs : jwtExpMs;
+      const needsRefresh = Boolean(
+        target.refreshToken && (
+          !target.oauthToken
+          || (Number.isFinite(effectiveExpMs) && effectiveExpMs - currentMs() < 600_000)
+        ),
+      );
+      const mode = environmentModeProvider() === 'own_network' ? 'own_network' : 'safe_tunnel';
+      const proxyUrl = effectiveProxyUrl();
+      const allowDirect = effectiveDirectAllowed();
+      const exitGeo = effectiveExitGeo();
+      if (needsRefresh && (mode === 'own_network' || proxyUrl)) {
+        return (async () => {
+          try {
+            const refreshed = await refreshCodexToken({
+              refreshToken: target.refreshToken,
+              proxyUrl,
+              allowDirect,
+              exitGeo,
+              fetchImpl,
+            });
+            if (refreshed?.accessToken) {
+              target.oauthToken = refreshed.accessToken;
+              target.refreshToken = refreshed.refreshToken || target.refreshToken;
+              target.idToken = refreshed.idToken || target.idToken;
+              target.tokenExpiry = refreshed.expiry || target.tokenExpiry;
+              target.snapshot = null;
+            }
+          } catch {}
+          return finalizeCodexSwitch();
+        })();
       }
+      return finalizeCodexSwitch();
     } else {
       const allowedTargetPath = allowlistedSwitchTarget(normalizedApp);
       if (allowedTargetPath && target.snapshot?.kind === 'file' && typeof target.snapshot.payloadBase64 === 'string') {
@@ -4950,13 +5161,14 @@ export function createWorkbenchAccountManager({
               ? `${record.extraMeta?.cookieName || 'session'}=${record.extraMeta.sessionCookie}`
               : null));
         const museRes = await withAccountProxyAgent(accountAgent => probeMetaMuseWithFetch({
-          fetchFn: async (url, init = {}) => httpRequestWithProxy({
+          fetchFn: async (url, init = {}) => upstreamHttp({
             url,
             method: init.method || 'GET',
             headers: init.headers || {},
             ...(init.body !== undefined ? { body: init.body } : {}),
             proxyUrl,
             proxyAgent: accountAgent,
+            allowDirect: effectiveDirectAllowed(),
             fetchImpl,
           }),
           cookieHeader: storedCookieHeader,
@@ -5003,6 +5215,8 @@ export function createWorkbenchAccountManager({
 
       if (record.appId === 'antigravity' || record.appId === 'gemini-cli') {
         const isGeminiCli = record.appId === 'gemini-cli';
+        const allowDirect = effectiveDirectAllowed();
+        const exitGeo = effectiveExitGeo();
         return await withAccountProxyAgent(async accountAgent => {
           const doRefresh = () => isGeminiCli
             ? refreshGeminiCliToken({
@@ -5011,9 +5225,11 @@ export function createWorkbenchAccountManager({
               ...(record.extraMeta?.clientSecret ? { clientSecret: record.extraMeta.clientSecret } : {}),
               proxyUrl,
               proxyAgent: accountAgent,
+              allowDirect,
+              exitGeo,
               fetchImpl,
             })
-            : refreshAntigravityToken({ refreshToken: record.refreshToken, proxyUrl, proxyAgent: accountAgent, fetchImpl });
+            : refreshAntigravityToken({ refreshToken: record.refreshToken, proxyUrl, proxyAgent: accountAgent, allowDirect, exitGeo, fetchImpl });
 
           let accessToken = record.oauthToken;
           if (record.refreshToken && (!accessToken || isTokenExpiringSoon(record.tokenExpiry, currentMs()))) {
@@ -5026,7 +5242,7 @@ export function createWorkbenchAccountManager({
           }
           let qRes;
           try {
-            qRes = await fetchAntigravityQuota({ accessToken, proxyUrl, proxyAgent: accountAgent, fetchImpl, nowMs: currentMs(), onAudit: audit });
+            qRes = await fetchAntigravityQuota({ accessToken, proxyUrl, proxyAgent: accountAgent, allowDirect, exitGeo, fetchImpl, nowMs: currentMs(), onAudit: audit });
           } catch (err) {
             // Only refresh OAuth token and retry on explicit 401 / auth failures; never trigger a second
             // full endpoint scan on network timeouts, 403 forbidden, 429 rate-limit, or 5xx errors.
@@ -5036,7 +5252,7 @@ export function createWorkbenchAccountManager({
               record.oauthToken = refreshed.accessToken;
               record.refreshToken = refreshed.refreshToken || record.refreshToken;
               record.tokenExpiry = refreshed.expiry || record.tokenExpiry;
-              qRes = await fetchAntigravityQuota({ accessToken, proxyUrl, proxyAgent: accountAgent, fetchImpl, nowMs: currentMs(), onAudit: audit });
+              qRes = await fetchAntigravityQuota({ accessToken, proxyUrl, proxyAgent: accountAgent, allowDirect, exitGeo, fetchImpl, nowMs: currentMs(), onAudit: audit });
             } else {
               throw err;
             }
@@ -5078,24 +5294,28 @@ export function createWorkbenchAccountManager({
       }
 
       if (record.appId === 'claude-code') {
+        const allowDirect = effectiveDirectAllowed();
+        const exitGeo = effectiveExitGeo();
         return await withAccountProxyAgent(async accountAgent => {
-          const fetchCcUsage = async tok => httpRequestWithProxy({
+          const fetchCcUsage = async tok => upstreamHttp({
             url: 'https://api.anthropic.com/api/oauth/usage',
             headers: {
               Accept: 'application/json',
               Authorization: `Bearer ${tok}`,
               'anthropic-beta': 'oauth-2025-04-20',
-              'User-Agent': 'dingtu-workbench/0.2.0',
+              'User-Agent': CLAUDE_CODE_USER_AGENT,
             },
             proxyUrl,
             proxyAgent: accountAgent,
+            allowDirect,
+            exitGeo,
             fetchImpl,
           });
           let tok = record.oauthToken;
           let refreshErr = null;
           if (record.refreshToken && (!tok || isTokenExpiringSoon(record.tokenExpiry, currentMs()))) {
             try {
-              const ref = await refreshClaudeCodeToken({ refreshToken: record.refreshToken, proxyUrl, proxyAgent: accountAgent, fetchImpl });
+              const ref = await refreshClaudeCodeToken({ refreshToken: record.refreshToken, proxyUrl, proxyAgent: accountAgent, allowDirect, exitGeo, fetchImpl });
               tok = ref.accessToken;
               record.oauthToken = ref.accessToken;
               record.refreshToken = ref.refreshToken || record.refreshToken;
@@ -5107,7 +5327,7 @@ export function createWorkbenchAccountManager({
           let res = tok ? await fetchCcUsage(tok) : { ok: false, status: refreshErr?.status || 401, data: refreshErr?.upstreamData || null };
           if (res.status === 401 && record.refreshToken) {
             try {
-              const ref = await refreshClaudeCodeToken({ refreshToken: record.refreshToken, proxyUrl, proxyAgent: accountAgent, fetchImpl });
+              const ref = await refreshClaudeCodeToken({ refreshToken: record.refreshToken, proxyUrl, proxyAgent: accountAgent, allowDirect, exitGeo, fetchImpl });
               tok = ref.accessToken;
               record.oauthToken = ref.accessToken;
               record.refreshToken = ref.refreshToken || record.refreshToken;
@@ -5138,6 +5358,8 @@ export function createWorkbenchAccountManager({
       }
 
       if (record.appId === 'claude-desktop' || record.appId === 'claude') {
+        const allowDirect = effectiveDirectAllowed();
+        const exitGeo = effectiveExitGeo();
         return await withAccountProxyAgent(async accountAgent => {
           const sessionCookie = record.extraMeta?.sessionCookie
             || (typeof record.oauthToken === 'string' && record.oauthToken.startsWith('sk-ant-sid') ? record.oauthToken : null);
@@ -5149,14 +5371,16 @@ export function createWorkbenchAccountManager({
               Accept: 'application/json',
               Cookie: cookieHdr,
               Referer: 'https://claude.ai/chats',
-              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36',
+              'User-Agent': CHROME_WEB_USER_AGENT,
             };
             if (!record.email || /已授权会话|默认安全容器/i.test(record.label || '')) {
-              const bootRes = await httpRequestWithProxy({
+              const bootRes = await upstreamHttp({
                 url: 'https://claude.ai/api/bootstrap',
                 headers: claudeWebHeaders,
                 proxyUrl,
                 proxyAgent: accountAgent,
+                allowDirect,
+                exitGeo,
                 fetchImpl,
               }).catch(() => null);
               const bootEmail = cleanText(
@@ -5173,11 +5397,13 @@ export function createWorkbenchAccountManager({
                 }
               }
             }
-            const orgRes = await httpRequestWithProxy({
+            const orgRes = await upstreamHttp({
               url: 'https://claude.ai/api/organizations',
               headers: claudeWebHeaders,
               proxyUrl,
               proxyAgent: accountAgent,
+              allowDirect,
+              exitGeo,
               fetchImpl,
             });
             if (orgRes.ok && Array.isArray(orgRes.data) && orgRes.data.length) {
@@ -5190,11 +5416,13 @@ export function createWorkbenchAccountManager({
               else if (org.rate_limit_tier || (Array.isArray(org.capabilities) && org.capabilities.length)) {
                 record.plan = record.plan || 'FREE';
               }
-              const usageRes = await httpRequestWithProxy({
+              const usageRes = await upstreamHttp({
                 url: `https://claude.ai/api/organizations/${encodeURIComponent(orgId)}/usage`,
                 headers: claudeWebHeaders,
                 proxyUrl,
                 proxyAgent: accountAgent,
+                allowDirect,
+                exitGeo,
                 fetchImpl,
               });
               record.lastCheckedAt = ts;
@@ -5226,23 +5454,25 @@ export function createWorkbenchAccountManager({
             });
           }
           // Fallback: OAuth token supplied (aligned with Claude Code OAuth refresh + full window extraction)
-          const callOauthUsage = async tok => httpRequestWithProxy({
+          const callOauthUsage = async tok => upstreamHttp({
             url: 'https://api.anthropic.com/api/oauth/usage',
             headers: {
               Accept: 'application/json',
               Authorization: `Bearer ${tok}`,
               'anthropic-beta': 'oauth-2025-04-20',
-              'User-Agent': 'dingtu-workbench/0.2.0',
+              'User-Agent': CLAUDE_CODE_USER_AGENT,
             },
             proxyUrl,
             proxyAgent: accountAgent,
+            allowDirect,
+            exitGeo,
             fetchImpl,
           });
           let tok = record.oauthToken;
           let refreshErr = null;
           if (record.refreshToken && (!tok || isTokenExpiringSoon(record.tokenExpiry, currentMs()))) {
             try {
-              const ref = await refreshClaudeCodeToken({ refreshToken: record.refreshToken, proxyUrl, proxyAgent: accountAgent, fetchImpl });
+              const ref = await refreshClaudeCodeToken({ refreshToken: record.refreshToken, proxyUrl, proxyAgent: accountAgent, allowDirect, exitGeo, fetchImpl });
               tok = ref.accessToken;
               record.oauthToken = ref.accessToken;
               record.refreshToken = ref.refreshToken || record.refreshToken;
@@ -5254,7 +5484,7 @@ export function createWorkbenchAccountManager({
           let oauthRes = tok ? await callOauthUsage(tok) : { ok: false, status: refreshErr?.status || 401, data: refreshErr?.upstreamData || null };
           if (oauthRes.status === 401 && record.refreshToken) {
             try {
-              const ref = await refreshClaudeCodeToken({ refreshToken: record.refreshToken, proxyUrl, proxyAgent: accountAgent, fetchImpl });
+              const ref = await refreshClaudeCodeToken({ refreshToken: record.refreshToken, proxyUrl, proxyAgent: accountAgent, allowDirect, exitGeo, fetchImpl });
               tok = ref.accessToken;
               record.oauthToken = ref.accessToken;
               record.refreshToken = ref.refreshToken || record.refreshToken;
@@ -5285,20 +5515,24 @@ export function createWorkbenchAccountManager({
       }
 
       if (record.appId === 'codex' || record.appId === 'codex-desktop') {
+        const allowDirect = effectiveDirectAllowed();
+        const exitGeo = effectiveExitGeo();
         return await withAccountProxyAgent(async accountAgent => {
           const callWham = async tok => {
             const headers = {
               Accept: 'application/json',
               Authorization: `Bearer ${tok}`,
-              'User-Agent': 'dingtu-workbench/0.2.0',
+              'User-Agent': CODEX_CLI_USER_AGENT,
             };
             const accountId = extractCodexAccountIdFallback(record, tok);
             if (accountId) headers['ChatGPT-Account-Id'] = accountId;
-            return httpRequestWithProxy({
+            return upstreamHttp({
               url: 'https://chatgpt.com/backend-api/wham/usage',
               headers,
               proxyUrl,
               proxyAgent: accountAgent,
+              allowDirect,
+              exitGeo,
               fetchImpl,
             });
           };
@@ -5306,7 +5540,7 @@ export function createWorkbenchAccountManager({
           let refreshErr = null;
           if (record.refreshToken && (!tok || isTokenExpiringSoon(record.tokenExpiry, currentMs()))) {
             try {
-              const ref = await refreshCodexToken({ refreshToken: record.refreshToken, proxyUrl, proxyAgent: accountAgent, fetchImpl });
+              const ref = await refreshCodexToken({ refreshToken: record.refreshToken, proxyUrl, proxyAgent: accountAgent, allowDirect, exitGeo, fetchImpl });
               tok = ref.accessToken;
               record.oauthToken = ref.accessToken;
               record.refreshToken = ref.refreshToken || record.refreshToken;
@@ -5319,7 +5553,7 @@ export function createWorkbenchAccountManager({
           let res = tok ? await callWham(tok) : { ok: false, status: refreshErr?.status || 401, data: refreshErr?.upstreamData || null };
           if (res.status === 401 && record.refreshToken) {
             try {
-              const ref = await refreshCodexToken({ refreshToken: record.refreshToken, proxyUrl, proxyAgent: accountAgent, fetchImpl });
+              const ref = await refreshCodexToken({ refreshToken: record.refreshToken, proxyUrl, proxyAgent: accountAgent, allowDirect, exitGeo, fetchImpl });
               tok = ref.accessToken;
               record.oauthToken = ref.accessToken;
               record.refreshToken = ref.refreshToken || record.refreshToken;
@@ -5356,6 +5590,7 @@ export function createWorkbenchAccountManager({
       }
 
       if (record.appId === 'cursor') {
+        const allowDirect = effectiveDirectAllowed();
         return await withAccountProxyAgent(async accountAgent => {
           const cookieRaw = record.extraMeta?.sessionCookie || '';
           const uid = pickCursorUserId(record.oauthToken, cookieRaw);
@@ -5364,15 +5599,16 @@ export function createWorkbenchAccountManager({
             : (uid && record.oauthToken ? `WorkosCursorSessionToken=${encodeURIComponent(`${uid}::${record.oauthToken}`)}` : '');
           const headers = {
             Accept: 'application/json',
-            'User-Agent': 'dingtu-workbench/0.2.0',
+            'User-Agent': CURSOR_CLIENT_USER_AGENT,
             ...(record.oauthToken ? { Authorization: `Bearer ${record.oauthToken}` } : {}),
             ...(cookieHeader ? { Cookie: cookieHeader } : {}),
           };
-          const res = await httpRequestWithProxy({
+          const res = await upstreamHttp({
             url: 'https://cursor.com/api/usage-summary',
             headers,
             proxyUrl,
             proxyAgent: accountAgent,
+            allowDirect,
             fetchImpl,
           });
           let mergedData = res.ok && res.data && typeof res.data === 'object' ? { ...res.data } : null;
@@ -5380,7 +5616,7 @@ export function createWorkbenchAccountManager({
           // Cockpit parity: fall back to Cursor Desktop DashboardService/GetCurrentPeriodUsage when
           // usage-summary fails or lacks plan metrics (e.g. unified weekly plans) and an OAuth token exists.
           if (!quotas.length && record.oauthToken) {
-            const desktopRes = await httpRequestWithProxy({
+            const desktopRes = await upstreamHttp({
               url: 'https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage',
               method: 'POST',
               headers: {
@@ -5388,11 +5624,12 @@ export function createWorkbenchAccountManager({
                 'Content-Type': 'application/json',
                 'Connect-Protocol-Version': '1',
                 Authorization: `Bearer ${record.oauthToken}`,
-                'User-Agent': 'dingtu-workbench/0.2.0',
+                'User-Agent': CURSOR_CLIENT_USER_AGENT,
               },
               body: {},
               proxyUrl,
               proxyAgent: accountAgent,
+              allowDirect,
               fetchImpl,
             }).catch(() => null);
             if (desktopRes?.ok && desktopRes.data && typeof desktopRes.data === 'object') {
@@ -5420,7 +5657,7 @@ export function createWorkbenchAccountManager({
       }
 
       if (record.appId === 'copilot') {
-        const qRes = await fetchCopilotQuota({ accessToken: record.oauthToken, proxyUrl, fetchImpl });
+        const qRes = await fetchCopilotQuota({ accessToken: record.oauthToken, proxyUrl, allowDirect: effectiveDirectAllowed(), exitGeo: effectiveExitGeo(), fetchImpl });
         record.lastCheckedAt = ts;
         record.plan = qRes.plan || record.plan;
         if (qRes.quotas.length) record.status = 'ready';
@@ -5431,6 +5668,7 @@ export function createWorkbenchAccountManager({
       }
 
       if (record.appId === 'windsurf') {
+        const allowDirect = effectiveDirectAllowed();
         return await withAccountProxyAgent(async accountAgent => {
           const endpoints = [
             'https://server.self-serve.windsurf.com/exa.seat_management_pb.SeatManagementService/GetUserStatus',
@@ -5438,14 +5676,14 @@ export function createWorkbenchAccountManager({
           ];
           let res = null;
           for (const ep of endpoints) {
-            res = await httpRequestWithProxy({
+            res = await upstreamHttp({
               url: ep,
               method: 'POST',
               headers: {
                 Accept: 'application/json',
                 'Content-Type': 'application/json',
                 'Connect-Protocol-Version': '1',
-                'User-Agent': 'dingtu-workbench/0.2.0',
+                'User-Agent': WINDSURF_CLIENT_USER_AGENT,
               },
               body: {
                 metadata: {
@@ -5456,6 +5694,7 @@ export function createWorkbenchAccountManager({
               },
               proxyUrl,
               proxyAgent: accountAgent,
+              allowDirect,
               fetchImpl,
             }).catch(() => null);
             if (res?.ok && (res.data?.userStatus?.planStatus || res.data?.planStatus)) break;
@@ -5487,6 +5726,8 @@ export function createWorkbenchAccountManager({
       }
 
       if (record.appId === 'kiro') {
+        const allowDirect = effectiveDirectAllowed();
+        const exitGeo = effectiveExitGeo();
         return await withAccountProxyAgent(async accountAgent => {
           const region = /^[a-z0-9-]+$/.test(String(record.extraMeta?.region || '')) ? record.extraMeta.region : 'us-east-1';
           let accessToken = record.oauthToken;
@@ -5502,6 +5743,8 @@ export function createWorkbenchAccountManager({
                 authMethod: record.extraMeta?.authMethod || record.plan || '',
                 proxyUrl,
                 proxyAgent: accountAgent,
+                allowDirect,
+                exitGeo,
                 fetchImpl,
               });
               accessToken = ref.accessToken;
@@ -5521,7 +5764,7 @@ export function createWorkbenchAccountManager({
           if (record.refreshToken && (!accessToken || isTokenExpiringSoon(record.tokenExpiry, currentMs()))) {
             await tryRefreshKiro();
           }
-          const queryKiro = async tok => httpRequestWithProxy({
+          const queryKiro = async tok => upstreamHttp({
             url: `https://codewhisperer.${region}.amazonaws.com/`,
             method: 'POST',
             headers: {
@@ -5529,7 +5772,7 @@ export function createWorkbenchAccountManager({
               'Content-Type': 'application/x-amz-json-1.0',
               'X-Amz-Target': 'AmazonCodeWhispererService.GetUsageLimits',
               Authorization: `Bearer ${tok}`,
-              'User-Agent': 'dingtu-workbench/0.2.0',
+              'User-Agent': KIRO_CLIENT_USER_AGENT,
             },
             body: {
               origin: 'AI_EDITOR',
@@ -5538,6 +5781,7 @@ export function createWorkbenchAccountManager({
             },
             proxyUrl,
             proxyAgent: accountAgent,
+            allowDirect,
             fetchImpl,
           });
           let res = accessToken ? await queryKiro(accessToken) : { ok: false, status: refreshErr?.status || 401, data: refreshErr?.upstreamData || null };
@@ -5571,13 +5815,15 @@ export function createWorkbenchAccountManager({
       }
 
       if (record.appId === 'grok-cli' || record.appId === 'grok') {
+        const allowDirect = effectiveDirectAllowed();
         const tok = String(record.oauthToken || '');
         const sessionCookie = record.extraMeta?.sessionCookie || '';
         if (tok.startsWith('xai-')) {
-          const keyRes = await httpRequestWithProxy({
+          const keyRes = await upstreamHttp({
             url: 'https://api.x.ai/v1/api-key',
             headers: { Authorization: `Bearer ${tok}`, Accept: 'application/json' },
             proxyUrl,
+            allowDirect,
             fetchImpl,
           });
           record.lastCheckedAt = ts;
@@ -5602,7 +5848,7 @@ export function createWorkbenchAccountManager({
         const rateUrl = sessionCookie
           ? 'https://grok.com/rest/rate-limits'
           : 'https://api.x.ai/v1/billing/subscriptions';
-        const res = await httpRequestWithProxy({
+        const res = await upstreamHttp({
           url: rateUrl,
           method: sessionCookie ? 'POST' : 'GET',
           headers: {
@@ -5613,6 +5859,7 @@ export function createWorkbenchAccountManager({
           },
           ...(sessionCookie ? { body: { requestKind: 'DEFAULT', modelName: 'grok-3' } } : {}),
           proxyUrl,
+          allowDirect,
           fetchImpl,
         });
         record.lastCheckedAt = ts;
@@ -5659,17 +5906,19 @@ export function createWorkbenchAccountManager({
       }
 
       if (record.appId === 'chatgpt') {
+        const allowDirect = effectiveDirectAllowed();
         const cookieVal = record.extraMeta?.sessionCookie || '';
         const headers = {
           Accept: 'application/json',
-          'User-Agent': 'dingtu-workbench/0.2.0',
+          'User-Agent': CHROME_WEB_USER_AGENT,
           ...(record.oauthToken ? { Authorization: `Bearer ${record.oauthToken}` } : {}),
           ...(cookieVal ? { Cookie: `__Secure-next-auth.session-token=${cookieVal}` } : {}),
         };
-        const res = await httpRequestWithProxy({
+        const res = await upstreamHttp({
           url: record.oauthToken ? 'https://chatgpt.com/backend-api/wham/usage' : 'https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27',
           headers,
           proxyUrl,
+          allowDirect,
           fetchImpl,
         });
         record.lastCheckedAt = ts;
@@ -5752,27 +6001,41 @@ export function createWorkbenchAccountManager({
     return quotaRefreshInFlight;
   }
 
-  function getAutoRefreshTarget() {
-    ensureLoaded();
-    const isEligible = rec => Boolean(
+  function isAutoRefreshEligibleRecord(rec) {
+    return Boolean(
       rec
       && rec.appId
       && rec.id
       && !pureWebContainerApps.has(rec.appId)
       && rec.status !== 'banned'
       && rec.status !== 'invalid'
+      && rec.status !== 'verification_required'
     );
-    const pickActiveForApp = appId => {
-      if (!appId || pureWebContainerApps.has(appId)) return null;
-      const appAccounts = state.accounts.filter(item => item.appId === appId);
-      if (!appAccounts.length) return null;
-      const activeId = state.activeByApp?.[appId] || null;
-      const activeRec = (activeId && appAccounts.find(a => a.id === activeId)) || appAccounts[0];
-      return isEligible(activeRec) ? { appId, accountId: activeRec.id } : null;
-    };
+  }
 
-    const agTarget = pickActiveForApp('antigravity');
-    if (agTarget) return Object.freeze(agTarget);
+  function getActiveAccountTarget(appId) {
+    ensureLoaded();
+    const raw = typeof appId === 'string' ? appId.trim() : '';
+    if (!raw) return null;
+    const norm = canonicalAppId(raw);
+    if (!supportedAppSet.has(norm) || pureWebContainerApps.has(norm)) return null;
+    const appAccounts = state.accounts.filter(item => item.appId === norm);
+    if (!appAccounts.length) return null;
+    const activeId = state.activeByApp?.[norm] || null;
+    const activeRec = (activeId && appAccounts.find(a => a.id === activeId)) || appAccounts[0];
+    return isAutoRefreshEligibleRecord(activeRec) ? Object.freeze({ appId: norm, accountId: activeRec.id }) : null;
+  }
+
+  function getAutoRefreshTarget({ preferredAppId = null } = {}) {
+    ensureLoaded();
+    const firstPreferred = preferredAppId || state.activeAppId || null;
+    if (firstPreferred) {
+      const activeTarget = getActiveAccountTarget(firstPreferred);
+      if (activeTarget) return activeTarget;
+    }
+
+    const agTarget = getActiveAccountTarget('antigravity');
+    if (agTarget) return agTarget;
 
     const candidates = [];
     for (const appId of Object.keys(state.activeByApp || {})) {
@@ -5780,7 +6043,7 @@ export function createWorkbenchAccountManager({
       const appAccounts = state.accounts.filter(item => item.appId === appId);
       const activeId = state.activeByApp[appId];
       const activeRec = (activeId && appAccounts.find(a => a.id === activeId)) || appAccounts[0];
-      if (!isEligible(activeRec)) continue;
+      if (!isAutoRefreshEligibleRecord(activeRec)) continue;
       const switchedMs = Date.parse(activeRec.lastSwitchedAt || '') || 0;
       const checkedMs = Date.parse(activeRec.lastCheckedAt || '') || 0;
       const updatedMs = Date.parse(activeRec.updatedAt || '') || 0;
@@ -5794,7 +6057,7 @@ export function createWorkbenchAccountManager({
     if (candidates.length > 0) {
       return Object.freeze({ appId: candidates[0].appId, accountId: candidates[0].accountId });
     }
-    const fallback = state.accounts.find(isEligible);
+    const fallback = state.accounts.find(isAutoRefreshEligibleRecord);
     return fallback ? Object.freeze({ appId: fallback.appId, accountId: fallback.id }) : null;
   }
 
@@ -5826,13 +6089,16 @@ export function createWorkbenchAccountManager({
     return Object.freeze({ apps: Object.freeze(apps) });
   }
 
-  function remove({ appId, accountId } = {}) {
+  function remove({ appId, accountId, skipRecycle = false } = {}) {
     ensureLoaded();
     const normalizedApp = assertAppId(appId);
     const id = assertAlias(accountId);
     const idx = state.accounts.findIndex(item => item.appId === normalizedApp && item.id === id);
     if (idx < 0) return Object.freeze({ appId: normalizedApp, accountId: id, removed: false });
     const [removedRecord] = state.accounts.splice(idx, 1);
+    if (!skipRecycle) {
+      archiveRemovedToRecycleBin([removedRecord]);
+    }
     clearVerificationUrlFresh(normalizedApp, id);
     const accountKey = `${normalizedApp}:${id}`;
     for (const g of state.groups) {
@@ -5848,6 +6114,98 @@ export function createWorkbenchAccountManager({
     saveVault();
     cleanupOrphanVerifyProfileDirs([removedRecord]);
     return Object.freeze({ appId: normalizedApp, accountId: id, removed: true });
+  }
+
+  function recycleList({ appId = null } = {}) {
+    ensureLoaded();
+    const filterApp = appId ? assertAppId(appId) : null;
+    const cutoffMs = currentMs() - RECYCLE_BIN_RETENTION_MS;
+    const items = (Array.isArray(state.deletedAccounts) ? state.deletedAccounts : [])
+      .filter(entry => entry && entry.record)
+      .filter(entry => {
+        const ts = Date.parse(entry.deletedAt || '');
+        return !Number.isFinite(ts) || ts >= cutoffMs;
+      })
+      .filter(entry => !filterApp || entry.originalAppId === filterApp)
+      .map(entry => {
+        const rec = entry.record;
+        return Object.freeze({
+          deletedId: entry.deletedId,
+          deletedAt: entry.deletedAt,
+          appId: rec.appId,
+          originalId: entry.originalId || rec.id,
+          label: cleanText(rec.label || rec.email || rec.id, 120) || rec.id,
+          email: rec.email || null,
+          plan: rec.plan || null,
+          source: rec.source || 'manual',
+          credentialHint: credentialHintForRecord(rec),
+        });
+      });
+    return Object.freeze({
+      total: (state.deletedAccounts || []).length,
+      items: Object.freeze(items),
+    });
+  }
+
+  function recycleRestore({ deletedId = '' } = {}) {
+    ensureLoaded();
+    if (typeof deletedId !== 'string' || !/^del_[a-f0-9]{16}$/.test(deletedId.trim())) {
+      throw fail('ACCOUNT_NOT_FOUND', '回收站条目标识无效。');
+    }
+    const cleanId = deletedId.trim();
+    const listArr = Array.isArray(state.deletedAccounts) ? state.deletedAccounts : [];
+    const idx = listArr.findIndex(item => item?.deletedId === cleanId);
+    if (idx < 0) {
+      throw fail('ACCOUNT_NOT_FOUND', '回收站中未找到该已删除账号或已过期清理。');
+    }
+    const entry = listArr[idx];
+    const cloned = structuredClone(entry.record);
+    const normalizedApp = assertAppId(cloned.appId);
+    const sameAppCount = state.accounts.filter(item => item.appId === normalizedApp).length;
+    const existingIds = new Set(state.accounts.filter(item => item.appId === normalizedApp).map(item => item.id));
+    let targetId = cloned.id;
+    if (!aliasPattern.test(targetId) || existingIds.has(targetId)) {
+      targetId = allocateAliasCandidate(normalizedApp, cloned, aliasPattern.test(targetId) ? targetId : null);
+    }
+    if (sameAppCount >= MAX_ACCOUNTS_PER_APP) {
+      throw fail('ACCOUNT_LIMIT_REACHED', '该应用托管账号已达上限，无法继续恢复。');
+    }
+    cloned.appId = normalizedApp;
+    cloned.id = targetId;
+    cloned.updatedAt = currentIso();
+    state.accounts.push(cloned);
+    if (!state.activeByApp[normalizedApp]) {
+      state.activeByApp[normalizedApp] = cloned.id;
+    }
+    listArr.splice(idx, 1);
+    state.deletedAccounts = listArr;
+    saveVault();
+    return Object.freeze({
+      restored: true,
+      appId: normalizedApp,
+      account: projectAccount(cloned, state.activeByApp[normalizedApp] || null, state.groups),
+      ...list(normalizedApp),
+    });
+  }
+
+  function recyclePurge({ deletedId = '', all = false, appId = null } = {}) {
+    ensureLoaded();
+    const before = Array.isArray(state.deletedAccounts) ? state.deletedAccounts.length : 0;
+    if (all) {
+      const filterApp = appId ? assertAppId(appId) : null;
+      state.deletedAccounts = filterApp
+        ? (state.deletedAccounts || []).filter(item => item?.originalAppId !== filterApp)
+        : [];
+    } else {
+      if (typeof deletedId !== 'string' || !/^del_[a-f0-9]{16}$/.test(deletedId.trim())) {
+        throw fail('ACCOUNT_NOT_FOUND', '回收站条目标识无效。');
+      }
+      const cleanId = deletedId.trim();
+      state.deletedAccounts = (state.deletedAccounts || []).filter(item => item?.deletedId !== cleanId);
+    }
+    const purgedCount = Math.max(0, before - state.deletedAccounts.length);
+    if (purgedCount > 0) saveVault();
+    return Object.freeze({ purgedCount, ...recycleList({ appId }) });
   }
 
   function groupsList() {
@@ -5905,17 +6263,23 @@ export function createWorkbenchAccountManager({
     ensureLoaded();
     return Object.freeze({
       autoRefreshMinutes: state.autoRefreshMinutes || 0,
+      activeAppId: state.activeAppId || null,
       customDataDirs: Object.freeze({ ...(state.customDataDirs || {}) }),
       webContainerEngine: state.webContainerEngine === 'chrome_app' ? 'chrome_app' : 'electron',
       antigravityComposerCapsule: state.antigravityComposerCapsule === true,
+      codexComposerCapsule: state.codexComposerCapsule === true,
+      floatingQuotaCard: state.floatingQuotaCard === true,
     });
   }
 
-  function settingsUpdate({ autoRefreshMinutes, customDataDir = null, webContainerEngine, antigravityComposerCapsule } = {}) {
+  function settingsUpdate({ autoRefreshMinutes, activeAppId, customDataDir = null, webContainerEngine, antigravityComposerCapsule, codexComposerCapsule, floatingQuotaCard } = {}) {
     ensureLoaded();
     if (autoRefreshMinutes !== undefined) {
       const mins = Number(autoRefreshMinutes);
       state.autoRefreshMinutes = [0, 2, 5, 10, 15, 30, 60].includes(mins) ? mins : 0;
+    }
+    if (activeAppId !== undefined) {
+      state.activeAppId = activeAppId === null || activeAppId === '' ? null : assertAppId(activeAppId);
     }
     if (customDataDir && typeof customDataDir === 'object') {
       const normApp = assertAppId(customDataDir.appId);
@@ -5936,6 +6300,18 @@ export function createWorkbenchAccountManager({
         throw fail('ACCOUNT_ALIAS_INVALID', 'Antigravity 输入框胶囊开关参数无效。');
       }
       state.antigravityComposerCapsule = antigravityComposerCapsule;
+    }
+    if (codexComposerCapsule !== undefined) {
+      if (typeof codexComposerCapsule !== 'boolean') {
+        throw fail('ACCOUNT_ALIAS_INVALID', 'Codex 聊天底栏胶囊开关参数无效。');
+      }
+      state.codexComposerCapsule = codexComposerCapsule;
+    }
+    if (floatingQuotaCard !== undefined) {
+      if (typeof floatingQuotaCard !== 'boolean') {
+        throw fail('ACCOUNT_ALIAS_INVALID', '桌面悬浮额度卡片开关参数无效。');
+      }
+      state.floatingQuotaCard = floatingQuotaCard;
     }
     saveVault();
     return settingsGet();
@@ -6228,6 +6604,8 @@ export function createWorkbenchAccountManager({
     if (mode !== 'own_network' && !proxyUrl) return null;
 
     const isGeminiCli = normalizedApp === 'gemini-cli';
+    const allowDirect = effectiveDirectAllowed();
+    const exitGeo = effectiveExitGeo();
     const proxyAgent = (proxyUrl && fetchImpl === globalThis.fetch && typeof createProxyAgentImpl === 'function')
       ? createProxyAgentImpl(proxyUrl)
       : null;
@@ -6240,9 +6618,11 @@ export function createWorkbenchAccountManager({
           ...(record.extraMeta?.clientSecret ? { clientSecret: record.extraMeta.clientSecret } : {}),
           proxyUrl,
           proxyAgent,
+          allowDirect,
+          exitGeo,
           fetchImpl,
         })
-        : refreshAntigravityToken({ refreshToken: record.refreshToken, proxyUrl, proxyAgent, fetchImpl });
+        : refreshAntigravityToken({ refreshToken: record.refreshToken, proxyUrl, proxyAgent, allowDirect, exitGeo, fetchImpl });
 
       let accessToken = record.oauthToken;
       let tokenUpdated = false;
@@ -6261,7 +6641,7 @@ export function createWorkbenchAccountManager({
       }
       if (!accessToken) return null;
 
-      let probed = await probeAntigravityValidationUrl({ accessToken, proxyUrl, proxyAgent, fetchImpl, onAudit: audit }).catch(() => null);
+      let probed = await probeAntigravityValidationUrl({ accessToken, proxyUrl, proxyAgent, allowDirect, exitGeo, fetchImpl, onAudit: audit }).catch(() => null);
       if (probed?.loadStatus === 401 && record.refreshToken) {
         try {
           const refreshed = await doRefresh();
@@ -6271,7 +6651,7 @@ export function createWorkbenchAccountManager({
           record.idToken = refreshed.idToken || record.idToken;
           record.tokenExpiry = refreshed.expiry || record.tokenExpiry;
           tokenUpdated = true;
-          probed = await probeAntigravityValidationUrl({ accessToken, proxyUrl, proxyAgent, fetchImpl, onAudit: audit }).catch(() => null);
+          probed = await probeAntigravityValidationUrl({ accessToken, proxyUrl, proxyAgent, allowDirect, exitGeo, fetchImpl, onAudit: audit }).catch(() => null);
         } catch {}
       }
 
@@ -6552,9 +6932,13 @@ export function createWorkbenchAccountManager({
     resolveOAuthProfile,
     getLastQuotaRefreshAt,
     isQuotaRefreshInFlight,
+    getActiveAccountTarget,
     getAutoRefreshTarget,
     detectAll,
     remove,
+    recycleList,
+    recycleRestore,
+    recyclePurge,
     groupsList,
     groupsSave,
     groupsRemove,

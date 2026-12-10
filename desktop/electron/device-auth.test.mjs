@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createDeviceAuthHost } from './device-auth.mjs';
+import { observeServerDateHeader, resetServerClockOffset } from './control-client.mjs';
 
 test('logout during a pending secure-store write cannot restore a late session', async () => {
   const saved = store(); let release, entered;
@@ -658,5 +659,149 @@ test('v1.33/v1.34 device auth propagates structured 401 DEVICE_REVOKED details a
     replacedByPlatform: 'android',
     replacedByDeviceName: 'Galaxy S25',
   });
+  host.close();
+});
+
+test('v1.51 §41.5 device auth forwards environmentMode to createTunnelAuthorization and sendTunnelHeartbeat', async () => {
+  const saved = store();
+  const authCalls = [];
+  const hbCalls = [];
+  const host = createDeviceAuthHost({
+    platform: 'windows',
+    appVersion: '0.2.6',
+    store: saved,
+    startLoopback: async () => loopback(),
+    openExternal: async () => true,
+    createClient: options => {
+      const base = clientFactory([])(options);
+      return {
+        ...base,
+        async createTunnelAuthorization(arg) {
+          authCalls.push(arg);
+          return { authorizationHandle: 'pah_' + 'C'.repeat(43), expiresAt: '2026-12-02T12:00:00.000Z' };
+        },
+        async heartbeat(payload) {
+          hbCalls.push(payload);
+          return null;
+        },
+      };
+    },
+  });
+
+  await host.login();
+  await host.productionConfig({ getConfig: async input => ({ ok: true, handle: input.authorizationHandle }) }, { environmentMode: 'safe_tunnel' });
+  await host.productionConfig({ getConfig: async input => ({ ok: true, handle: input.authorizationHandle }) });
+
+  assert.equal(authCalls.length, 2);
+  assert.deepEqual(authCalls[0], { environmentMode: 'safe_tunnel' });
+  assert.equal(authCalls[1], undefined);
+
+  await host.sendTunnelHeartbeat({ configRevision: 'cfg-rev-1', localProxyState: 'running', environmentMode: 'own_network' });
+  await host.sendTunnelHeartbeat({ configRevision: 'cfg-rev-1', localProxyState: 'stopped', environmentMode: 'safe_tunnel' });
+  await host.sendTunnelHeartbeat({ configRevision: null, localProxyState: 'running' });
+
+  assert.equal(hbCalls[0].environmentMode, 'own_network');
+  assert.equal(hbCalls[1].environmentMode, 'safe_tunnel');
+  assert.equal('environmentMode' in hbCalls[2], false);
+  host.close();
+});
+
+test('Track A A1: device-auth wires onClockSkew to sanitized clock_skew_detected audit', async () => {
+  resetServerClockOffset();
+  try {
+    const saved = store();
+    const audits = [];
+    const baseClient = clientFactory([]);
+    const host = createDeviceAuthHost({
+      platform: 'windows',
+      appVersion: '0.2.6',
+      store: saved,
+      startLoopback: async () => loopback(),
+      openExternal: async () => true,
+      onAudit: (event, details) => audits.push({ event, details }),
+      createClient: options => {
+        const inner = baseClient(options);
+        return {
+          ...inner,
+          async getMe() {
+            const t0 = Date.parse('2026-12-02T12:00:00.000Z');
+            observeServerDateHeader(new Date(t0 + 45_000).toUTCString(), {
+              t0,
+              t1: t0,
+              onClockSkew: options.onClockSkew,
+            });
+            return inner.getMe();
+          },
+        };
+      },
+    });
+    await host.login();
+    await host.read('me');
+    const skewAudit = audits.find(a => a.event === 'clock_skew_detected');
+    assert.ok(skewAudit, 'clock_skew_detected audit must be emitted');
+    assert.equal(skewAudit.details.clock_skew_ms, 45_000);
+    host.close();
+  } finally {
+    resetServerClockOffset();
+  }
+});
+
+test('productionConfig performs single-shot reauthorizeOnce on 401 CONFIG_AUTHORIZATION_INVALID without reusing handle or looping', async () => {
+  const saved = store();
+  const audits = [];
+  let handleSeq = 0;
+  const baseFactory = clientFactory([]);
+  const host = createDeviceAuthHost({
+    platform: 'windows',
+    appVersion: '0.2.6',
+    store: saved,
+    startLoopback: async () => loopback(),
+    openExternal: async () => true,
+    onAudit: (event, details) => audits.push({ event, details }),
+    createClient: options => {
+      const inner = baseFactory(options);
+      return {
+        ...inner,
+        createTunnelAuthorization: async () => {
+          handleSeq += 1;
+          return { authorizationHandle: `handle-${handleSeq}`, expiresAt: new Date(Date.now() + 300_000).toISOString() };
+        },
+      };
+    },
+  });
+  await host.login();
+
+  const handlesSeen = [];
+  const cfgOk = await host.productionConfig({
+    getConfig: async ({ authorizationHandle }) => {
+      handlesSeen.push(authorizationHandle);
+      if (handlesSeen.length === 1) {
+        const err = new Error('stale handle');
+        err.status = 401;
+        err.code = 'CONFIG_AUTHORIZATION_INVALID';
+        throw err;
+      }
+      return { data_source: 'production', config: { ok: true }, expiresAt: new Date(Date.now() + 600_000).toISOString() };
+    },
+  });
+  assert.deepEqual(handlesSeen, ['handle-1', 'handle-2']);
+  assert.equal(cfgOk.config.ok, true);
+  assert.equal(audits.filter(a => a.event === 'tunnel_authorization_reauthorized').length, 1);
+
+  // If the second attempt also fails with 401 CONFIG_AUTHORIZATION_INVALID, it MUST fail without looping
+  const persistentHandles = [];
+  await assert.rejects(
+    host.productionConfig({
+      getConfig: async ({ authorizationHandle }) => {
+        persistentHandles.push(authorizationHandle);
+        const err = new Error('always invalid');
+        err.status = 401;
+        err.code = 'CONFIG_AUTHORIZATION_INVALID';
+        throw err;
+      },
+    }),
+    err => err?.code === 'CONFIG_AUTHORIZATION_INVALID',
+  );
+  assert.deepEqual(persistentHandles, ['handle-3', 'handle-4'], 'must attempt at most 2 getConfig calls (initial + single reauthorizeOnce)');
   host.close();
 });

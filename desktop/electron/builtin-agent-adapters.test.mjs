@@ -33,8 +33,8 @@ test('workbench adapters cover retained platforms and exclude dropped IDEs', () 
       assert.equal(plan.appId, id);
       assert.doesNotMatch(JSON.stringify(plan), /token|password|secret|credentialRef/i);
       if (adapter.template.adapter === 'electron-launch') {
-        assert.ok(adapter.template.launch.argv.includes('--proxy-bypass-list=localhost;127.0.0.1;[::1];<local>'));
-        assert.equal(adapter.template.launch.argv.some(arg => arg.includes('<-loopback>')), false);
+        assert.ok(adapter.template.launch.argv.includes('--proxy-bypass-list=localhost;127.0.0.1;[::1]'));
+        assert.equal(adapter.template.launch.argv.some(arg => arg.includes('<local>') || arg.includes('<-loopback>')), false);
       }
       if (id === 'antigravity-cli') {
         assert.equal(adapter.template.adapter, 'env-launch');

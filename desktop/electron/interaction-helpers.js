@@ -79,6 +79,15 @@
     android: 'Android',
   });
 
+  const SUBSCRIPTION_REASONS = Object.freeze([
+    'unsubscribed',
+    'subscription_expired',
+    'account_suspended',
+  ]);
+  const SUBSCRIPTION_REASON_SET = new Set(SUBSCRIPTION_REASONS);
+  const EXPIRY_TIERS = Object.freeze(['24h', '3d', '7d']);
+  const SUBSCRIPTION_PROMPT_STORAGE_PREFIX = 'dingtu:sub-prompt:v1:';
+
   const SEMVER_RE = /^v?([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
 
   function parseSemver(raw) {
@@ -126,7 +135,7 @@
     return 0;
   }
 
-  function evaluateReleaseStatus({ currentVersion = '0.2.5', platform = 'windows', siteConfig = null } = {}) {
+  function evaluateReleaseStatus({ currentVersion = '0.2.6', platform = 'windows', siteConfig = null } = {}) {
     const releases = siteConfig?.releases || null;
     const minimumVersion = typeof releases?.minimumVersion === 'string' && releases.minimumVersion.trim()
       ? releases.minimumVersion.trim()
@@ -168,6 +177,57 @@
   }
 
   function describeDeviceRevocation({ code = null, details = null, message = '' } = {}) {
+    const subscriptionReason = typeof details?.subscriptionReason === 'string' && SUBSCRIPTION_REASON_SET.has(details.subscriptionReason)
+      ? details.subscriptionReason
+      : null;
+    if (subscriptionReason === 'unsubscribed') {
+      return {
+        reason: 'unsubscribed',
+        tone: 'warning',
+        title: '账号已注册，尚未开通套餐',
+        summary: '仅注册账号无法连接代理；开通套餐后方可使用定途沙箱隔离环境并分配独立出口 IP。',
+        hint: '前往官网开通套餐后，返回桌面端点击「已完成付款 · 立即刷新」即可自动同步权益与连接。',
+        ctaLabel: '立即开通套餐（配独立 IP + 沙箱隔离）',
+        ctaAction: 'open_renew',
+        secondaryLabel: '已完成付款 · 立即刷新',
+        secondaryAction: 'refresh_auth',
+        revokedAt: null,
+        replacedByPlatform: null,
+        replacedByDeviceName: null,
+      };
+    }
+    if (subscriptionReason === 'subscription_expired') {
+      return {
+        reason: 'subscription_expired',
+        tone: 'critical',
+        title: '当前订阅套餐已到期',
+        summary: '您的定途订阅权益已过有效期，服务端已停止签发隧道连接授权。',
+        hint: '续费恢复套餐后，点击刷新状态即可恢复原绑定或分配独立出口。',
+        ctaLabel: '立即续费恢复套餐',
+        ctaAction: 'open_renew',
+        secondaryLabel: '已完成付款 · 立即刷新',
+        secondaryAction: 'refresh_auth',
+        revokedAt: null,
+        replacedByPlatform: null,
+        replacedByDeviceName: null,
+      };
+    }
+    if (subscriptionReason === 'account_suspended') {
+      return {
+        reason: 'account_suspended',
+        tone: 'critical',
+        title: '账号已停用或授权受限',
+        summary: '当前账号已被停用或风控限制，禁止建立隧道连接。',
+        hint: '请前往官网用户中心查看状态或联系定途运营支持确认原因，无需重复自助购买。',
+        ctaLabel: '前往官网用户中心',
+        ctaAction: 'open_console',
+        secondaryLabel: '重新登录其他账号',
+        secondaryAction: 'relogin',
+        revokedAt: null,
+        replacedByPlatform: null,
+        replacedByDeviceName: null,
+      };
+    }
     const reason = typeof details?.revokeReason === 'string' ? details.revokeReason : null;
     const effectiveReason = reason
       || (code === 'SUBSCRIPTION_DISABLED' ? 'SUBSCRIPTION_DISABLED'
@@ -365,7 +425,185 @@
     return null;
   }
 
-  function deriveQuotaExpiryBanner({ notifications = [], entitlement = null, overview = null, nowMs = Date.now() } = {}) {
+  function extractTrafficMetrics({ entitlement = null, overview = null } = {}) {
+    const ent = entitlement?.entitlement || null;
+    const traffic = overview?.traffic || null;
+    const limitBytes = Number.isFinite(ent?.effectiveTrafficQuotaBytes)
+      ? ent.effectiveTrafficQuotaBytes
+      : (Number.isFinite(ent?.trafficQuotaBytes) ? ent.trafficQuotaBytes : (Number.isFinite(traffic?.limitBytes) ? traffic.limitBytes : null));
+    const usedBytes = Number.isFinite(ent?.usedTrafficBytes)
+      ? ent.usedTrafficBytes
+      : (Number.isFinite(traffic?.usedBytes) ? traffic.usedBytes : null);
+    const remainingBytes = Number.isFinite(ent?.remainingTrafficBytes)
+      ? ent.remainingTrafficBytes
+      : (Number.isFinite(traffic?.remainingBytes) ? traffic.remainingBytes : (limitBytes !== null && usedBytes !== null ? Math.max(0, limitBytes - usedBytes) : null));
+    const resetAtRaw = ent?.trafficResetAt || traffic?.resetAt || null;
+    const resetAt = typeof resetAtRaw === 'string' && Number.isFinite(Date.parse(resetAtRaw))
+      ? new Date(resetAtRaw).toISOString()
+      : null;
+    return { limitBytes, usedBytes, remainingBytes, resetAt };
+  }
+
+  function classifySubscriptionState({ overview = null, entitlement = null, user = null, authError = null, nowMs = Date.now() } = {}) {
+    const customerId = overview?.customer?.id || entitlement?.customer?.id || user?.id || null;
+    const role = overview?.customer?.role || entitlement?.customer?.memberRole || user?.memberRole || null;
+    const ent = entitlement?.entitlement || null;
+    const { limitBytes, usedBytes, remainingBytes, resetAt } = extractTrafficMetrics({ entitlement, overview });
+
+    const rawExpires = authError?.details?.expiresAt ?? ent?.expiresAt ?? overview?.subscription?.expiresAt ?? null;
+    const expiresMs = typeof rawExpires === 'string' && rawExpires ? Date.parse(rawExpires) : NaN;
+    const expiresAt = Number.isFinite(expiresMs) ? new Date(expiresMs).toISOString() : null;
+
+    const remainingRatio = (limitBytes !== null && limitBytes > 0 && remainingBytes !== null)
+      ? Math.max(0, Math.min(1, remainingBytes / limitBytes))
+      : null;
+    let trafficExhausted = limitBytes !== null && limitBytes > 0 && remainingBytes !== null && remainingBytes <= 0;
+    let trafficLow = remainingRatio !== null && remainingRatio <= 0.10;
+
+    let state = 'unknown';
+    let expiryTier = null;
+    let remainingMs = null;
+
+    if (authError && typeof authError === 'object') {
+      const reason = typeof authError.details?.subscriptionReason === 'string' && SUBSCRIPTION_REASON_SET.has(authError.details.subscriptionReason)
+        ? authError.details.subscriptionReason
+        : null;
+      if (reason) {
+        state = reason;
+      } else if (authError.code === 'TRAFFIC_QUOTA_EXHAUSTED') {
+        state = 'active';
+        trafficLow = true;
+        trafficExhausted = true;
+      } else if (authError.code === 'SUBSCRIPTION_DISABLED') {
+        state = 'subscription_expired';
+      } else if (authError.code === 'DEVICE_LIMIT_NOT_CONFIGURED') {
+        state = 'unsubscribed';
+      } else if (authError.code === 'ACCOUNT_DISABLED') {
+        state = 'account_suspended';
+      }
+    }
+
+    if (state === 'unknown' && (overview || entitlement)) {
+      const subStatus = overview?.subscription?.status || null;
+      const primaryQuota = overview?.subscription?.primaryIpQuota;
+      const hasNoQuota = (primaryQuota == null || primaryQuota <= 0) && (limitBytes == null || limitBytes <= 0);
+      if (subStatus === 'stale' || (Number.isFinite(expiresMs) && expiresMs <= nowMs)) {
+        state = 'subscription_expired';
+      } else if (role !== 'member' && overview && (subStatus === 'unknown' || (subStatus === 'known' && expiresAt === null && hasNoQuota))) {
+        state = 'unsubscribed';
+      } else if (Number.isFinite(expiresMs) && expiresMs > nowMs) {
+        state = 'active';
+        remainingMs = expiresMs - nowMs;
+        if (remainingMs <= 86_400_000) expiryTier = '24h';
+        else if (remainingMs <= 3 * 86_400_000) expiryTier = '3d';
+        else if (remainingMs <= 7 * 86_400_000) expiryTier = '7d';
+      }
+    }
+
+    if (state === 'active' && remainingMs === null && Number.isFinite(expiresMs) && expiresMs > nowMs) {
+      remainingMs = expiresMs - nowMs;
+      if (remainingMs <= 86_400_000) expiryTier = '24h';
+      else if (remainingMs <= 3 * 86_400_000) expiryTier = '3d';
+      else if (remainingMs <= 7 * 86_400_000) expiryTier = '7d';
+    }
+
+    return {
+      state,
+      expiryTier,
+      expiresAt,
+      remainingMs,
+      trafficLow,
+      trafficExhausted,
+      remainingRatio,
+      remainingBytes,
+      limitBytes,
+      usedBytes,
+      resetAt,
+      customerId,
+      role,
+    };
+  }
+
+  function decideSubscriptionPrompt({ classified, storage = null, trigger = 'overview', sessionShownKeys = null } = {}) {
+    if (!classified || typeof classified !== 'object') {
+      return { shouldPrompt: false, mode: null, tier: null, dedupKey: null, persist: false };
+    }
+    const cust = classified.customerId || 'anonymous';
+
+    if (trigger === 'interception') {
+      if (classified.state === 'account_suspended' || classified.state === 'unsubscribed' || classified.state === 'subscription_expired') {
+        return { shouldPrompt: true, mode: classified.state, tier: null, dedupKey: null, persist: false };
+      }
+      if (classified.trafficExhausted || classified.trafficLow) {
+        return { shouldPrompt: true, mode: 'traffic_low', tier: null, dedupKey: null, persist: false };
+      }
+      return { shouldPrompt: false, mode: null, tier: null, dedupKey: null, persist: false };
+    }
+
+    if (classified.state === 'account_suspended' || classified.state === 'unsubscribed' || classified.state === 'subscription_expired') {
+      const sessionKey = `session:${cust}:${classified.state}:${classified.expiresAt || 'none'}`;
+      if (sessionShownKeys instanceof Set && sessionShownKeys.has(sessionKey)) {
+        return { shouldPrompt: false, mode: null, tier: null, dedupKey: sessionKey, persist: false };
+      }
+      return { shouldPrompt: true, mode: classified.state, tier: null, dedupKey: sessionKey, persist: false };
+    }
+
+    if (classified.state === 'active' && classified.expiryTier && classified.expiresAt) {
+      const dedupKey = `${cust}:${classified.expiresAt}:${classified.expiryTier}`;
+      let seen = false;
+      try {
+        seen = storage?.getItem?.(SUBSCRIPTION_PROMPT_STORAGE_PREFIX + dedupKey) === '1';
+      } catch {}
+      if (!seen) {
+        return {
+          shouldPrompt: true,
+          mode: `expiring_${classified.expiryTier}`,
+          tier: classified.expiryTier,
+          dedupKey,
+          persist: true,
+        };
+      }
+    }
+
+    if (classified.trafficLow) {
+      const cycleKey = classified.resetAt || classified.expiresAt || 'current';
+      const dedupKey = `${cust}:${cycleKey}:traffic_low`;
+      let seen = false;
+      try {
+        seen = storage?.getItem?.(SUBSCRIPTION_PROMPT_STORAGE_PREFIX + dedupKey) === '1';
+      } catch {}
+      if (!seen) {
+        return {
+          shouldPrompt: true,
+          mode: 'traffic_low',
+          tier: null,
+          dedupKey,
+          persist: true,
+        };
+      }
+    }
+
+    return { shouldPrompt: false, mode: null, tier: null, dedupKey: null, persist: false };
+  }
+
+  function markSubscriptionPromptShown({ decision, storage = null, sessionShownKeys = null } = {}) {
+    if (!decision || !decision.dedupKey) return false;
+    if (decision.persist) {
+      try {
+        storage?.setItem?.(SUBSCRIPTION_PROMPT_STORAGE_PREFIX + decision.dedupKey, '1');
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    if (sessionShownKeys instanceof Set) {
+      sessionShownKeys.add(decision.dedupKey);
+      return true;
+    }
+    return false;
+  }
+
+  function deriveQuotaExpiryBanner({ notifications = [], entitlement = null, overview = null, user = null, nowMs = Date.now() } = {}) {
     const unreadQuotaNotif = (Array.isArray(notifications) ? notifications : []).find(
       item => item && !item.read && item.category === 'quota_expiry',
     );
@@ -386,21 +624,29 @@
       };
     }
 
+    const classified = classifySubscriptionState({ overview, entitlement, user, nowMs });
+    if (classified.state === 'unsubscribed') {
+      return {
+        id: 'quota_expiry',
+        source: 'entitlement',
+        notificationId: null,
+        tone: 'warning',
+        title: '当前账号尚未开通套餐',
+        body: '仅完成账号注册无法连接代理；开通套餐后立即分配独立出口 IP 与沙箱隔离环境。',
+        ctaLabel: '立即开通套餐',
+        ctaAction: 'open_renew',
+        portalTarget: 'renew',
+        secondaryLabel: '刷新状态',
+        secondaryAction: 'refresh_overview',
+      };
+    }
+
+    const { limitBytes, usedBytes, remainingBytes } = extractTrafficMetrics({ entitlement, overview });
     const ent = entitlement?.entitlement || null;
-    const traffic = overview?.traffic || null;
-    const limitBytes = Number.isFinite(ent?.effectiveTrafficQuotaBytes)
-      ? ent.effectiveTrafficQuotaBytes
-      : (Number.isFinite(ent?.trafficQuotaBytes) ? ent.trafficQuotaBytes : (Number.isFinite(traffic?.limitBytes) ? traffic.limitBytes : null));
-    const usedBytes = Number.isFinite(ent?.usedTrafficBytes)
-      ? ent.usedTrafficBytes
-      : (Number.isFinite(traffic?.usedBytes) ? traffic.usedBytes : null);
-    const remainingBytes = Number.isFinite(ent?.remainingTrafficBytes)
-      ? ent.remainingTrafficBytes
-      : (Number.isFinite(traffic?.remainingBytes) ? traffic.remainingBytes : (limitBytes !== null && usedBytes !== null ? Math.max(0, limitBytes - usedBytes) : null));
     const expiresRaw = ent?.expiresAt || overview?.subscription?.expiresAt || null;
     const expiresMs = expiresRaw ? Date.parse(expiresRaw) : NaN;
 
-    if (Number.isFinite(expiresMs) && expiresMs <= nowMs) {
+    if (classified.state === 'subscription_expired' || (Number.isFinite(expiresMs) && expiresMs <= nowMs)) {
       return {
         id: 'quota_expiry',
         source: 'entitlement',
@@ -410,10 +656,14 @@
         body: '当前套餐已超过有效期，新建连接将受限；续费后立即自动恢复专属出口。',
         ctaLabel: '立即续费套餐',
         ctaAction: 'open_recharge',
+        portalTarget: 'renew',
+        secondaryLabel: '刷新状态',
+        secondaryAction: 'refresh_overview',
       };
     }
     if (limitBytes !== null && limitBytes > 0 && remainingBytes !== null) {
       const usedRatio = (limitBytes - remainingBytes) / limitBytes;
+      const remainingRatio = remainingBytes / limitBytes;
       if (remainingBytes <= 0 || usedRatio >= 1) {
         return {
           id: 'quota_expiry',
@@ -424,18 +674,21 @@
           body: '当前周期流量已全部使用完毕，请购买流量加量包或续费套餐以恢复连接。',
           ctaLabel: '购买加量包 / 续费',
           ctaAction: 'open_recharge',
+          portalTarget: 'topup',
         };
       }
-      if (usedRatio >= 0.95) {
+      if (remainingRatio <= 0.10 || usedRatio >= 0.90) {
+        const pctUsed = Math.min(99, Math.round(usedRatio * 100));
         return {
           id: 'quota_expiry',
           source: 'entitlement',
           notificationId: null,
           tone: 'critical',
-          title: `本周期流量使用已达 ${Math.round(usedRatio * 100)}%（即将耗尽）`,
-          body: '剩余流量不足 5%，建议立即购买流量加量包，避免工作中途连接受限。',
-          ctaLabel: '立即加量 / 续费',
+          title: `本周期流量使用已达 ${pctUsed}%（余量不足 10%）`,
+          body: '剩余流量不足 10%，建议立即增购流量加量包或升级套餐，避免工作中途连接受限。',
+          ctaLabel: '立即增购流量',
           ctaAction: 'open_recharge',
+          portalTarget: 'topup',
         };
       }
       if (usedRatio >= 0.8) {
@@ -448,6 +701,7 @@
           body: '流量余量已低于 20%，可提前前往官网续费或增购流量加量包。',
           ctaLabel: '前往续费 / 加量包',
           ctaAction: 'open_recharge',
+          portalTarget: 'topup',
         };
       }
     }
@@ -463,6 +717,7 @@
           body: '请尽快续费以保持您的专属固定出口 IP 与工作台稳定在线。',
           ctaLabel: '立即续费套餐',
           ctaAction: 'open_recharge',
+          portalTarget: 'renew',
         };
       }
       if (daysLeft <= 3) {
@@ -475,6 +730,7 @@
           body: '提前续费可无缝延续当前专属出口绑定与周期权益。',
           ctaLabel: '前往续费',
           ctaAction: 'open_recharge',
+          portalTarget: 'renew',
         };
       }
       if (daysLeft <= 7) {
@@ -487,6 +743,7 @@
           body: '建议提前续费以保留专属出口 IP 绑定，避免到期中断。',
           ctaLabel: '查看续费方案',
           ctaAction: 'open_recharge',
+          portalTarget: 'renew',
         };
       }
     }
@@ -501,7 +758,7 @@
     bindingChangeNotice = null,
     entitlement = null,
     overview = null,
-    currentVersion = '0.2.5',
+    currentVersion = '0.2.6',
     platform = 'windows',
     nowMs = Date.now(),
   } = {}) {
@@ -607,6 +864,9 @@
     NOTIFICATION_PREF_FIELDS,
     LOCKED_CATEGORY_META,
     PLATFORM_LABELS,
+    SUBSCRIPTION_REASONS,
+    EXPIRY_TIERS,
+    SUBSCRIPTION_PROMPT_STORAGE_PREFIX,
     parseSemver,
     compareSemver,
     evaluateReleaseStatus,
@@ -614,6 +874,9 @@
     describeDeviceRevocation,
     filterNotificationsByTab,
     resolveNotificationAction,
+    classifySubscriptionState,
+    decideSubscriptionPrompt,
+    markSubscriptionPromptShown,
     deriveQuotaExpiryBanner,
     evaluatePriorityBanners,
     validateTicketClosePayload,

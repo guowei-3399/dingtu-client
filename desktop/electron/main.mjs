@@ -4,7 +4,7 @@ import path from 'node:path';
 import { existsSync, openSync, writeFileSync, readFileSync, closeSync, unlinkSync, mkdirSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { buildPreloadArguments, resolvePortalUrl, resolveSingBoxBinary } from './runtime-contract.mjs';
-import { createControlClient, sanitizeRevokeDetails } from './control-client.mjs';
+import { createControlClient, getServerAlignedNow, sanitizeRevokeDetails } from './control-client.mjs';
 import { loadProductionTrust } from './production-trust.mjs';
 import { createProductionTunnelClient } from './production-tunnel.mjs';
 import { createProductionProxyController } from './production-proxy.mjs';
@@ -24,7 +24,7 @@ import { createHostNetworkTopologyDetector } from './host-network-topology.mjs';
 import { createEnvironmentModeController, isTunnelEnvironmentMode } from './environment-mode.mjs';
 import { createRelayDirectoryCache } from './relay-directory.mjs';
 import { createConcurrencyPolicy } from './concurrency-policy.mjs';
-import { createWorkbenchAccountManager } from './workbench-accounts.mjs';
+import { computeJitteredRefreshIntervalMs, createWorkbenchAccountManager } from './workbench-accounts.mjs';
 import { createOAuthAccountFlowManager } from './oauth-account-flow.mjs';
 import { createInAppAuthBrowser } from './oauth-browser-window.mjs';
 import { createExternalOAuthBrowser } from './external-oauth-browser.mjs';
@@ -32,6 +32,15 @@ import { createLocalUsageScanner } from './local-usage-scanner.mjs';
 import { createWakeupScheduler } from './wakeup-scheduler.mjs';
 import { createTelemetrySyncer, classifyProcessErrorCode } from './telemetry-sync.mjs';
 import { projectClientRead } from './client-projection.mjs';
+import { createAppLaunchPathStore } from './app-launch-paths.mjs';
+import { listWorkbenchAgentAdapters } from './builtin-agent-adapters.mjs';
+import { runMsixLaunchHelperFromArgv, getDefaultMsixJobDir } from './msix-launch-helper.mjs';
+import { buildFloatingQuotaSnapshot, createFloatingQuotaCardController } from './floating-quota-card.mjs';
+
+const msixHelperResult = runMsixLaunchHelperFromArgv(process.argv);
+if (msixHelperResult.handled) {
+  app.exit(msixHelperResult.ok ? 0 : 1);
+}
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const portalUrl = resolvePortalUrl(process.env.NOYA_PORTAL_URL || (app.isPackaged ? 'https://dingtu.noyapi.cn/assistant/' : 'http://127.0.0.1:4174/assistant/'), { production: app.isPackaged || process.env.NODE_ENV === 'production' });
@@ -56,11 +65,14 @@ let accountScopeStore = null;
 let workbenchAccounts = null;
 let oauthFlowManager = null;
 let externalOAuthBrowser = null;
+let inAppAuthBrowser = null;
 let localUsageScanner = null;
 let wakeupScheduler = null;
 let telemetrySyncer = null;
 let hostNetworkTopology = null;
 let composerCapsule = null;
+let appLaunchPaths = null;
+let floatingQuotaCard = null;
 let autoRefreshWatchdogTimer = null;
 let authAudit;
 
@@ -68,7 +80,7 @@ const userDataDir = app.getPath('userData');
 const instanceLockPath = path.join(userDataDir, 'dingtu-instance.lock');
 let instanceLockFd = null;
 let activationServer = null;
-let singleInstanceLock = app.requestSingleInstanceLock();
+let singleInstanceLock = msixHelperResult.handled ? false : app.requestSingleInstanceLock();
 function focusMainWindow() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   if (mainWindow.isMinimized()) mainWindow.restore();
@@ -164,25 +176,33 @@ async function createWindow() {
     authAudit = createAuthAuditLogger({ directory: app.getPath('logs') });
     hostNetworkTopology = createHostNetworkTopologyDetector();
     relayDirectoryCache = createRelayDirectoryCache();
+    const closeAllManagedBrowsers = async () => {
+      try { await Promise.resolve(oauthFlowManager?.cancelAll?.({ reason: '网络环境已切换，已取消进行中的授权。' })); } catch {}
+      try { inAppAuthBrowser?.closeAll?.(); } catch {}
+      try { await Promise.resolve(isolatedBrowser?.closeAll?.()); } catch {}
+      try { await Promise.resolve(externalOAuthBrowser?.closeAll?.({ force: false })); } catch {}
+    };
+    const alignedNow = () => getServerAlignedNow();
     environmentController = createEnvironmentModeController({
       initialMode: 'safe_tunnel',
       stopTunnel: () => (proxyController?.stopAndWait ? proxyController.stopAndWait() : proxyController?.stop?.()),
-      closeBrowsers: () => isolatedBrowser?.closeAll(),
+      closeBrowsers: closeAllManagedBrowsers,
       onAudit: authAudit.write,
     });
     localProxy = createLocalProxySupervisor({
+      now: alignedNow,
       onStateChange: value => {
         try { proxyController?.notifyProxyStateChange?.(value); } catch {}
         try { telemetrySyncer?.notifyProxyStateChange?.(value); } catch {}
         if (value.state !== 'running' && isTunnelEnvironmentMode(environmentController?.getMode())) {
-          void isolatedBrowser?.closeAll();
+          void closeAllManagedBrowsers();
         }
       },
       onDataPlaneError: info => {
         try { proxyController?.notifyDataPlaneError?.(info); } catch {}
       },
     });
-    const inAppAuthBrowser = createInAppAuthBrowser({
+    inAppAuthBrowser = createInAppAuthBrowser({
       BrowserWindow,
       session,
       getParentWindow: () => mainWindow,
@@ -190,7 +210,7 @@ async function createWindow() {
       proxyReadyProvider: () => localProxy?.status?.().state === 'running',
       iconPath: path.join(here, 'assets/branding/dingtu-round-transparent.png'),
     });
-    authHost = createDeviceAuthHost({ platform: ({ win32: 'windows', darwin: 'macos', linux: 'linux' }[process.platform]), appVersion: app.getVersion(), deviceName: '定途桌面端', store,
+    authHost = createDeviceAuthHost({ platform: ({ win32: 'windows', darwin: 'macos', linux: 'linux' }[process.platform]), appVersion: app.getVersion(), deviceName: '定途桌面端', store, now: alignedNow,
       createClient: options => createControlClient({ baseUrl, production: app.isPackaged || process.env.NODE_ENV === 'production', ...options }),
       openExternal: async url => {
         const allowedLoopbackOrigins = [];
@@ -245,12 +265,17 @@ async function createWindow() {
     const runtimeConfig = path.join(app.getPath('userData'), 'noya-sing-box-runtime.json');
     proxyController = createProductionProxyController({
       auth: authHost, proxy: localProxy, binary: runtimeBinary, configPath: runtimeConfig,
+      serverNow: alignedNow,
       hasBinary: candidate => Boolean(candidate) && existsSync(candidate),
       probeNetworkTopology: opts => hostNetworkTopology.probe(opts),
+      extraProcessNamesProvider: () => {
+        const entries = appLaunchPaths?.list?.()?.entries;
+        return entries && typeof entries === 'object' ? Object.values(entries) : [];
+      },
       controlOrigin: baseUrl,
       productionOrigin: releaseTrust.origin,
       closeBrowsers: () => {
-        if (isTunnelEnvironmentMode(environmentController?.getMode())) return isolatedBrowser?.closeAll();
+        if (isTunnelEnvironmentMode(environmentController?.getMode())) return closeAllManagedBrowsers();
         return undefined;
       },
       onAudit: authAudit.write,
@@ -283,10 +308,26 @@ async function createWindow() {
       loadTransport() {
         const trustPath = path.join(here, 'assets/production-trust.json');
         const trust = loadProductionTrust(trustPath);
-        return createProductionTunnelClient({ origin: trust.origin, trustedKeys: trust.keys });
+        return createProductionTunnelClient({ origin: trust.origin, trustedKeys: trust.keys, now: alignedNow });
       },
     });
-    const launcher = createAppLauncher({ platform: process.platform });
+    const helperExe = process.platform === 'win32' && !app.isPackaged && process.env.PORTABLE_EXECUTABLE_FILE
+      ? process.env.PORTABLE_EXECUTABLE_FILE
+      : process.execPath;
+    appLaunchPaths = createAppLaunchPathStore({
+      filePath: path.join(app.getPath('userData'), 'app-launch-paths.json'),
+      platform: process.platform,
+      onChange: () => {
+        try { proxyController?.syncManagedProcesses?.(); } catch {}
+      },
+    });
+    const launcher = createAppLauncher({
+      platform: process.platform,
+      pathStore: appLaunchPaths,
+      helperExecPath: helperExe,
+      helperAppPath: app.isPackaged ? null : (app.getAppPath?.() || here),
+      msixJobDir: getDefaultMsixJobDir(),
+    });
     const processRestarter = createAppProcessRestarter({ platform: process.platform });
     agentHost = createAgentInstanceHost({
       platform: ({ win32: 'windows', darwin: 'macos', linux: 'linux' }[process.platform]),
@@ -350,7 +391,6 @@ async function createWindow() {
     externalOAuthBrowser = createExternalOAuthBrowser({
       environmentModeProvider: () => environmentController.getMode(),
       proxyReadyProvider: () => localProxy.status().state === 'running',
-      exitGeoProvider: () => environmentController.getExitGeo(),
       systemProxyConflictProvider: () => Boolean(hostNetworkTopology?.getCached?.()?.systemProxy?.detected),
       onAudit: authAudit.write,
       openExternalFallback: url => shell.openExternal(url),
@@ -368,13 +408,65 @@ async function createWindow() {
       verifyProfileRootDir,
       onAudit: authAudit.write,
     });
-    externalOAuthBrowser = createExternalOAuthBrowser({
-      environmentModeProvider: () => environmentController.getMode(),
-      proxyReadyProvider: () => localProxy.status().state === 'running',
-      openExternalFallback: url => shell.openExternal(url),
-    });
+    const buildCodexCapsuleSnapshot = () => {
+      try {
+        const listed = workbenchAccounts?.list?.('codex');
+        const accts = Array.isArray(listed?.accounts) ? listed.accounts : [];
+        const active = accts.find(a => a.isActive) || accts[0] || null;
+        if (!active) return null;
+        const qs = Array.isArray(active.quotas) ? active.quotas : [];
+        const q5h = qs.find(q => /5h/i.test(String(q.id || '')) || /5h/i.test(String(q.label || ''))) || qs[0] || null;
+        const qWk = qs.find(q => /week|7d|周/i.test(String(q.id || '')) || /week|7d|周/i.test(String(q.label || ''))) || qs[1] || null;
+        return {
+          label: active.email || active.label || active.id,
+          plan: active.plan || null,
+          pct5h: q5h?.remainingPct ?? null,
+          reset5h: q5h?.resetAt || null,
+          pctWeekly: qWk?.remainingPct ?? null,
+          resetWeekly: qWk?.resetAt || null,
+          updatedAt: active.lastCheckedAt || active.updatedAt || null,
+        };
+      } catch {
+        return null;
+      }
+    };
     composerCapsule = createAntigravityComposerCapsuleController({
       isEnabledProvider: () => Boolean(workbenchAccounts?.settingsGet?.()?.antigravityComposerCapsule),
+      isAppEnabledProvider: appId => {
+        const st = workbenchAccounts?.settingsGet?.();
+        if (appId === 'antigravity') return Boolean(st?.antigravityComposerCapsule);
+        if (appId === 'codex-desktop') return Boolean(st?.codexComposerCapsule);
+        return false;
+      },
+      codexQuotaProvider: buildCodexCapsuleSnapshot,
+      onAudit: authAudit.write,
+    });
+    floatingQuotaCard = createFloatingQuotaCardController({
+      BrowserWindow,
+      ipcMain,
+      htmlPath: path.join(here, 'floating-card.html'),
+      preloadPath: path.join(here, 'floating-card-preload.cjs'),
+      getSnapshot: () => buildFloatingQuotaSnapshot(workbenchAccounts?.list?.() || null),
+      onRefresh: async () => {
+        if (authHost?.snapshot?.().status !== 'authenticated' || !workbenchAccounts?.refreshQuota) return;
+        const target = workbenchAccounts.getAutoRefreshTarget?.();
+        if (!target?.appId || !target?.accountId) return;
+        await workbenchAccounts.refreshQuota({ appId: target.appId, accountId: target.accountId }).catch(() => null);
+        if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
+          mainWindow.webContents.send('noya:accounts-updated', { appId: target.appId, accountId: target.accountId });
+        }
+      },
+      onFocusMain: () => focusMainWindow(),
+      onClosed: () => {
+        try {
+          if (workbenchAccounts?.settingsGet?.()?.floatingQuotaCard) {
+            workbenchAccounts.settingsUpdate({ floatingQuotaCard: false });
+            if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
+              mainWindow.webContents.send('noya:accounts-updated', { appId: '', accountId: '' });
+            }
+          }
+        } catch {}
+      },
       onAudit: authAudit.write,
     });
     oauthFlowManager = createOAuthAccountFlowManager({
@@ -400,44 +492,72 @@ async function createWindow() {
       clearInterval(autoRefreshWatchdogTimer);
       autoRefreshWatchdogTimer = null;
     }
+    let autoRefreshNextDueAt = 0;
+    let autoRefreshLastMins = 0;
     autoRefreshWatchdogTimer = setInterval(async () => {
       try {
         if (!workbenchAccounts || !authHost) return;
         if (authHost.snapshot?.().status !== 'authenticated') return;
         const settings = workbenchAccounts.settingsGet?.();
         const mins = Number(settings?.autoRefreshMinutes) || 0;
-        if (mins <= 0) return;
+        if (mins <= 0) {
+          autoRefreshNextDueAt = 0;
+          autoRefreshLastMins = 0;
+          return;
+        }
         const mode = environmentController?.getMode?.() === 'own_network' ? 'own_network' : 'safe_tunnel';
         const safeReady = mode === 'own_network' || localProxy?.status?.().state === 'running';
         if (!safeReady) return;
         if (workbenchAccounts.isQuotaRefreshInFlight?.()) return;
-        const intervalMs = mins * 60_000;
-        const winRef = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
-        const isBackground = !winRef || winRef.isMinimized?.() || !winRef.isVisible?.() || !winRef.isFocused?.();
-        const dueThresholdMs = isBackground ? intervalMs : (intervalMs + 15_000);
-        const lastAt = Number(workbenchAccounts.getLastQuotaRefreshAt?.()) || 0;
-        if (lastAt > 0 && (Date.now() - lastAt) < dueThresholdMs) return;
+        const nowMs = Date.now();
+        if (autoRefreshLastMins !== mins || autoRefreshNextDueAt <= 0) {
+          autoRefreshLastMins = mins;
+          const lastAt = Number(workbenchAccounts.getLastQuotaRefreshAt?.()) || 0;
+          const anchor = lastAt > 0 ? lastAt : nowMs;
+          autoRefreshNextDueAt = anchor + computeJitteredRefreshIntervalMs(mins);
+        }
+        if (nowMs < autoRefreshNextDueAt) return;
         const target = workbenchAccounts.getAutoRefreshTarget?.();
-        if (!target?.appId || !target?.accountId) return;
-        await workbenchAccounts.refreshQuota({ appId: target.appId, accountId: target.accountId });
-        if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
-          mainWindow.webContents.send('noya:accounts-updated', { appId: target.appId, accountId: target.accountId });
+        if (!target?.appId || !target?.accountId) {
+          autoRefreshNextDueAt = nowMs + computeJitteredRefreshIntervalMs(mins);
+          return;
+        }
+        try {
+          await workbenchAccounts.refreshQuota({ appId: target.appId, accountId: target.accountId });
+          try { floatingQuotaCard?.pushUpdate?.(); } catch {}
+          if (target.appId === 'codex' || target.appId === 'codex-desktop') {
+            try { void composerCapsule?.pushQuotaSnapshot?.('codex-desktop'); } catch {}
+          }
+          if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
+            mainWindow.webContents.send('noya:accounts-updated', { appId: target.appId, accountId: target.accountId });
+          }
+        } finally {
+          autoRefreshNextDueAt = Date.now() + computeJitteredRefreshIntervalMs(mins);
         }
       } catch {}
-    }, 30_000);
+    }, 15_000);
     autoRefreshWatchdogTimer.unref?.();
     localUsageScanner = createLocalUsageScanner();
     wakeupScheduler = createWakeupScheduler({
       filePath: path.join(app.getPath('userData'), 'dingtu-wakeup-tasks-v1.bin'),
       safeStorage,
       onRunTask: async task => {
+        if (task.accountId) {
+          await workbenchAccounts.refreshQuota({
+            appId: task.appId,
+            accountId: task.accountId,
+          });
+          return { ok: true, message: `${task.appId} 已刷新指定账号配额` };
+        }
+        const activeTarget = workbenchAccounts.getActiveAccountTarget?.(task.appId);
+        if (!activeTarget?.accountId) {
+          return { ok: true, message: `${task.appId} 当前无可刷新活跃账号` };
+        }
         await workbenchAccounts.refreshQuota({
-          appId: task.appId,
-          ...(task.accountId ? { accountId: task.accountId } : {}),
+          appId: activeTarget.appId,
+          accountId: activeTarget.accountId,
         });
-        const list = await workbenchAccounts.list(task.appId);
-        const total = Array.isArray(list?.accounts) ? list.accounts.length : 0;
-        return { ok: true, message: `${task.appId} 已刷新 ${total} 个账号配额` };
+        return { ok: true, message: `${task.appId} 已刷新当前活跃账号配额` };
       },
     });
     wakeupScheduler.start(60_000);
@@ -465,6 +585,19 @@ async function createWindow() {
       });
       return res.canceled || !res.filePaths?.[0] ? null : res.filePaths[0];
     };
+    const pickExecutable = async ({ appId } = {}) => {
+      const filters = process.platform === 'win32'
+        ? [{ name: '可执行文件', extensions: ['exe', 'cmd', 'bat', 'com'] }]
+        : process.platform === 'darwin'
+          ? [{ name: '应用程序或可执行文件', extensions: ['app', ''] }]
+          : undefined;
+      const res = await dialog.showOpenDialog(mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined, {
+        title: `选择 ${appId || '应用'} 可执行文件`,
+        properties: ['openFile'],
+        ...(filters ? { filters } : {}),
+      });
+      return res.canceled || !res.filePaths?.[0] ? null : res.filePaths[0];
+    };
     // Accept the packaged local renderer and the configured assistant origin.
     unregisterDesktopIpc = registerDesktopIpc({
       ipcMain, getWindow: () => mainWindow, portalUrl: [localPortalUrl, portalUrl],
@@ -477,6 +610,9 @@ async function createWindow() {
       usageScanner: localUsageScanner,
       wakeup: wakeupScheduler,
       pickDirectory,
+      pickExecutable,
+      launchPaths: appLaunchPaths,
+      floatingCard: floatingQuotaCard,
       telemetry: telemetrySyncer,
       processRestarter,
       hostNetworkTopology,
@@ -487,6 +623,15 @@ async function createWindow() {
       writeClipboardText: text => clipboard.writeText(String(text || '')),
       onAudit: authAudit.write,
     });
+    const mappedPlat = { win32: 'windows', darwin: 'macos', linux: 'linux' }[process.platform] || 'windows';
+    appLaunchPaths?.scheduleBackgroundScan?.(
+      listWorkbenchAgentAdapters(mappedPlat),
+      adapter => launcher.detect(adapter),
+      { delayMs: 1500 },
+    );
+    if (workbenchAccounts?.settingsGet?.()?.floatingQuotaCard) {
+      void floatingQuotaCard?.open?.().catch(() => {});
+    }
   }
   // Always ship and load the reviewed renderer.
   await win.loadURL(localPortalUrl);
@@ -530,33 +675,36 @@ function armProcessExceptionHooks() {
   });
 }
 
-app.whenReady().then(async () => {
-  armProcessExceptionHooks();
-  const ownsLocks = await ensureLocksForLaunch();
-  if (!ownsLocks) {
-    if (!instanceOwner) await activateExistingInstance();
-    app.quit();
-    return;
-  }
-  session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
-    const allowClipboardWrite = permission === 'clipboard-sanitized-write'
-      && Boolean(mainWindow && !mainWindow.isDestroyed() && webContents === mainWindow.webContents && matchesDesktopUrl(webContents.getURL(), localPortalUrl));
-    callback(allowClipboardWrite);
+if (!msixHelperResult.handled) {
+  app.commandLine?.appendSwitch?.('disable-quic');
+  app.whenReady().then(async () => {
+    armProcessExceptionHooks();
+    const ownsLocks = await ensureLocksForLaunch();
+    if (!ownsLocks) {
+      if (!instanceOwner) await activateExistingInstance();
+      app.quit();
+      return;
+    }
+    session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
+      const allowClipboardWrite = permission === 'clipboard-sanitized-write'
+        && Boolean(mainWindow && !mainWindow.isDestroyed() && webContents === mainWindow.webContents && matchesDesktopUrl(webContents.getURL(), localPortalUrl));
+      callback(allowClipboardWrite);
+    });
+    await startActivationServer();
+    await createWindow();
+    powerMonitor?.on?.('suspend', () => {
+      try { telemetrySyncer?.notifySystemSuspend?.(); } catch {}
+    });
+    powerMonitor?.on?.('resume', () => {
+      try { telemetrySyncer?.notifySystemResume?.(); } catch {}
+      try { proxyController?.notifySystemResume?.({ force: true }); } catch {}
+    });
+    powerMonitor?.on?.('unlock-screen', () => {
+      try { proxyController?.notifySystemResume?.({ force: false }); } catch {}
+    });
+    app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
   });
-  await startActivationServer();
-  await createWindow();
-  powerMonitor?.on?.('suspend', () => {
-    try { telemetrySyncer?.notifySystemSuspend?.(); } catch {}
-  });
-  powerMonitor?.on?.('resume', () => {
-    try { telemetrySyncer?.notifySystemResume?.(); } catch {}
-    try { proxyController?.notifySystemResume?.({ force: true }); } catch {}
-  });
-  powerMonitor?.on?.('unlock-screen', () => {
-    try { proxyController?.notifySystemResume?.({ force: false }); } catch {}
-  });
-  app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
-});
+}
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
 let quitCleanupCompleted = false;
 let quitCleanupInProgress = false;
@@ -570,10 +718,13 @@ app.on('before-quit', event => {
   const finishQuitCleanup = () => {
     releaseInstanceFileLock();
     if (autoRefreshWatchdogTimer) { clearInterval(autoRefreshWatchdogTimer); autoRefreshWatchdogTimer = null; }
+    try { appLaunchPaths?.dispose?.(); } catch {}
+    try { floatingQuotaCard?.dispose?.(); } catch {}
     try { telemetrySyncer?.dispose?.(); } catch {}
     try { wakeupScheduler?.dispose?.(); } catch {}
     try { void composerCapsule?.dispose?.(); } catch {}
     try { oauthFlowManager?.dispose?.(); } catch {}
+    try { inAppAuthBrowser?.closeAll?.(); } catch {}
     try { externalOAuthBrowser?.dispose?.(); } catch {}
     try { proxyController?.stop(); } catch {}
     try { isolatedBrowser?.closeAll(); } catch {}
@@ -581,28 +732,37 @@ app.on('before-quit', event => {
     try { unregisterDesktopIpc?.(); } catch {}
     try { authHost?.close?.(); } catch {}
   };
-  const shouldReportShutdownHeartbeat = Boolean(
-    proxyController?.shutdownAndReport
-    && authHost?.snapshot?.().status === 'authenticated',
+  const shouldAwaitShutdown = Boolean(
+    (proxyController?.shutdownAndReport && (authHost?.snapshot?.().status === 'authenticated' || localProxy?.isRunning?.()))
+    || localProxy?.isRunning?.(),
   );
-  if (!shouldReportShutdownHeartbeat) {
+  if (!shouldAwaitShutdown) {
     quitCleanupCompleted = true;
     finishQuitCleanup();
     return;
   }
   event.preventDefault();
   quitCleanupInProgress = true;
-  // Stop background timers/browsers immediately and send a bounded <=800ms stopped heartbeat
+  // Stop background timers/browsers immediately and await bounded sing-box TUN stop + <=800ms stopped heartbeat
   // without revoking the persisted device login session.
   if (autoRefreshWatchdogTimer) { clearInterval(autoRefreshWatchdogTimer); autoRefreshWatchdogTimer = null; }
+  try { appLaunchPaths?.dispose?.(); } catch {}
+  try { floatingQuotaCard?.dispose?.(); } catch {}
   try { telemetrySyncer?.dispose?.(); } catch {}
   try { wakeupScheduler?.dispose?.(); } catch {}
   try { void composerCapsule?.dispose?.(); } catch {}
   try { oauthFlowManager?.dispose?.(); } catch {}
+  try { inAppAuthBrowser?.closeAll?.(); } catch {}
   try { externalOAuthBrowser?.dispose?.(); } catch {}
   try { isolatedBrowser?.closeAll(); } catch {}
-  void Promise.resolve(proxyController.shutdownAndReport({ timeoutMs: 800 }))
+  const shutdownWork = proxyController?.shutdownAndReport
+    ? Promise.resolve(proxyController.shutdownAndReport({ timeoutMs: 800, stopTimeoutMs: 1200 }))
+    : Promise.resolve();
+  void shutdownWork
     .catch(() => {})
+    .then(() => (localProxy?.isRunning?.() && typeof localProxy.stopAndWait === 'function'
+      ? localProxy.stopAndWait(1200).catch(() => {})
+      : undefined))
     .finally(() => {
       quitCleanupCompleted = true;
       quitCleanupInProgress = false;

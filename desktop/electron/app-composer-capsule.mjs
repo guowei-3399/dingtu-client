@@ -1,6 +1,8 @@
 import net from 'node:net';
+import { isTunnelEnvironmentMode } from './environment-mode.mjs';
 
 export const COMPOSER_CAPSULE_GLOBAL_KEY = '__dingtuAntigravityComposer';
+export const CODEX_COMPOSER_CAPSULE_GLOBAL_KEY = '__dingtuCodexComposer';
 
 const ALLOWED_LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 
@@ -45,6 +47,29 @@ export function isAntigravityChatTarget(target, expectedPort) {
   }
   if (pageUrl.protocol !== 'https:') return false;
   return ALLOWED_LOOPBACK_HOSTS.has(pageUrl.hostname.toLowerCase());
+}
+
+/**
+ * Checks whether a /json/list target represents a Codex Desktop renderer page
+ * with a verified loopback CDP WebSocket debugger URL on `expectedPort`.
+ */
+export function isCodexChatTarget(target, expectedPort) {
+  if (!target || typeof target !== 'object') return false;
+  if (target.type !== 'page') return false;
+  if (!isLoopbackCdpWebSocketUrl(target.webSocketDebuggerUrl, expectedPort)) return false;
+  if (typeof target.url !== 'string' || !target.url.trim()) return false;
+  const raw = target.url.trim();
+  if (/^(?:app|file):\/\//i.test(raw)) return true;
+  let pageUrl;
+  try {
+    pageUrl = new URL(raw);
+  } catch {
+    return false;
+  }
+  if ((pageUrl.protocol === 'http:' || pageUrl.protocol === 'https:') && ALLOWED_LOOPBACK_HOSTS.has(pageUrl.hostname.toLowerCase())) {
+    return true;
+  }
+  return pageUrl.protocol === 'https:' && /(?:^|\.)(?:chatgpt\.com|openai\.com)$/i.test(pageUrl.hostname);
 }
 
 /**
@@ -188,7 +213,7 @@ export function buildComposerInjectionScript(settings = {}) {
     const viewSelector = '[data-testid="conversation-view"][data-cascade-id]';
     const controlSelector = 'button, a[href], input, [role="button"], [role="combobox"]';
 
-    const root = { settings: cfg, quota: { summary: null, status: null, lastAt: 0 }, active: null };
+    const root = { settings: cfg, quota: { summary: null, status: null, lastAt: 0 }, active: null, lastTrajectoryPollAt: 0 };
     const lifecycle = new AbortController();
     window[globalKey] = root;
 
@@ -393,7 +418,41 @@ export function buildComposerInjectionScript(settings = {}) {
     }
 
     let lastRenderedSig = '';
+    let lastPosSig = '';
     let observedFooter = null;
+    let renderTimerId = null;
+    let renderRafId = null;
+    let lastRenderAtMs = 0;
+    let disposed = false;
+    let mountedRendered = false;
+
+    const MIN_RENDER_INTERVAL_MS = 120;
+    const isOwnNode = node => Boolean(
+      node && (
+        node === style
+        || node === capsule
+        || node === details
+        || (typeof capsule.contains === 'function' && capsule.contains(node))
+        || (typeof details.contains === 'function' && details.contains(node))
+      ),
+    );
+    const hasOnlyOwnNodes = list => {
+      if (!list || !list.length) return true;
+      for (const node of list) {
+        if (!isOwnNode(node)) return false;
+      }
+      return true;
+    };
+    const cancelScheduledRender = () => {
+      if (renderTimerId !== null && typeof clearTimeout === 'function') {
+        clearTimeout(renderTimerId);
+      }
+      renderTimerId = null;
+      if (renderRafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(renderRafId);
+      }
+      renderRafId = null;
+    };
 
     function buildMetricSpan(kind, labelText, valueText, tone, tooltip) {
       const wrap = document.createElement('span');
@@ -421,37 +480,54 @@ export function buildComposerInjectionScript(settings = {}) {
       return wrap;
     }
 
-    function positionCapsule(scope) {
+    function positionCapsule(scope, forceMeasure = false) {
       if (!scope?.footer) return false;
       const fRect = scope.footer.getBoundingClientRect();
       if (!fRect.width || !fRect.height) return false;
-      const controls = Array.from(scope.footer.querySelectorAll(controlSelector)).filter(el => el !== capsule && el.getBoundingClientRect().width > 0);
       let leftEdge = fRect.left + 8;
       let rightEdge = fRect.right - 8;
       const midX = fRect.left + fRect.width / 2;
-      for (const el of controls) {
+      for (const el of scope.footer.querySelectorAll(controlSelector)) {
+        if (el === capsule) continue;
         const r = el.getBoundingClientRect();
+        if (!(r.width > 0)) continue;
         if (r.right <= midX && r.right + 8 > leftEdge) leftEdge = r.right + 8;
         if (r.left >= midX && r.left - 8 < rightEdge) rightEdge = r.left - 8;
       }
       const gap = rightEdge - leftEdge;
       if (gap < 90) {
-        capsule.hidden = true;
+        if (!capsule.hidden) capsule.hidden = true;
+        lastPosSig = '';
         return false;
       }
-      capsule.hidden = false;
-      capsule.style.left = Math.round((leftEdge + rightEdge) / 2) + 'px';
-      capsule.style.top = Math.round(fRect.top + fRect.height / 2) + 'px';
+      const centerX = Math.round((leftEdge + rightEdge) / 2);
+      const centerY = Math.round(fRect.top + fRect.height / 2);
+      const posSig = `${centerX}|${centerY}|${Math.round(gap)}|${lastRenderedSig}`;
+      if (!forceMeasure && posSig === lastPosSig && !capsule.hidden) {
+        return true;
+      }
+      if (capsule.hidden && capsule.style) {
+        capsule.style.visibility = 'hidden';
+      }
+      if (capsule.hidden) capsule.hidden = false;
+      const leftPx = centerX + 'px';
+      const topPx = centerY + 'px';
+      if (capsule.style.left !== leftPx) capsule.style.left = leftPx;
+      if (capsule.style.top !== topPx) capsule.style.top = topPx;
       const speedEl = capsule.querySelector('[data-dingtu-metric-key="speed"]');
       const ctxEl = capsule.querySelector('[data-dingtu-metric-key="context"]');
-      if (speedEl) speedEl.hidden = false;
-      if (ctxEl) ctxEl.hidden = false;
-      if (capsule.getBoundingClientRect().width > gap && speedEl) speedEl.hidden = true;
-      if (capsule.getBoundingClientRect().width > gap && ctxEl) ctxEl.hidden = true;
+      if (speedEl && speedEl.hidden) speedEl.hidden = false;
+      if (ctxEl && ctxEl.hidden) ctxEl.hidden = false;
+      if (speedEl && capsule.getBoundingClientRect().width > gap) speedEl.hidden = true;
+      if (ctxEl && capsule.getBoundingClientRect().width > gap) ctxEl.hidden = true;
       if (capsule.getBoundingClientRect().width > gap) {
         capsule.hidden = true;
+        if (capsule.style?.visibility) capsule.style.visibility = '';
+        lastPosSig = '';
         return false;
       }
+      if (capsule.style?.visibility) capsule.style.visibility = '';
+      lastPosSig = posSig;
       return true;
     }
 
@@ -499,6 +575,10 @@ export function buildComposerInjectionScript(settings = {}) {
     }
 
     function render() {
+      if (disposed || lifecycle.signal.aborted) return;
+      cancelScheduledRender();
+      lastRenderAtMs = Date.now();
+      mountedRendered = true;
       const scope = chatScope();
       if (observedFooter !== scope?.footer) {
         layoutObserver.disconnect();
@@ -506,8 +586,9 @@ export function buildComposerInjectionScript(settings = {}) {
         if (observedFooter) layoutObserver.observe(observedFooter);
       }
       if (!scope) {
-        capsule.hidden = true;
-        setOpen(false);
+        if (!capsule.hidden) capsule.hidden = true;
+        lastPosSig = '';
+        if (!details.hidden) setOpen(false);
         return;
       }
       const windows = extractQuotaWindows(root.quota.summary, root.quota.status, scope.model);
@@ -522,12 +603,48 @@ export function buildComposerInjectionScript(settings = {}) {
       parts.push(['context', '', ctxPct, null, ctxPct ? `${root.settings.contextLabel} ${ctxPct}` : root.settings.contextLabel]);
       parts.push(['speed', '', rateStr ? rateStr + ' tok/s' : '-- tok/s', null, root.settings.streamingSpeedLabel]);
       const sig = JSON.stringify(parts);
-      if (sig !== lastRenderedSig) {
+      const contentChanged = sig !== lastRenderedSig;
+      if (contentChanged) {
         capsule.replaceChildren(...parts.map(args => buildMetricSpan(...args)));
         lastRenderedSig = sig;
       }
-      positionCapsule(scope);
+      positionCapsule(scope, contentChanged);
       if (!details.hidden) renderDetails(windows, metrics);
+    }
+
+    function scheduleNextFrame() {
+      if (disposed || lifecycle.signal.aborted || renderRafId !== null || renderTimerId !== null) return;
+      if (typeof requestAnimationFrame === 'function') {
+        renderRafId = requestAnimationFrame(() => {
+          renderRafId = null;
+          if (!disposed && !lifecycle.signal.aborted) render();
+        });
+      } else if (typeof setTimeout === 'function') {
+        renderTimerId = setTimeout(() => {
+          renderTimerId = null;
+          if (!disposed && !lifecycle.signal.aborted) render();
+        }, 16);
+      } else {
+        render();
+      }
+    }
+
+    function scheduleRender() {
+      if (disposed || lifecycle.signal.aborted || renderTimerId !== null || renderRafId !== null) return;
+      if (typeof setTimeout !== 'function' && typeof requestAnimationFrame !== 'function') {
+        render();
+        return;
+      }
+      const elapsed = Date.now() - lastRenderAtMs;
+      const waitMs = elapsed >= MIN_RENDER_INTERVAL_MS ? 0 : (MIN_RENDER_INTERVAL_MS - elapsed);
+      if (waitMs > 0 && typeof setTimeout === 'function') {
+        renderTimerId = setTimeout(() => {
+          renderTimerId = null;
+          scheduleNextFrame();
+        }, waitMs);
+        return;
+      }
+      scheduleNextFrame();
     }
 
     let quotaInFlight = false;
@@ -543,29 +660,123 @@ export function buildComposerInjectionScript(settings = {}) {
         if (summary) root.quota.summary = summary;
         if (status) root.quota.status = status;
         root.quota.lastAt = Date.now();
-        render();
+        scheduleRender();
       } finally {
         quotaInFlight = false;
+      }
+    }
+
+    const genMetaCountByCascade = new Map();
+    const seededCascadeAt = new Map();
+    function rememberGenMetaCount(cascadeId, count) {
+      if (!cascadeId || !Number.isFinite(count) || count <= 0) return;
+      if (genMetaCountByCascade.has(cascadeId)) genMetaCountByCascade.delete(cascadeId);
+      genMetaCountByCascade.set(cascadeId, count);
+      while (genMetaCountByCascade.size > 32) {
+        const oldest = genMetaCountByCascade.keys().next().value;
+        genMetaCountByCascade.delete(oldest);
+      }
+    }
+    function rememberSeededCascade(cascadeId, ts = Date.now()) {
+      if (!cascadeId) return;
+      if (seededCascadeAt.has(cascadeId)) seededCascadeAt.delete(cascadeId);
+      seededCascadeAt.set(cascadeId, ts);
+      while (seededCascadeAt.size > 32) {
+        const oldest = seededCascadeAt.keys().next().value;
+        seededCascadeAt.delete(oldest);
       }
     }
 
     async function pollTrajectory() {
       const scope = chatScope();
       if (!scope?.cascadeId || trajInFlight || lifecycle.signal.aborted) return;
+      const cascadeId = scope.cascadeId;
       trajInFlight = true;
+      root.lastTrajectoryPollAt = Date.now();
       try {
-        const traj = await callSameOriginRpc('GetCascadeTrajectory', { cascadeId: scope.cascadeId }).catch(() => null);
-        const totalSteps = Number(traj?.trajectory?.steps?.length || traj?.numTotalSteps || 0);
-        const offset = Math.max(0, totalSteps - 12);
-        const gen = await callSameOriginRpc('GetCascadeTrajectoryGeneratorMetadata', {
-          cascadeId: scope.cascadeId,
+        if (root.activeCascadeId !== cascadeId) {
+          root.active = null;
+          root.activeCascadeId = cascadeId;
+        }
+        const nowMs = Date.now();
+        const hasCachedCount = genMetaCountByCascade.has(cascadeId);
+        const lastSeedMs = seededCascadeAt.get(cascadeId) || 0;
+        const shouldSeedTrajectory = !hasCachedCount && (!lastSeedMs || (nowMs - lastSeedMs) >= 30_000);
+        let traj = null;
+        let embeddedMeta = [];
+        let totalMetaFromTraj = 0;
+        if (shouldSeedTrajectory) {
+          rememberSeededCascade(cascadeId, nowMs);
+          traj = await callSameOriginRpc('GetCascadeTrajectory', { cascadeId }).catch(() => null);
+          embeddedMeta = Array.isArray(traj?.trajectory?.generatorMetadata) ? traj.trajectory.generatorMetadata : [];
+          totalMetaFromTraj = Number(traj?.numTotalGeneratorMetadata) > 0
+            ? Number(traj.numTotalGeneratorMetadata)
+            : (embeddedMeta.length > 0 ? embeddedMeta.length : 0);
+        }
+
+        let offset = 0;
+        if (totalMetaFromTraj > 0) {
+          offset = Math.max(0, totalMetaFromTraj - 12);
+        } else if (hasCachedCount) {
+          offset = Math.max(0, Number(genMetaCountByCascade.get(cascadeId)) - 12);
+        }
+        let gen = await callSameOriginRpc('GetCascadeTrajectoryGeneratorMetadata', {
+          cascadeId,
           generatorMetadataOffset: offset,
           includeMessages: false,
         }).catch(() => null);
-        const list = Array.isArray(gen?.generatorMetadata) ? gen.generatorMetadata : (Array.isArray(traj?.trajectory?.steps) ? traj.trajectory.steps.slice(-12) : []);
+        let genList = Array.isArray(gen?.generatorMetadata) ? gen.generatorMetadata : [];
+        if (genList.length === 0 && offset > 0) {
+          offset = 0;
+          gen = await callSameOriginRpc('GetCascadeTrajectoryGeneratorMetadata', {
+            cascadeId,
+            generatorMetadataOffset: 0,
+            includeMessages: false,
+          }).catch(() => null);
+          genList = Array.isArray(gen?.generatorMetadata) ? gen.generatorMetadata : [];
+          if (genList.length === 0 && !traj && (!lastSeedMs || (Date.now() - lastSeedMs) >= 30_000)) {
+            rememberSeededCascade(cascadeId, Date.now());
+            traj = await callSameOriginRpc('GetCascadeTrajectory', { cascadeId }).catch(() => null);
+            embeddedMeta = Array.isArray(traj?.trajectory?.generatorMetadata) ? traj.trajectory.generatorMetadata : [];
+          }
+        }
+        // Advance cleanly if an unexpectedly large page boundary clipped the tail
+        if (genList.length >= 50) {
+          const nextOffset = offset + genList.length - 12;
+          const tailGen = await callSameOriginRpc('GetCascadeTrajectoryGeneratorMetadata', {
+            cascadeId,
+            generatorMetadataOffset: nextOffset,
+            includeMessages: false,
+          }).catch(() => null);
+          const tailList = Array.isArray(tailGen?.generatorMetadata) ? tailGen.generatorMetadata : [];
+          if (tailList.length > 0) {
+            offset = nextOffset;
+            genList = tailList;
+          }
+        }
+        if (genList.length > 0) {
+          rememberGenMetaCount(cascadeId, offset + genList.length);
+        } else if (offset === 0) {
+          genMetaCountByCascade.delete(cascadeId);
+        }
+        const list = genList.length > 0
+          ? genList
+          : (embeddedMeta.length > 0
+            ? embeddedMeta.slice(-12)
+            : (Array.isArray(traj?.trajectory?.steps) ? traj.trajectory.steps.slice(-24) : []));
+        const latestCascadeId = chatScope()?.cascadeId || '';
+        if (latestCascadeId && latestCascadeId !== cascadeId) {
+          scheduleRender();
+          return;
+        }
         const computed = computeTrajectoryMetrics(list);
-        if (computed) root.active = computed;
-        render();
+        if (computed) {
+          const prev = root.activeCascadeId === cascadeId ? root.active : null;
+          const nextContext = computed.context ?? prev?.context ?? null;
+          const nextSpeed = computed.speed ?? prev?.speed ?? null;
+          root.active = (nextContext || nextSpeed) ? { context: nextContext, speed: nextSpeed } : null;
+        }
+        scheduleRender();
       } finally {
         trajInFlight = false;
       }
@@ -582,13 +793,30 @@ export function buildComposerInjectionScript(settings = {}) {
     document.addEventListener('keydown', ev => {
       if (ev.key === 'Escape' && !details.hidden) setOpen(false);
     }, { signal: lifecycle.signal });
-    window.addEventListener('resize', render, { signal: lifecycle.signal });
+    window.addEventListener('resize', scheduleRender, { signal: lifecycle.signal });
+    lifecycle.signal.addEventListener?.('abort', cancelScheduledRender);
 
     const layoutObserver = typeof ResizeObserver === 'function'
-      ? new ResizeObserver(render)
+      ? new ResizeObserver(scheduleRender)
       : { observe() {}, disconnect() {} };
     const mutObserver = typeof MutationObserver === 'function'
-      ? new MutationObserver(render)
+      ? new MutationObserver(mutations => {
+        if (disposed || lifecycle.signal.aborted) return;
+        let hasExternalMutation = false;
+        for (const m of mutations) {
+          if (!m || isOwnNode(m.target)) continue;
+          if (m.type === 'childList'
+              && hasOnlyOwnNodes(m.addedNodes)
+              && hasOnlyOwnNodes(m.removedNodes)) {
+            continue;
+          }
+          hasExternalMutation = true;
+          break;
+        }
+        if (hasExternalMutation) {
+          scheduleRender();
+        }
+      })
       : { observe() {}, disconnect() {} };
     mutObserver.observe(document.body, {
       childList: true,
@@ -602,12 +830,23 @@ export function buildComposerInjectionScript(settings = {}) {
 
     root.refresh = nextSettings => {
       root.settings = { ...root.settings, ...(nextSettings && typeof nextSettings === 'object' ? nextSettings : {}) };
-      render();
-      void pollQuota();
-      void pollTrajectory();
+      if (!mountedRendered) {
+        render();
+      } else {
+        scheduleRender();
+      }
+      const nowMs = Date.now();
+      if (!root.quota.lastAt || (nowMs - root.quota.lastAt) >= 25_000) {
+        void pollQuota();
+      }
+      if (!root.lastTrajectoryPollAt || (nowMs - root.lastTrajectoryPollAt) >= 1_200) {
+        void pollTrajectory();
+      }
       return true;
     };
     root.dispose = () => {
+      disposed = true;
+      cancelScheduledRender();
       clearInterval(quotaTimer);
       clearInterval(trajTimer);
       lifecycle.abort();
@@ -630,10 +869,352 @@ export function buildComposerDisposeScript() {
   return `(() => Boolean(window[${JSON.stringify(COMPOSER_CAPSULE_GLOBAL_KEY)}]?.dispose?.()))()`;
 }
 
+const CODEX_CAPSULE_CSS = `
+[data-dingtu-cx-capsule],[data-dingtu-cx-details]{
+  --dt-text-primary:var(--text-primary,#1e293b);
+  --dt-text-secondary:var(--text-secondary,#64748b);
+  --dt-surface-primary:var(--surface-primary,#ffffff);
+  --dt-surface-secondary:var(--surface-secondary,#f1f5f9);
+  --dt-border:var(--border-subtle,rgba(127,127,127,.22));
+  --dt-quota-high:#16a34a;
+  --dt-quota-medium:#334155;
+  --dt-quota-low:#d97706;
+  --dt-quota-critical:#dc2626;
+}
+[data-dingtu-cx-capsule]{
+  appearance:none;-webkit-appearance:none;position:fixed;z-index:2147483000;
+  display:inline-flex;align-items:center;justify-content:center;gap:0;width:max-content;height:24px;
+  box-sizing:border-box;font:inherit;font-size:12px;font-weight:500;line-height:17px;
+  color:var(--dt-text-secondary);background:var(--dt-surface-primary);border:1px solid var(--dt-border);
+  border-radius:999px;padding:0 8px;margin:0;white-space:nowrap;pointer-events:auto;cursor:pointer;box-shadow:0 2px 8px rgba(15,23,42,.06);
+}
+[data-dingtu-cx-capsule]::before{
+  content:"";width:5px;height:5px;flex:0 0 5px;align-self:center;margin-inline:2px 6px;
+  border-radius:50%;background:#10a37f;box-shadow:0 0 0 2px rgba(16,163,127,.16);
+}
+[data-dingtu-cx-capsule]:hover{background:var(--dt-surface-secondary)}
+[data-dingtu-cx-capsule] [data-dingtu-metric]{
+  display:inline-flex;align-items:baseline;gap:4px;padding:0 5px;color:var(--dt-text-primary);font-variant-numeric:tabular-nums;
+}
+[data-dingtu-cx-capsule] [data-dingtu-metric-label]{font-size:11px;font-weight:400;color:var(--dt-text-secondary)}
+[data-dingtu-cx-capsule] [data-dingtu-metric-value]{font-size:12px;font-weight:600}
+[data-dingtu-cx-capsule] [data-dingtu-quota-tone="high"] [data-dingtu-metric-value]{color:var(--dt-quota-high)}
+[data-dingtu-cx-capsule] [data-dingtu-quota-tone="medium"] [data-dingtu-metric-value]{color:var(--dt-quota-medium)}
+[data-dingtu-cx-capsule] [data-dingtu-quota-tone="low"] [data-dingtu-metric-value]{color:var(--dt-quota-low)}
+[data-dingtu-cx-capsule] [data-dingtu-quota-tone="critical"] [data-dingtu-metric-value]{color:var(--dt-quota-critical)}
+[data-dingtu-cx-capsule] [data-dingtu-metric-key="speed"]{
+  border-inline-start:1px solid rgba(127,127,127,.22);margin-inline-start:3px;padding-inline-start:8px;
+}
+[data-dingtu-cx-details]{
+  position:fixed;z-index:2147483001;overflow:auto;max-width:calc(100vw - 24px);width:260px;
+  box-sizing:border-box;border:1px solid var(--dt-border);border-radius:12px;padding:10px 12px;
+  background:var(--dt-surface-primary);color:var(--dt-text-primary);font:inherit;font-size:12px;box-shadow:0 10px 28px rgba(15,23,42,.15);
+}
+[data-dingtu-cx-details] header{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px}
+[data-dingtu-cx-details] dl{display:grid;grid-template-columns:auto 1fr;gap:4px 10px;margin:0}
+[data-dingtu-cx-details] dt{color:var(--dt-text-secondary)}
+[data-dingtu-cx-details] dd{margin:0;text-align:end;font-variant-numeric:tabular-nums}
+`.trim();
+
+/**
+ * Builds a strictly sanitized, non-invasive read-only CDP capsule script for Codex Desktop.
+ * Zero external network calls and zero token exposure: quota metrics are pushed over 127.0.0.1 CDP
+ * from the parent process and output speed is measured purely via local DOM text mutations.
+ */
+export function buildCodexComposerInjectionScript(snapshot = null) {
+  const safeSnap = snapshot && typeof snapshot === 'object' ? {
+    label: typeof snapshot.label === 'string' ? snapshot.label.slice(0, 80) : null,
+    plan: typeof snapshot.plan === 'string' ? snapshot.plan.slice(0, 32) : null,
+    pct5h: Number.isFinite(Number(snapshot.pct5h)) ? Math.max(0, Math.min(100, Math.round(Number(snapshot.pct5h)))) : null,
+    reset5h: typeof snapshot.reset5h === 'string' ? snapshot.reset5h.slice(0, 64) : null,
+    pctWeekly: Number.isFinite(Number(snapshot.pctWeekly)) ? Math.max(0, Math.min(100, Math.round(Number(snapshot.pctWeekly)))) : null,
+    resetWeekly: typeof snapshot.resetWeekly === 'string' ? snapshot.resetWeekly.slice(0, 64) : null,
+    updatedAt: typeof snapshot.updatedAt === 'string' ? snapshot.updatedAt.slice(0, 64) : null,
+  } : { label: null, plan: null, pct5h: null, reset5h: null, pctWeekly: null, resetWeekly: null, updatedAt: null };
+
+  const fnSource = (snap, cssText, globalKey) => {
+    if (window.top !== window) return false;
+    if (window[globalKey] && typeof window[globalKey].updateSnapshot === 'function') {
+      return window[globalKey].updateSnapshot(snap);
+    }
+    if (!document.body) return false;
+    const root = { snap, speedTokPerSec: null, streamStartMs: 0, streamChars: 0, lastStreamEndMs: 0, lastTextLen: 0 };
+    const lifecycle = new AbortController();
+    window[globalKey] = root;
+
+    const style = document.createElement('style');
+    style.setAttribute('data-dingtu-cx-style', '');
+    style.textContent = cssText;
+    document.head.append(style);
+
+    const capsule = document.createElement('button');
+    capsule.type = 'button';
+    capsule.hidden = true;
+    capsule.setAttribute('data-dingtu-cx-capsule', '');
+    capsule.setAttribute('aria-haspopup', 'dialog');
+    capsule.setAttribute('aria-expanded', 'false');
+
+    const details = document.createElement('div');
+    details.hidden = true;
+    details.setAttribute('data-dingtu-cx-details', '');
+    details.setAttribute('role', 'dialog');
+    const hdr = document.createElement('header');
+    const hdrTitle = document.createElement('strong');
+    hdrTitle.textContent = '定途 · Codex 状态';
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.textContent = '关闭';
+    closeBtn.style.cssText = 'border:1px solid var(--dt-border);border-radius:6px;padding:2px 8px;background:transparent;color:inherit;cursor:pointer;';
+    const dl = document.createElement('dl');
+    hdr.append(hdrTitle, closeBtn);
+    details.append(hdr, dl);
+    document.body.append(capsule, details);
+
+    const MIN_RENDER_INTERVAL_MS = 120;
+    let lastCapsuleSig = null;
+    let lastDetailsSig = null;
+    let lastPosSig = null;
+    let lastDetailsPosSig = null;
+    let renderRafId = null;
+    let renderTimerId = null;
+    let lastRenderAtMs = 0;
+    let disposed = false;
+
+    const isOwnNode = node => Boolean(
+      node && (
+        node === style
+        || node === capsule
+        || node === details
+        || (typeof capsule.contains === 'function' && capsule.contains(node))
+        || (typeof details.contains === 'function' && details.contains(node))
+      ),
+    );
+    const hasOnlyOwnNodes = list => {
+      if (!list || !list.length) return true;
+      for (const node of list) {
+        if (!isOwnNode(node)) return false;
+      }
+      return true;
+    };
+
+    const toneFor = pct => (!Number.isFinite(pct) ? 'neutral' : pct >= 50 ? 'high' : pct >= 20 ? 'medium' : pct > 5 ? 'low' : 'critical');
+    const fmtReset = iso => {
+      if (!iso) return '—';
+      const ms = Date.parse(iso) - Date.now();
+      if (!Number.isFinite(ms) || ms <= 0) return '即将重置';
+      const mins = Math.round(ms / 60000);
+      if (mins < 60) return `${mins}m`;
+      const hrs = Math.floor(mins / 60);
+      const rem = mins % 60;
+      return hrs < 24 ? `${hrs}h${rem ? ` ${rem}m` : ''}` : `${Math.floor(hrs / 24)}d ${hrs % 24}h`;
+    };
+
+    function findAnchor() {
+      const form = document.querySelector('form textarea, form [contenteditable="true"], [data-testid*="composer"], main form');
+      if (!form) return null;
+      const box = form.closest('form') || form.parentElement;
+      return box ? box.getBoundingClientRect() : form.getBoundingClientRect();
+    }
+
+    function makeMetric(key, label, value, tone = null) {
+      const span = document.createElement('span');
+      span.setAttribute('data-dingtu-metric', '');
+      span.setAttribute('data-dingtu-metric-key', key);
+      if (tone) span.setAttribute('data-dingtu-quota-tone', tone);
+      const l = document.createElement('span');
+      l.setAttribute('data-dingtu-metric-label', '');
+      l.textContent = label;
+      const v = document.createElement('span');
+      v.setAttribute('data-dingtu-metric-value', '');
+      v.textContent = value;
+      span.append(l, v);
+      return span;
+    }
+
+    function cancelScheduledRender() {
+      if (renderTimerId !== null) {
+        clearTimeout(renderTimerId);
+        renderTimerId = null;
+      }
+      if (renderRafId !== null) {
+        if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(renderRafId);
+        renderRafId = null;
+      }
+    }
+
+    function render() {
+      if (disposed) return;
+      cancelScheduledRender();
+      lastRenderAtMs = Date.now();
+      const s = root.snap || {};
+      const entries = [];
+      if (Number.isFinite(s.pct5h)) entries.push(['5h', '5h', `${s.pct5h}%`, toneFor(s.pct5h)]);
+      if (Number.isFinite(s.pctWeekly)) entries.push(['week', '周', `${s.pctWeekly}%`, toneFor(s.pctWeekly)]);
+      const speedText = Number.isFinite(root.speedTokPerSec) && root.speedTokPerSec > 0 ? `${root.speedTokPerSec.toFixed(1)} tok/s` : '—';
+      entries.push(['speed', '○', speedText, '']);
+      if (!entries.length) {
+        if (!capsule.hidden) capsule.hidden = true;
+        lastCapsuleSig = '';
+        return;
+      }
+      const capsuleSig = entries.map(item => item.join('\x1f')).join('\x1e');
+      if (capsuleSig !== lastCapsuleSig) {
+        capsule.replaceChildren(...entries.map(([key, label, value, tone]) => makeMetric(key, label, value, tone || null)));
+        lastCapsuleSig = capsuleSig;
+      }
+      if (capsule.hidden) capsule.hidden = false;
+      const anchor = findAnchor();
+      const width = Number.isFinite(capsule.offsetWidth) ? capsule.offsetWidth : 0;
+      const left = (anchor && anchor.width > 80 && anchor.bottom > 40)
+        ? Math.max(12, Math.min(window.innerWidth - width - 16, anchor.right - width - 8))
+        : Math.max(12, window.innerWidth - Math.max(170, width) - 24);
+      const top = (anchor && anchor.width > 80 && anchor.bottom > 40)
+        ? Math.max(12, Math.min(window.innerHeight - 36, anchor.bottom + 6))
+        : Math.max(12, window.innerHeight - 38);
+      const posSig = `${left}|${top}`;
+      if (posSig !== lastPosSig) {
+        capsule.style.left = `${left}px`;
+        capsule.style.top = `${top}px`;
+        lastPosSig = posSig;
+      }
+      if (!details.hidden) {
+        const r = capsule.getBoundingClientRect();
+        const detailsLeft = Math.max(12, Math.min(window.innerWidth - 272, r.left));
+        const detailsTop = Math.max(12, r.top - (Number.isFinite(details.offsetHeight) ? details.offsetHeight : 0) - 8);
+        const detailsPosSig = `${detailsLeft}|${detailsTop}`;
+        if (detailsPosSig !== lastDetailsPosSig) {
+          details.style.left = `${detailsLeft}px`;
+          details.style.top = `${detailsTop}px`;
+          lastDetailsPosSig = detailsPosSig;
+        }
+        const rows = [
+          ['账号', s.label || '当前 Codex 账号'],
+          ['套餐', s.plan || '—'],
+          ['5h 剩余', Number.isFinite(s.pct5h) ? `${s.pct5h}% (${fmtReset(s.reset5h)})` : '—'],
+          ['周剩余', Number.isFinite(s.pctWeekly) ? `${s.pctWeekly}% (${fmtReset(s.resetWeekly)})` : '—'],
+          ['输出速度', speedText],
+        ];
+        const detailsSig = rows.map(row => row.join('\x1f')).join('\x1e');
+        if (detailsSig !== lastDetailsSig) {
+          dl.replaceChildren(...rows.flatMap(([k, v]) => {
+            const dt = document.createElement('dt'); dt.textContent = k;
+            const dd = document.createElement('dd'); dd.textContent = v;
+            return [dt, dd];
+          }));
+          lastDetailsSig = detailsSig;
+        }
+      }
+    }
+
+    function scheduleNextFrame() {
+      if (disposed || renderRafId !== null || renderTimerId !== null) return;
+      if (typeof requestAnimationFrame === 'function') {
+        renderRafId = requestAnimationFrame(() => {
+          renderRafId = null;
+          if (!disposed) render();
+        });
+      } else {
+        renderTimerId = setTimeout(() => {
+          renderTimerId = null;
+          if (!disposed) render();
+        }, 16);
+      }
+    }
+
+    function scheduleRender() {
+      if (disposed || renderTimerId !== null || renderRafId !== null) return;
+      const elapsed = Date.now() - lastRenderAtMs;
+      const waitMs = elapsed >= MIN_RENDER_INTERVAL_MS ? 0 : (MIN_RENDER_INTERVAL_MS - elapsed);
+      if (waitMs > 0) {
+        renderTimerId = setTimeout(() => {
+          renderTimerId = null;
+          scheduleNextFrame();
+        }, waitMs);
+        return;
+      }
+      scheduleNextFrame();
+    }
+
+    const domObserver = typeof MutationObserver === 'function'
+      ? new MutationObserver(mutations => {
+          if (disposed) return;
+          let hasExternalMutation = false;
+          let deltaChars = 0;
+          for (const m of mutations) {
+            if (!m || isOwnNode(m.target)) continue;
+            if (m.type === 'childList' && (m.addedNodes?.length || m.removedNodes?.length)
+                && hasOnlyOwnNodes(m.addedNodes) && hasOnlyOwnNodes(m.removedNodes)) {
+              continue;
+            }
+            hasExternalMutation = true;
+            if (m.type === 'characterData' && typeof m.target?.nodeValue === 'string') {
+              deltaChars += Math.min(200, Math.abs(m.target.nodeValue.length - (m.oldValue ? m.oldValue.length : 0)));
+            } else if (m.type === 'childList' && m.addedNodes?.length) {
+              for (const n of m.addedNodes) {
+                if (n && !isOwnNode(n) && n.textContent) deltaChars += Math.min(400, n.textContent.length);
+              }
+            }
+          }
+          if (!hasExternalMutation) return;
+          if (deltaChars > 0 && deltaChars < 2000) {
+            const nowMs = Date.now();
+            if (!root.streamStartMs || (nowMs - root.lastStreamEndMs > 4000)) {
+              root.streamStartMs = nowMs;
+              root.streamChars = 0;
+            }
+            root.streamChars += deltaChars;
+            root.lastStreamEndMs = nowMs;
+            const elapsedSec = Math.max(0.25, (nowMs - root.streamStartMs) / 1000);
+            root.speedTokPerSec = Math.min(999, (root.streamChars / 4) / elapsedSec);
+          }
+          scheduleRender();
+        })
+      : { observe() {}, disconnect() {} };
+    domObserver.observe(document.body, { childList: true, subtree: true, characterData: true, characterDataOldValue: true });
+
+    capsule.addEventListener('click', ev => {
+      ev.stopPropagation();
+      details.hidden = !details.hidden;
+      capsule.setAttribute('aria-expanded', String(!details.hidden));
+      render();
+    }, { signal: lifecycle.signal });
+    closeBtn.addEventListener('click', () => {
+      details.hidden = true;
+      capsule.setAttribute('aria-expanded', 'false');
+    }, { signal: lifecycle.signal });
+    window.addEventListener('resize', scheduleRender, { signal: lifecycle.signal });
+
+    root.updateSnapshot = nextSnap => {
+      root.snap = { ...(root.snap || {}), ...(nextSnap && typeof nextSnap === 'object' ? nextSnap : {}) };
+      render();
+      return true;
+    };
+    root.dispose = () => {
+      disposed = true;
+      cancelScheduledRender();
+      lifecycle.abort();
+      domObserver.disconnect();
+      capsule.remove();
+      details.remove();
+      style.remove();
+      delete window[globalKey];
+      return true;
+    };
+    return root.updateSnapshot(snap);
+  };
+
+  return `(${fnSource.toString()})(${JSON.stringify(safeSnap)}, ${JSON.stringify(CODEX_CAPSULE_CSS)}, ${JSON.stringify(CODEX_COMPOSER_CAPSULE_GLOBAL_KEY)})`;
+}
+
+export function buildCodexComposerDisposeScript() {
+  return `(() => Boolean(window[${JSON.stringify(CODEX_COMPOSER_CAPSULE_GLOBAL_KEY)}]?.dispose?.()))()`;
+}
+
 async function defaultEvaluateOverCdp({
   WebSocketImpl,
   websocketUrl,
   expression,
+  cdpCommands = [],
   timeoutMs = 2000,
 }) {
   if (typeof WebSocketImpl !== 'function') return null;
@@ -669,6 +1250,18 @@ async function defaultEvaluateOverCdp({
     };
     const handleOpen = () => {
       try {
+        if (Array.isArray(cdpCommands)) {
+          let cmdId = 100;
+          for (const cmd of cdpCommands) {
+            if (!cmd || typeof cmd.method !== 'string') continue;
+            cmdId += 1;
+            ws.send(JSON.stringify({
+              id: cmdId,
+              method: cmd.method,
+              params: cmd.params || {},
+            }));
+          }
+        }
         ws.send(JSON.stringify({
           id: 3,
           method: 'Runtime.evaluate',
@@ -696,23 +1289,35 @@ async function defaultEvaluateOverCdp({
 }
 
 /**
- * Manages optional loopback CDP attachment for Antigravity's in-app composer capsule.
+ * Manages optional loopback CDP attachment for Antigravity / Codex Desktop composer capsules
+ * and tunnel-mode CDP timezone/locale alignment.
  * When disabled (the default), zero debugging ports are opened and zero CDP args are injected.
  */
 export function createAntigravityComposerCapsuleController({
   isEnabledProvider = () => false,
+  isAppEnabledProvider = null,
+  codexQuotaProvider = null,
   fetchImpl = globalThis.fetch,
   WebSocketImpl = globalThis.WebSocket,
   allocatePortImpl = allocateLoopbackPort,
   evaluateTargetImpl = null,
   pollIntervalMs = 2000,
+  antigravityReinjectIntervalMs = 15_000,
   disposeTimeoutMs = 550,
+  now = Date.now,
   onAudit = null,
 } = {}) {
   const sessions = new Map();
   const audit = (event, details) => { try { onAudit?.(event, details); } catch {} };
+  const currentMs = () => (typeof now === 'function' ? Number(now()) : Number(now)) || Date.now();
+  const isAppEnabled = appId => {
+    if (typeof isAppEnabledProvider === 'function') {
+      return Boolean(isAppEnabledProvider(appId));
+    }
+    return appId === 'antigravity' && Boolean(isEnabledProvider());
+  };
 
-  async function queryMatchingTargets(port) {
+  async function queryMatchingTargets(port, appId = 'antigravity') {
     if (typeof fetchImpl !== 'function' || !isValidPort(Number(port))) return [];
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     const timer = controller ? setTimeout(() => controller.abort(), Math.min(2000, disposeTimeoutMs * 3)) : null;
@@ -725,7 +1330,8 @@ export function createAntigravityComposerCapsuleController({
       if (!res || !res.ok) return [];
       const list = await res.json().catch(() => null);
       if (!Array.isArray(list)) return [];
-      return list.filter(t => isAntigravityChatTarget(t, Number(port)));
+      const matcher = appId === 'codex-desktop' ? isCodexChatTarget : isAntigravityChatTarget;
+      return list.filter(t => matcher(t, Number(port)));
     } catch {
       return [];
     } finally {
@@ -733,31 +1339,67 @@ export function createAntigravityComposerCapsuleController({
     }
   }
 
-  async function evalTarget(target, port, expression, timeoutMs) {
+  async function evalTarget(target, port, expression, timeoutMs, cdpCommands = []) {
     const wsUrl = target?.webSocketDebuggerUrl;
     if (!isLoopbackCdpWebSocketUrl(wsUrl, port)) return null;
     if (typeof evaluateTargetImpl === 'function') {
-      return evaluateTargetImpl({ websocketUrl: wsUrl, target, expression, timeoutMs });
+      return evaluateTargetImpl({ websocketUrl: wsUrl, target, expression, cdpCommands, timeoutMs });
     }
     return defaultEvaluateOverCdp({
       WebSocketImpl,
       websocketUrl: wsUrl,
       expression,
+      cdpCommands,
       timeoutMs,
     });
   }
 
-  async function pollSession(instanceId) {
+  async function pollSession(instanceId, { force = false } = {}) {
     const session = sessions.get(instanceId);
-    if (!session || session.polling || !isEnabledProvider()) return false;
+    if (!session || session.polling || !isAppEnabled(session.appId)) return false;
     session.polling = true;
     try {
-      const targets = await queryMatchingTargets(session.port);
+      const targets = await queryMatchingTargets(session.port, session.appId);
       if (!targets.length) return false;
-      const expr = buildComposerInjectionScript();
+      const activeUrls = new Set(targets.map(t => t.webSocketDebuggerUrl));
+      for (const staleUrl of [...session.injectedTargets.keys()]) {
+        if (!activeUrls.has(staleUrl)) {
+          session.injectedTargets.delete(staleUrl);
+        }
+      }
+      const expr = session.appId === 'codex-desktop'
+        ? buildCodexComposerInjectionScript(typeof codexQuotaProvider === 'function' ? codexQuotaProvider() : null)
+        : buildComposerInjectionScript();
+      const configHash = session.appId === 'codex-desktop' ? 'codex-capsule-v1' : 'ag-capsule-v1';
+      const nowMs = currentMs();
+      const reinjectWindowMs = Math.max(0, Number(antigravityReinjectIntervalMs) || 15_000);
       for (const target of targets) {
-        session.lastTargets.set(target.webSocketDebuggerUrl, target);
-        await evalTarget(target, session.port, expr, Math.min(2000, Math.max(disposeTimeoutMs, 1000))).catch(() => null);
+        const wsUrl = target.webSocketDebuggerUrl;
+        session.lastTargets.set(wsUrl, target);
+        const prev = session.injectedTargets.get(wsUrl);
+        if (
+          session.appId === 'antigravity'
+          && !force
+          && prev
+          && prev.configHash === configHash
+          && reinjectWindowMs > 0
+          && (nowMs - prev.injectedAt) < reinjectWindowMs
+        ) {
+          continue;
+        }
+        const evalRes = await evalTarget(
+          target,
+          session.port,
+          expr,
+          Math.min(2000, Math.max(disposeTimeoutMs, 1000)),
+          [],
+        ).catch(() => null);
+        if (evalRes === true) {
+          session.injectedTargets.set(wsUrl, {
+            injectedAt: currentMs(),
+            configHash,
+          });
+        }
       }
       return true;
     } finally {
@@ -765,8 +1407,21 @@ export function createAntigravityComposerCapsuleController({
     }
   }
 
+  async function pushQuotaSnapshot(targetAppId = 'codex-desktop') {
+    const ids = [];
+    for (const [id, session] of sessions.entries()) {
+      if (session.appId === targetAppId) ids.push(id);
+    }
+    if (!ids.length) return 0;
+    let pushed = 0;
+    for (const id of ids) {
+      if (await pollSession(id, { force: true }).catch(() => false)) pushed += 1;
+    }
+    return pushed;
+  }
+
   async function prepareLaunch({ appId, instanceId } = {}) {
-    if (appId !== 'antigravity' || isEnabledProvider() !== true) {
+    if ((appId !== 'antigravity' && appId !== 'codex-desktop') || isAppEnabled(appId) !== true) {
       return Object.freeze({ enabled: false, port: null, extraArgs: Object.freeze([]) });
     }
     const port = await allocatePortImpl();
@@ -782,7 +1437,7 @@ export function createAntigravityComposerCapsuleController({
   }
 
   function attach({ appId, instanceId, port } = {}) {
-    if (appId !== 'antigravity' || !instanceId || !isValidPort(Number(port)) || isEnabledProvider() !== true) {
+    if ((appId !== 'antigravity' && appId !== 'codex-desktop') || !instanceId || !isValidPort(Number(port)) || isAppEnabled(appId) !== true) {
       return false;
     }
     const existing = sessions.get(instanceId);
@@ -794,6 +1449,7 @@ export function createAntigravityComposerCapsuleController({
       instanceId,
       port: Number(port),
       lastTargets: new Map(),
+      injectedTargets: new Map(),
       polling: false,
       timer: null,
     };
@@ -815,9 +1471,12 @@ export function createAntigravityComposerCapsuleController({
       session.timer = null;
     }
     const targets = [...session.lastTargets.values()];
+    const targetAppId = session.appId;
     sessions.delete(instanceId);
     if (disposeRemote && targets.length > 0) {
-      const disposeExpr = buildComposerDisposeScript();
+      const disposeExpr = targetAppId === 'codex-desktop'
+        ? buildCodexComposerDisposeScript()
+        : buildComposerDisposeScript();
       await Promise.allSettled(
         targets.map(t => evalTarget(t, session.port, disposeExpr, disposeTimeoutMs)),
       );
@@ -834,8 +1493,12 @@ export function createAntigravityComposerCapsuleController({
     return ids.length;
   }
 
-  async function setEnabled(enabled) {
+  async function setEnabled(enabled, appId = null) {
     if (enabled === true) return true;
+    if (appId) {
+      await detachByApp(appId, { disposeRemote: true });
+      return false;
+    }
     const ids = [...sessions.keys()];
     await Promise.allSettled(ids.map(id => detach(id, { disposeRemote: true })));
     return false;
@@ -848,9 +1511,11 @@ export function createAntigravityComposerCapsuleController({
 
   function status() {
     return Object.freeze({
-      enabled: Boolean(isEnabledProvider()),
+      enabled: isAppEnabled('antigravity'),
+      codexEnabled: isAppEnabled('codex-desktop'),
       activeCount: sessions.size,
       sessions: Object.freeze([...sessions.values()].map(s => Object.freeze({
+        appId: s.appId,
         instanceId: s.instanceId,
         port: s.port,
       }))),
@@ -861,6 +1526,7 @@ export function createAntigravityComposerCapsuleController({
     prepareLaunch,
     attach,
     pollSession,
+    pushQuotaSnapshot,
     detach,
     detachByApp,
     setEnabled,
@@ -868,3 +1534,5 @@ export function createAntigravityComposerCapsuleController({
     status,
   });
 }
+
+export const createAppComposerCapsuleController = createAntigravityComposerCapsuleController;

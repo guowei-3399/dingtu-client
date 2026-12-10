@@ -123,22 +123,33 @@ test('buildExternalOAuthLaunchSpec & buildIsolatedChromeAppLaunchSpec enforce fa
     }
   }
 
-  // own_network never injects 17899 proxy, host-resolver-rules, lang, or TZ, and still strips poisoned proxy env
+  // own_network never injects 17899 proxy, host-resolver-rules, lang, or TZ, strips ONLY Dingtu 17899 env vars, and preserves host Clash/VPN proxy env vars
+  const ownMixedEnv = {
+    ...poisonedEnv,
+    HTTP_PROXY: 'http://127.0.0.1:17899',
+    http_proxy: 'http://127.0.0.1:7897',
+    HTTPS_PROXY: 'http://127.0.0.1:7897',
+    ALL_PROXY: 'socks5h://localhost:17899',
+    all_proxy: 'socks5://127.0.0.1:7897',
+  };
   const ownSpec = buildExternalOAuthLaunchSpec({
     url,
     userDataDir: 'C:\\Temp\\dingtu-oauth-own',
     environmentMode: 'own_network',
     proxyReady: false,
-    baseEnv: poisonedEnv,
+    baseEnv: ownMixedEnv,
   });
   assert.equal(ownSpec.proxied, false);
   assert.ok(!ownSpec.args.some(arg => arg.startsWith('--proxy-server=')));
   assert.ok(!ownSpec.args.some(arg => arg.startsWith('--host-resolver-rules=')));
   assert.ok(!ownSpec.args.some(arg => arg.startsWith('--lang=')));
   assert.equal(ownSpec.env.TZ, undefined);
-  for (const k of STRIP_PROXY_ENV_KEYS) {
-    assert.equal(ownSpec.env[k], undefined);
-  }
+  assert.equal(ownSpec.env.HTTP_PROXY, undefined, 'Dingtu 17899 HTTP_PROXY must be stripped in own_network');
+  assert.equal(ownSpec.env.ALL_PROXY, undefined, 'Dingtu 17899 ALL_PROXY must be stripped in own_network');
+  assert.equal(ownSpec.env.http_proxy, 'http://127.0.0.1:7897', 'user host proxy must be preserved in own_network');
+  assert.equal(ownSpec.env.HTTPS_PROXY, 'http://127.0.0.1:7897');
+  assert.equal(ownSpec.env.all_proxy, 'socks5://127.0.0.1:7897');
+  assert.equal(ownSpec.env.NO_PROXY, 'localhost');
 });
 
 test('buildExternalOAuthLaunchSpec rejects non-HTTPS, credentialed, and local/LAN URLs', () => {
@@ -626,4 +637,117 @@ test('managed persistent verify-profile state machine: same-session & cross-rest
   } finally {
     await fs.rm(sandboxRoot, { recursive: true, force: true }).catch(() => {});
   }
+});
+
+test('createExternalOAuthBrowser.closeAll gracefully closes active persistent and ephemeral windows across mode switch', async () => {
+  const sandboxRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'dingtu-oauth-closeall-'));
+  const chromePath = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
+  const gracefulTerminatedPids = [];
+  let nextPid = 71000;
+  try {
+    const ext = createExternalOAuthBrowser({
+      platform: 'win32',
+      env: { PROGRAMFILES: 'C:\\Program Files' },
+      existsSync: p => p === chromePath,
+      tmpdir: () => sandboxRoot,
+      environmentModeProvider: () => 'safe_tunnel',
+      proxyReadyProvider: () => true,
+      handoffProbeMs: 0,
+      gracefulTerminateProcess: async ({ pid }) => {
+        gracefulTerminatedPids.push(pid);
+      },
+      spawn: () => {
+        nextPid += 1;
+        return Object.assign(new EventEmitter(), {
+          pid: nextPid,
+          kill() { this.emit('exit', 0, null); },
+        });
+      },
+    });
+
+    const persistDir = path.join(sandboxRoot, 'persist-claude');
+    await ext.openOAuthWindow({
+      url: 'https://claude.ai/login',
+      appMode: true,
+      persistentUserDataDir: persistDir,
+    });
+    await ext.openOAuthWindow({
+      url: 'https://accounts.google.com/o/oauth2/v2/auth?client_id=c',
+    });
+    assert.equal(ext.activeCount(), 2);
+
+    await ext.closeAll({ force: false });
+    assert.equal(ext.activeCount(), 0);
+    assert.deepEqual(gracefulTerminatedPids, [71001]);
+  } finally {
+    await fs.rm(sandboxRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test('createExternalOAuthBrowser closeEpoch barrier aborts in-flight launches, kills escaped child, and leaves activeCount === 0', async () => {
+  const sandboxRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'dingtu-oauth-epoch-'));
+  const chromePath = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
+  const killedPids = [];
+  let nextPid = 72000;
+  try {
+    // 1. closeAll() during observeHandoffMs window kills newly spawned process and throws AUTHORIZATION_CANCELLED
+    let markSpawned;
+    const spawnedPromise = new Promise(resolve => { markSpawned = resolve; });
+    const ext = createExternalOAuthBrowser({
+      platform: 'win32',
+      env: { PROGRAMFILES: 'C:\\Program Files' },
+      existsSync: p => p === chromePath,
+      tmpdir: () => sandboxRoot,
+      environmentModeProvider: () => 'safe_tunnel',
+      proxyReadyProvider: () => true,
+      handoffProbeMs: 250,
+      spawn: () => {
+        nextPid += 1;
+        const pid = nextPid;
+        markSpawned?.();
+        return Object.assign(new EventEmitter(), {
+          pid,
+          kill() { killedPids.push(pid); this.emit('exit', 0, null); },
+        });
+      },
+    });
+    const pending = ext.openOAuthWindow({
+      url: 'https://accounts.google.com/o/oauth2/v2/auth?client_id=epoch',
+      persistentUserDataDir: path.join(sandboxRoot, 'acct-epoch'),
+    });
+    await spawnedPromise;
+    await ext.closeAll({ force: true });
+    await assert.rejects(pending, err => err?.code === 'AUTHORIZATION_CANCELLED');
+    assert.equal(ext.activeCount(), 0);
+    assert.deepEqual(killedPids, [72001]);
+  } finally {
+    await fs.rm(sandboxRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test('v1.55 external OAuth and Chrome app launch specs enforce proxy flags with zero CDP or fingerprint env spoofing when proxied', () => {
+  const oauthSpec = buildExternalOAuthLaunchSpec({
+    url: 'https://accounts.google.com/o/oauth2/v2/auth?client_id=test',
+    userDataDir: 'C:\\Users\\Test\\AppData\\Local\\Temp\\oauth-iso',
+    environmentMode: 'safe_tunnel',
+    proxyReady: true,
+    baseEnv: {},
+  });
+  assert.ok(oauthSpec.args.includes('--proxy-server=http://127.0.0.1:17899'));
+  assert.ok(oauthSpec.args.includes('--disable-quic'));
+  assert.equal(oauthSpec.args.some(a => a.startsWith('--remote-debugging')), false);
+
+  const chromeAppSpec = buildIsolatedChromeAppLaunchSpec({
+    url: 'https://chatgpt.com/',
+    userDataDir: 'C:\\Users\\Test\\AppData\\Local\\Temp\\chrome-app',
+    environmentMode: 'safe_tunnel',
+    proxyReady: true,
+    baseEnv: {},
+  });
+  assert.ok(chromeAppSpec.args.includes('--proxy-server=http://127.0.0.1:17899'));
+  assert.ok(chromeAppSpec.args.includes('--disable-quic'));
+  assert.equal(chromeAppSpec.args.some(a => a.startsWith('--remote-debugging')), false);
+  assert.equal(oauthSpec.env.TZ, undefined);
+  assert.equal(oauthSpec.env.LANGUAGE, undefined);
+  assert.equal(oauthSpec.env.LC_MESSAGES, undefined);
 });

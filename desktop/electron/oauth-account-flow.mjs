@@ -105,6 +105,27 @@ export function buildLoadCodeAssistUserAgent(platform = process.platform, arch =
 export const CLOUD_CODE_USER_AGENT = buildCloudCodeUserAgent();
 export const LOAD_CODE_ASSIST_USER_AGENT = buildLoadCodeAssistUserAgent();
 export const LOAD_CODE_ASSIST_X_GOOG_API_CLIENT = 'gl-node/22.21.1';
+export const ANTIGRAVITY_USER_AGENT = CLOUD_CODE_USER_AGENT;
+export function buildGeminiCliUserAgent(platform = process.platform, arch = process.arch) {
+  return `GeminiCLI/0.1.22 (${platform}; ${arch})`;
+}
+export const GEMINI_CLI_USER_AGENT = buildGeminiCliUserAgent();
+export const CODEX_CLI_USER_AGENT = 'codex_cli_rs/0.38.0';
+export const CLAUDE_CODE_USER_AGENT = 'claude-code/1.0.98';
+export const GITHUB_COPILOT_USER_AGENT = 'GithubCopilot/1.250.0';
+export const CURSOR_CLIENT_USER_AGENT = 'Cursor/1.4.5';
+export const WINDSURF_CLIENT_USER_AGENT = 'Windsurf/1.9.0';
+export const KIRO_CLIENT_USER_AGENT = 'Kiro/0.1.25';
+export function buildChromeWebUserAgent(platform = process.platform) {
+  if (platform === 'darwin') {
+    return 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36';
+  }
+  if (platform === 'linux') {
+    return 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36';
+  }
+  return 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36';
+}
+export const CHROME_WEB_USER_AGENT = buildChromeWebUserAgent();
 export const ANTIGRAVITY_SCOPES = Object.freeze([
   'https://www.googleapis.com/auth/cloud-platform',
   'https://www.googleapis.com/auth/userinfo.email',
@@ -1520,10 +1541,46 @@ async function httpRequestWithProxyOnce({
   payload,
   proxyUrl,
   proxyAgent = null,
+  allowDirect = false,
   timeoutMs,
   fetchImpl,
 }) {
-  if (!proxyUrl || fetchImpl !== globalThis.fetch) {
+  if (!proxyUrl) {
+    if (fetchImpl === globalThis.fetch && !allowDirect) {
+      throw fail('LOCAL_PROXY_NOT_READY', '安全通道代理尚未就绪，已拒绝直连上游请求。');
+    }
+    let timer = null;
+    const controller = new AbortController();
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(fail('REQUEST_TIMEOUT', '上游请求超时。'));
+      }, timeoutMs);
+    });
+    try {
+      const response = await Promise.race([
+        Promise.resolve().then(() => fetchImpl(url, {
+          method: upperMethod,
+          headers,
+          ...(payload !== null ? { body: payload } : {}),
+          signal: controller.signal,
+        })),
+        timeoutPromise,
+      ]);
+      const text = typeof response.text === 'function' ? await response.text().catch(() => '') : '';
+      let data = null;
+      if (text) {
+        try { data = JSON.parse(text); } catch {}
+      }
+      if (!data && response && typeof response.json === 'function' && !text) {
+        data = await response.json().catch(() => null);
+      }
+      return { ok: Boolean(response.ok), status: response.status || 0, data, text };
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  }
+  if (fetchImpl !== globalThis.fetch) {
     let timer = null;
     const controller = new AbortController();
     const timeoutPromise = new Promise((_, reject) => {
@@ -1642,6 +1699,8 @@ export async function httpRequestWithProxy({
   body = null,
   proxyUrl = null,
   proxyAgent = null,
+  allowDirect = false,
+  acceptLanguage = null,
   timeoutMs = 8_000,
   fetchImpl = globalThis.fetch,
   retryable = undefined,
@@ -1656,6 +1715,16 @@ export async function httpRequestWithProxy({
         ? body.toString()
         : JSON.stringify(body));
 
+  const requestHeaders = { ...(headers || {}) };
+  if (!Object.keys(requestHeaders).some(k => k.toLowerCase() === 'accept-language')) {
+    const resolvedAcceptLanguage = (typeof acceptLanguage === 'string' && acceptLanguage.trim())
+      ? acceptLanguage.trim()
+      : (allowDirect ? null : 'en-US,en;q=0.9');
+    if (resolvedAcceptLanguage) {
+      requestHeaders['Accept-Language'] = resolvedAcceptLanguage;
+    }
+  }
+
   const allowRetry = isRetryableHttpRequest(url, upperMethod, payload, retryable);
   const delays = allowRetry && Array.isArray(retryDelaysMs) ? retryDelaysMs.slice(0, 2) : [];
 
@@ -1665,11 +1734,12 @@ export async function httpRequestWithProxy({
       return await httpRequestWithProxyOnce({
         url,
         upperMethod,
-        headers,
+        headers: requestHeaders,
         payload,
         proxyUrl,
         // Bypass potentially dirty/half-closed Keep-Alive agent pool on retries so recovery uses a fresh CONNECT+TLS tunnel.
         proxyAgent: attempt > 0 ? null : proxyAgent,
+        allowDirect,
         timeoutMs,
         fetchImpl,
       });
@@ -1693,7 +1763,10 @@ async function exchangeGoogleToken({
   clientId = ANTIGRAVITY_OAUTH_CLIENT_ID,
   clientSecret = ANTIGRAVITY_OAUTH_CLIENT_SECRET,
   codeVerifier = null,
+  userAgent = ANTIGRAVITY_USER_AGENT,
   proxyUrl = null,
+  allowDirect = false,
+  exitGeo = null,
   fetchImpl = globalThis.fetch,
 }) {
   const formObj = {
@@ -1710,10 +1783,12 @@ async function exchangeGoogleToken({
     method: 'POST',
     headers: {
       'Content-Type': 'application/x-www-form-urlencoded',
-      'User-Agent': 'vscode/1.X.X (Antigravity/4.3.0)',
+      'User-Agent': userAgent || ANTIGRAVITY_USER_AGENT,
     },
     body: form.toString(),
     proxyUrl,
+    allowDirect,
+    exitGeo,
     fetchImpl,
   });
   if (!res.ok || !res.data?.access_token) {
@@ -1728,13 +1803,16 @@ async function exchangeGoogleToken({
   };
 }
 
-export async function exchangeAntigravityCode({ code, redirectUri, proxyUrl = null, fetchImpl = globalThis.fetch }) {
+export async function exchangeAntigravityCode({ code, redirectUri, proxyUrl = null, allowDirect = false, exitGeo = null, fetchImpl = globalThis.fetch }) {
   return exchangeGoogleToken({
     code,
     redirectUri,
     clientId: ANTIGRAVITY_OAUTH_CLIENT_ID,
     clientSecret: ANTIGRAVITY_OAUTH_CLIENT_SECRET,
+    userAgent: ANTIGRAVITY_USER_AGENT,
     proxyUrl,
+    allowDirect,
+    exitGeo,
     fetchImpl,
   });
 }
@@ -1746,17 +1824,33 @@ export async function exchangeGeminiCliCode({
   clientSecret = GEMINI_CLI_OAUTH_CLIENT_SECRET,
   codeVerifier = null,
   proxyUrl = null,
+  allowDirect = false,
+  exitGeo = null,
   fetchImpl = globalThis.fetch,
 }) {
-  return exchangeGoogleToken({ code, redirectUri, clientId, clientSecret, codeVerifier, proxyUrl, fetchImpl });
+  return exchangeGoogleToken({
+    code,
+    redirectUri,
+    clientId,
+    clientSecret,
+    codeVerifier,
+    userAgent: GEMINI_CLI_USER_AGENT,
+    proxyUrl,
+    allowDirect,
+    exitGeo,
+    fetchImpl,
+  });
 }
 
 export async function refreshGoogleOAuthToken({
   refreshToken,
   clientId = ANTIGRAVITY_OAUTH_CLIENT_ID,
   clientSecret = ANTIGRAVITY_OAUTH_CLIENT_SECRET,
+  userAgent = ANTIGRAVITY_USER_AGENT,
   proxyUrl = null,
   proxyAgent = null,
+  allowDirect = false,
+  exitGeo = null,
   fetchImpl = globalThis.fetch,
 }) {
   const cleanRefresh = typeof refreshToken === 'string' ? refreshToken.trim() : '';
@@ -1773,11 +1867,13 @@ export async function refreshGoogleOAuthToken({
     method: 'POST',
     headers: {
       'Content-Type': 'application/x-www-form-urlencoded',
-      'User-Agent': 'vscode/1.X.X (Antigravity/4.3.0)',
+      'User-Agent': userAgent || ANTIGRAVITY_USER_AGENT,
     },
     body: form.toString(),
     proxyUrl,
     proxyAgent,
+    allowDirect,
+    exitGeo,
     timeoutMs: 10_000,
     fetchImpl,
   });
@@ -1793,13 +1889,16 @@ export async function refreshGoogleOAuthToken({
   };
 }
 
-export async function refreshAntigravityToken({ refreshToken, proxyUrl = null, proxyAgent = null, fetchImpl = globalThis.fetch }) {
+export async function refreshAntigravityToken({ refreshToken, proxyUrl = null, proxyAgent = null, allowDirect = false, exitGeo = null, fetchImpl = globalThis.fetch }) {
   return refreshGoogleOAuthToken({
     refreshToken,
     clientId: ANTIGRAVITY_OAUTH_CLIENT_ID,
     clientSecret: ANTIGRAVITY_OAUTH_CLIENT_SECRET,
+    userAgent: ANTIGRAVITY_USER_AGENT,
     proxyUrl,
     proxyAgent,
+    allowDirect,
+    exitGeo,
     fetchImpl,
   });
 }
@@ -1810,12 +1909,24 @@ export async function refreshGeminiCliToken({
   clientSecret = GEMINI_CLI_OAUTH_CLIENT_SECRET,
   proxyUrl = null,
   proxyAgent = null,
+  allowDirect = false,
+  exitGeo = null,
   fetchImpl = globalThis.fetch,
 }) {
-  return refreshGoogleOAuthToken({ refreshToken, clientId, clientSecret, proxyUrl, proxyAgent, fetchImpl });
+  return refreshGoogleOAuthToken({
+    refreshToken,
+    clientId,
+    clientSecret,
+    userAgent: GEMINI_CLI_USER_AGENT,
+    proxyUrl,
+    proxyAgent,
+    allowDirect,
+    exitGeo,
+    fetchImpl,
+  });
 }
 
-export async function exchangeCodexCode({ code, redirectUri, codeVerifier, proxyUrl = null, fetchImpl = globalThis.fetch }) {
+export async function exchangeCodexCode({ code, redirectUri, codeVerifier, proxyUrl = null, allowDirect = false, exitGeo = null, fetchImpl = globalThis.fetch }) {
   const form = new URLSearchParams({
     grant_type: 'authorization_code',
     client_id: CODEX_OAUTH_CLIENT_ID,
@@ -1829,10 +1940,12 @@ export async function exchangeCodexCode({ code, redirectUri, codeVerifier, proxy
     headers: {
       'Content-Type': 'application/x-www-form-urlencoded',
       Accept: 'application/json',
-      'User-Agent': 'DingtuDesktop/0.2.0',
+      'User-Agent': CODEX_CLI_USER_AGENT,
     },
     body: form.toString(),
     proxyUrl,
+    allowDirect,
+    exitGeo,
     fetchImpl,
   });
   if (!res.ok || !res.data?.access_token) {
@@ -1847,7 +1960,7 @@ export async function exchangeCodexCode({ code, redirectUri, codeVerifier, proxy
   };
 }
 
-export async function refreshCodexToken({ refreshToken, proxyUrl = null, proxyAgent = null, fetchImpl = globalThis.fetch }) {
+export async function refreshCodexToken({ refreshToken, proxyUrl = null, proxyAgent = null, allowDirect = false, exitGeo = null, fetchImpl = globalThis.fetch }) {
   const cleanRefresh = typeof refreshToken === 'string' ? refreshToken.trim() : '';
   if (!cleanRefresh) throw fail('TOKEN_INVALID', '缺少 Codex Refresh Token。');
   const form = new URLSearchParams({
@@ -1861,11 +1974,13 @@ export async function refreshCodexToken({ refreshToken, proxyUrl = null, proxyAg
     headers: {
       'Content-Type': 'application/x-www-form-urlencoded',
       Accept: 'application/json',
-      'User-Agent': 'DingtuDesktop/0.2.0',
+      'User-Agent': CODEX_CLI_USER_AGENT,
     },
     body: form.toString(),
     proxyUrl,
     proxyAgent,
+    allowDirect,
+    exitGeo,
     fetchImpl,
   });
   if (!res.ok || !res.data?.access_token) {
@@ -1880,7 +1995,7 @@ export async function refreshCodexToken({ refreshToken, proxyUrl = null, proxyAg
   };
 }
 
-export async function refreshClaudeCodeToken({ refreshToken, proxyUrl = null, proxyAgent = null, fetchImpl = globalThis.fetch }) {
+export async function refreshClaudeCodeToken({ refreshToken, proxyUrl = null, proxyAgent = null, allowDirect = false, exitGeo = null, fetchImpl = globalThis.fetch }) {
   const cleanRefresh = typeof refreshToken === 'string' ? refreshToken.trim() : '';
   if (!cleanRefresh) throw fail('TOKEN_INVALID', '缺少 Claude Code Refresh Token。');
   let lastErr = null;
@@ -1892,7 +2007,7 @@ export async function refreshClaudeCodeToken({ refreshToken, proxyUrl = null, pr
         headers: {
           'Content-Type': 'application/json',
           Accept: 'application/json',
-          'User-Agent': 'DingtuDesktop/0.2.0',
+          'User-Agent': CLAUDE_CODE_USER_AGENT,
         },
         body: {
           grant_type: 'refresh_token',
@@ -1901,6 +2016,8 @@ export async function refreshClaudeCodeToken({ refreshToken, proxyUrl = null, pr
         },
         proxyUrl,
         proxyAgent,
+        allowDirect,
+        exitGeo,
         fetchImpl,
       });
       if (res.ok && res.data?.access_token) {
@@ -1927,6 +2044,8 @@ export async function refreshKiroToken({
   authMethod = '',
   proxyUrl = null,
   proxyAgent = null,
+  allowDirect = false,
+  exitGeo = null,
   fetchImpl = globalThis.fetch,
 }) {
   const cleanRefresh = typeof refreshToken === 'string' ? refreshToken.trim() : '';
@@ -1937,10 +2056,12 @@ export async function refreshKiroToken({
     const res = await httpRequestWithProxy({
       url: `https://prod.${safeRegion}.auth.desktop.kiro.dev/refreshToken`,
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': KIRO_CLIENT_USER_AGENT },
       body: { refreshToken: cleanRefresh },
       proxyUrl,
       proxyAgent,
+      allowDirect,
+      exitGeo,
       fetchImpl,
     });
     if (!res.ok || !res.data?.accessToken) {
@@ -1957,7 +2078,7 @@ export async function refreshKiroToken({
   const res = await httpRequestWithProxy({
     url: `https://oidc.${safeRegion}.amazonaws.com/token`,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': KIRO_CLIENT_USER_AGENT },
     body: {
       clientId,
       clientSecret,
@@ -1966,6 +2087,8 @@ export async function refreshKiroToken({
     },
     proxyUrl,
     proxyAgent,
+    allowDirect,
+    exitGeo,
     fetchImpl,
   });
   if (!res.ok || !res.data?.accessToken) {
@@ -1979,14 +2102,16 @@ export async function refreshKiroToken({
   };
 }
 
-export async function fetchGoogleUserInfo({ accessToken, proxyUrl = null, proxyAgent = null, fetchImpl = globalThis.fetch }) {
+export async function fetchGoogleUserInfo({ accessToken, proxyUrl = null, proxyAgent = null, allowDirect = false, exitGeo = null, fetchImpl = globalThis.fetch }) {
   if (!accessToken) return null;
   const res = await httpRequestWithProxy({
     url: GOOGLE_USERINFO_URL,
     method: 'GET',
-    headers: { Authorization: `Bearer ${accessToken}` },
+    headers: { Authorization: `Bearer ${accessToken}`, 'User-Agent': ANTIGRAVITY_USER_AGENT },
     proxyUrl,
     proxyAgent,
+    allowDirect,
+    exitGeo,
     fetchImpl,
   });
   if (!res.ok || !res.data) return null;
@@ -2046,18 +2171,20 @@ function toFiniteCopilotNumber(value) {
   return null;
 }
 
-export async function fetchCopilotQuota({ accessToken, proxyUrl = null, proxyAgent = null, fetchImpl = globalThis.fetch }) {
+export async function fetchCopilotQuota({ accessToken, proxyUrl = null, proxyAgent = null, allowDirect = false, exitGeo = null, fetchImpl = globalThis.fetch }) {
   if (!accessToken) throw fail('TOKEN_INVALID', '缺少 GitHub Copilot Token。');
   const res = await httpRequestWithProxy({
     url: 'https://api.github.com/copilot_internal/user',
     headers: {
       Accept: 'application/json',
       Authorization: `Bearer ${accessToken}`,
-      'User-Agent': 'GithubCopilot/1.250.0',
+      'User-Agent': GITHUB_COPILOT_USER_AGENT,
       'X-GitHub-Api-Version': '2022-11-28',
     },
     proxyUrl,
     proxyAgent,
+    allowDirect,
+    exitGeo,
     fetchImpl,
   });
   if (!res.ok || !res.data) {
@@ -2882,6 +3009,8 @@ export async function probeAntigravityValidationUrl({
   accessToken,
   proxyUrl = null,
   proxyAgent = null,
+  allowDirect = false,
+  exitGeo = null,
   fetchImpl = globalThis.fetch,
   endpoints = CLOUD_CODE_ENDPOINTS,
   requestTimeoutMs = 5_000,
@@ -2941,6 +3070,8 @@ export async function probeAntigravityValidationUrl({
           },
           proxyUrl,
           proxyAgent: effectiveAgent,
+          allowDirect,
+          exitGeo,
           timeoutMs: loadTimeout,
           retryDelaysMs: [],
           fetchImpl,
@@ -3007,6 +3138,8 @@ export async function probeAntigravityValidationUrl({
             body: epProjectId ? { project: epProjectId } : {},
             proxyUrl,
             proxyAgent: effectiveAgent,
+            allowDirect,
+            exitGeo,
             timeoutMs: summaryTimeout,
             retryDelaysMs: [],
             fetchImpl,
@@ -3085,6 +3218,8 @@ export async function fetchAntigravityQuota({
   accessToken,
   proxyUrl = null,
   proxyAgent = null,
+  allowDirect = false,
+  exitGeo = null,
   fetchImpl = globalThis.fetch,
   nowMs = Date.now(),
   healthNow = Date.now,
@@ -3151,6 +3286,8 @@ export async function fetchAntigravityQuota({
         },
         proxyUrl,
         proxyAgent: effectiveAgent,
+        allowDirect,
+        exitGeo,
         timeoutMs: loadTimeout,
         retryDelaysMs: effectiveRetryDelays,
         fetchImpl,
@@ -3227,6 +3364,8 @@ export async function fetchAntigravityQuota({
         body,
         proxyUrl,
         proxyAgent: effectiveAgent,
+        allowDirect,
+        exitGeo,
         timeoutMs: summaryTimeout,
         retryDelaysMs: effectiveSummaryRetryDelays,
         fetchImpl,
@@ -3263,6 +3402,8 @@ export async function fetchAntigravityQuota({
             body,
             proxyUrl,
             proxyAgent: effectiveAgent,
+            allowDirect,
+            exitGeo,
             timeoutMs: modelsTimeout,
             retryDelaysMs: effectiveRetryDelays,
             fetchImpl,
@@ -3464,6 +3605,7 @@ export function createOAuthAccountFlowManager({
   openWebLoginWindow = null,
   proxyUrlProvider = () => null,
   environmentModeProvider = () => 'safe_tunnel',
+  exitGeoProvider = () => null,
   resolveOAuthProfile = null,
   verifyProfileRootDir = null,
   onAccountAuthorized = async () => null,
@@ -3533,6 +3675,19 @@ export function createOAuthAccountFlowManager({
     return isTunnelEnvironmentMode(environmentModeProvider()) ? proxyUrlProvider() : null;
   }
 
+  function effectiveAllowDirect() {
+    return !isTunnelEnvironmentMode(environmentModeProvider());
+  }
+
+  function effectiveExitGeo() {
+    if (effectiveAllowDirect()) return null;
+    try {
+      return exitGeoProvider?.() || null;
+    } catch {
+      return null;
+    }
+  }
+
   function sanitizeFlow(flow) {
     return Object.freeze({
       flowId: flow.flowId,
@@ -3579,6 +3734,8 @@ export function createOAuthAccountFlowManager({
     flow.completing = true;
     try {
       const proxyUrl = effectiveProxyUrl();
+      const allowDirect = effectiveAllowDirect();
+      const exitGeo = effectiveExitGeo();
       const isGeminiCli = flow.appId === 'gemini-cli';
       const tokens = isGeminiCli
         ? await exchangeGeminiCliCode({
@@ -3586,19 +3743,23 @@ export function createOAuthAccountFlowManager({
           redirectUri: flow.redirectUri,
           codeVerifier: flow.codeVerifier,
           proxyUrl,
+          allowDirect,
+          exitGeo,
           fetchImpl,
         })
         : await exchangeAntigravityCode({
           code,
           redirectUri: flow.redirectUri,
           proxyUrl,
+          allowDirect,
+          exitGeo,
           fetchImpl,
         });
-      const userInfo = await fetchGoogleUserInfo({ accessToken: tokens.accessToken, proxyUrl, fetchImpl }).catch(() => null);
+      const userInfo = await fetchGoogleUserInfo({ accessToken: tokens.accessToken, proxyUrl, allowDirect, exitGeo, fetchImpl }).catch(() => null);
       let quotaMeta = null;
       let quotaErr = null;
       try {
-        quotaMeta = await fetchAntigravityQuota({ accessToken: tokens.accessToken, proxyUrl, fetchImpl, onAudit });
+        quotaMeta = await fetchAntigravityQuota({ accessToken: tokens.accessToken, proxyUrl, allowDirect, exitGeo, fetchImpl, onAudit });
       } catch (err) {
         quotaErr = err;
       }
@@ -3669,11 +3830,15 @@ export function createOAuthAccountFlowManager({
     flow.completing = true;
     try {
       const proxyUrl = effectiveProxyUrl();
+      const allowDirect = effectiveAllowDirect();
+      const exitGeo = effectiveExitGeo();
       const tokens = await exchangeCodexCode({
         code,
         redirectUri: flow.redirectUri,
         codeVerifier: flow.codeVerifier,
         proxyUrl,
+        allowDirect,
+        exitGeo,
         fetchImpl,
       });
       const idPayload = decodeJwtPayloadSafe(tokens.idToken) || {};
@@ -3946,6 +4111,8 @@ export function createOAuthAccountFlowManager({
 
     if (appId === 'copilot') {
       const proxyUrl = effectiveProxyUrl();
+      const allowDirect = effectiveAllowDirect();
+      const exitGeo = effectiveExitGeo();
       const form = new URLSearchParams({
         client_id: COPILOT_VSCODE_CLIENT_ID,
         scope: 'read:user',
@@ -3956,9 +4123,12 @@ export function createOAuthAccountFlowManager({
         headers: {
           Accept: 'application/json',
           'Content-Type': 'application/x-www-form-urlencoded',
+          'User-Agent': GITHUB_COPILOT_USER_AGENT,
         },
         body: form.toString(),
         proxyUrl,
+        allowDirect,
+        exitGeo,
         fetchImpl,
       });
       if (!devRes.ok || !devRes.data?.device_code || !devRes.data?.user_code) {
@@ -4000,27 +4170,34 @@ export function createOAuthAccountFlowManager({
             headers: {
               Accept: 'application/json',
               'Content-Type': 'application/x-www-form-urlencoded',
+              'User-Agent': GITHUB_COPILOT_USER_AGENT,
             },
             body: tokForm.toString(),
             proxyUrl: effectiveProxyUrl(),
+            allowDirect: effectiveAllowDirect(),
+            exitGeo: effectiveExitGeo(),
             fetchImpl,
           });
           if (flow.status !== 'pending') return;
           if (tokRes.data?.access_token) {
             const accessToken = tokRes.data.access_token;
             const curProxy = effectiveProxyUrl();
+            const curAllowDirect = effectiveAllowDirect();
+            const curExitGeo = effectiveExitGeo();
             const userRes = await httpRequestWithProxy({
               url: GITHUB_USER_URL,
               method: 'GET',
               headers: {
                 Authorization: `Bearer ${accessToken}`,
                 Accept: 'application/vnd.github+json',
-                'User-Agent': 'DingtuDesktop/0.2.0',
+                'User-Agent': GITHUB_COPILOT_USER_AGENT,
               },
               proxyUrl: curProxy,
+              allowDirect: curAllowDirect,
+              exitGeo: curExitGeo,
               fetchImpl,
             }).catch(() => null);
-            const quotaMeta = await fetchCopilotQuota({ accessToken, proxyUrl: curProxy, fetchImpl }).catch(() => null);
+            const quotaMeta = await fetchCopilotQuota({ accessToken, proxyUrl: curProxy, allowDirect: curAllowDirect, exitGeo: curExitGeo, fetchImpl }).catch(() => null);
             const login = userRes?.data?.login || flow.alias;
             const email = userRes?.data?.email || null;
             const account = await onAccountAuthorized({
@@ -4075,11 +4252,13 @@ export function createOAuthAccountFlowManager({
 
     if (appId === 'kiro') {
       const proxyUrl = effectiveProxyUrl();
+      const allowDirect = effectiveAllowDirect();
+      const exitGeo = effectiveExitGeo();
       const oidcBase = `https://oidc.${KIRO_DEFAULT_REGION}.amazonaws.com`;
       const regRes = await httpRequestWithProxy({
         url: `${oidcBase}/client/register`,
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': KIRO_CLIENT_USER_AGENT },
         body: {
           clientName: 'Dingtu Workbench',
           clientType: 'public',
@@ -4092,6 +4271,8 @@ export function createOAuthAccountFlowManager({
           ],
         },
         proxyUrl,
+        allowDirect,
+        exitGeo,
         fetchImpl,
       });
       if (!regRes.ok || !regRes.data?.clientId || !regRes.data?.clientSecret) {
@@ -4101,9 +4282,11 @@ export function createOAuthAccountFlowManager({
       const devRes = await httpRequestWithProxy({
         url: `${oidcBase}/device_authorization`,
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': KIRO_CLIENT_USER_AGENT },
         body: { clientId, clientSecret, startUrl: KIRO_START_URL },
         proxyUrl,
+        allowDirect,
+        exitGeo,
         fetchImpl,
       });
       if (!devRes.ok || !devRes.data?.deviceCode || !devRes.data?.userCode) {
@@ -4140,7 +4323,7 @@ export function createOAuthAccountFlowManager({
           const tokRes = await httpRequestWithProxy({
             url: `${oidcBase}/token`,
             method: 'POST',
-            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': KIRO_CLIENT_USER_AGENT },
             body: {
               clientId: flow.clientId,
               clientSecret: flow.clientSecret,
@@ -4148,6 +4331,8 @@ export function createOAuthAccountFlowManager({
               grantType: 'urn:ietf:params:oauth:grant-type:device_code',
             },
             proxyUrl: effectiveProxyUrl(),
+            allowDirect: effectiveAllowDirect(),
+            exitGeo: effectiveExitGeo(),
             fetchImpl,
           });
           if (flow.status !== 'pending') return;
@@ -4314,9 +4499,14 @@ export function createOAuthAccountFlowManager({
         flow.disposeWindow = handle?.close || null;
         flow.focusWindowHandle = typeof handle?.focus === 'function' ? handle.focus : null;
         flow.captureNowHandle = typeof handle?.captureNow === 'function' ? handle.captureNow : null;
+        if (flow.status !== 'pending') {
+          closeFlowHandles(flow);
+        }
       } catch (err) {
-        flow.status = 'failed';
-        flow.error = err?.message || '无法打开内置登录窗口。';
+        if (flow.status === 'pending') {
+          flow.status = 'failed';
+          flow.error = err?.message || '无法打开内置登录窗口。';
+        }
         closeFlowHandles(flow);
       }
       return sanitizeFlow(flow);
@@ -4402,10 +4592,22 @@ export function createOAuthAccountFlowManager({
     return Object.freeze({ cancelled: true, status: sanitizeFlow(flow) });
   }
 
-  function dispose() {
-    for (const flow of flows.values()) {
+  function cancelAll({ reason = '已取消 OAuth 授权。' } = {}) {
+    let count = 0;
+    const message = typeof reason === 'string' && reason.trim() ? reason.trim() : '已取消 OAuth 授权。';
+    for (const flow of [...flows.values()]) {
+      if (flow.status === 'pending') {
+        flow.status = 'cancelled';
+        flow.error = message;
+        count += 1;
+      }
       closeFlowHandles(flow);
     }
+    return count;
+  }
+
+  function dispose() {
+    cancelAll({ reason: '应用正在关闭，已取消 OAuth 授权。' });
     flows.clear();
   }
 
@@ -4416,6 +4618,7 @@ export function createOAuthAccountFlowManager({
     captureNow,
     focusWindow,
     cancel,
+    cancelAll,
     dispose,
   });
 }

@@ -1,5 +1,6 @@
 import { Resolver, lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
+import { getServerAlignedNow } from './control-client.mjs';
 import { computeNetworkTopologyFingerprint } from './host-network-topology.mjs';
 import { resolvePhysicalHostDns } from './safe-environment.mjs';
 import { measureTcpConnectMs } from './telemetry-sync.mjs';
@@ -8,7 +9,7 @@ const fail = (code, message) => Object.assign(new Error(message), { code });
 const allowedErrors = new Set([
   'ACCOUNT_DISABLED', 'DEVICE_LIMIT_REACHED', 'DEVICE_LIMIT_NOT_CONFIGURED',
   'IDENTITY_UNAVAILABLE', 'SESSION_INVALID', 'REFRESH_REPLAY', 'AUTH_REQUIRED',
-  'CONFIG_AUTHORIZATION_INVALID', 'SUBSCRIPTION_DISABLED', 'INSUFFICIENT_SCOPE',
+  'CONFIG_AUTHORIZATION_INVALID', 'SUBSCRIPTION_DISABLED', 'TRAFFIC_QUOTA_EXHAUSTED', 'INSUFFICIENT_SCOPE',
   'PRODUCTION_MAPPING_NOT_READY', 'BRIDGE_UNAVAILABLE', 'PRODUCTION_LEASE_UNAVAILABLE',
   'PROXY_CONFIG_INVALID', 'PROXY_CONFIG_UNAVAILABLE', 'PROXY_CONFIG_WRITE_FAILED',
   'PROXY_START_CANCELLED', 'PROXY_PORT_IN_USE', 'PROXY_START_FAILED', 'PROXY_START_PENDING',
@@ -20,7 +21,7 @@ const allowedErrors = new Set([
 const fatalRenewalErrors = new Set([
   'ACCOUNT_DISABLED', 'DEVICE_LIMIT_REACHED', 'DEVICE_LIMIT_NOT_CONFIGURED',
   'IDENTITY_UNAVAILABLE', 'SESSION_INVALID', 'REFRESH_REPLAY', 'REFRESH_INVALID', 'AUTH_REQUIRED',
-  'SUBSCRIPTION_DISABLED', 'INSUFFICIENT_SCOPE',
+  'SUBSCRIPTION_DISABLED', 'TRAFFIC_QUOTA_EXHAUSTED', 'INSUFFICIENT_SCOPE',
   'PROXY_BINARY_UNAVAILABLE', 'PROXY_CONFIG_INVALID', 'PROXY_CONFIG_WRITE_FAILED',
   'PROXY_CONTROL_FAILED',
   'THIRD_PARTY_TUN_CONFLICT',
@@ -121,10 +122,11 @@ export function createProductionProxyController({
   onLatencySample = null,
   onOriginResolved = null,
   onBindingChanged = null,
+  environmentModeProvider = () => 'safe_tunnel',
   resolveHostIps = defaultResolveHostIps,
   resolvePhysicalDns = () => resolvePhysicalHostDns(),
   probeNetworkTopology = null,
-  now = Date.now, schedule = setTimeout, cancelSchedule = clearTimeout,
+  now = Date.now, serverNow = null, schedule = setTimeout, cancelSchedule = clearTimeout,
   scheduleInterval = setInterval, cancelInterval = clearInterval, watchdogIntervalMs = 15_000,
   preRefreshAccessMs = 180_000, retryDelayMs = 3_000, retryBackoffMs = null, minRetryRemainingMs = 5_000,
   probeOriginTcp = measureTcpConnectMs,
@@ -178,6 +180,7 @@ export function createProductionProxyController({
   let lastReportedHeartbeatKey = null;
   let currentConfigRevision = null;
   let currentBindingRevision = null;
+  let activeEnvironmentMode = null;
   let shuttingDown = false;
   let suppressHeartbeatDuringStop = false;
   let currentExpiresAtMs = null;
@@ -213,6 +216,24 @@ export function createProductionProxyController({
   const emitTelemetry = payload => { try { onTelemetryEvent?.(payload); } catch {} };
   const emitLatency = sample => { try { onLatencySample?.(sample); } catch {} };
   const emitOrigin = info => { try { onOriginResolved?.(info); } catch {} };
+  const resolveEnvironmentMode = () => {
+    const raw = environmentModeProvider?.();
+    return raw === 'own_network' ? 'own_network' : 'safe_tunnel';
+  };
+  const computeControllerTopologyFingerprint = (topology, physicalDns = null) => {
+    if (!topology || topology.physicalSource === 'none' || topology.physicalSource === 'nics_fallback') {
+      return null;
+    }
+    const iface = typeof topology.physicalInterface === 'string' ? topology.physicalInterface.trim().toLowerCase() : '';
+    const ipv4 = typeof topology.physicalIpv4 === 'string' ? topology.physicalIpv4.trim() : '';
+    if (!iface || !ipv4) return null;
+    return `${iface}|${ipv4}|pin:${topology?.thirdPartyTun?.detected === true ? '1' : '0'}`;
+  };
+  // Align all server-UTC lease/expiry comparisons to the observed server clock while keeping
+  // monotonic/local `now()` for relative elapsed timers and cooldown intervals.
+  const leaseNow = typeof serverNow === 'function'
+    ? serverNow
+    : (now === Date.now ? () => getServerAlignedNow() : now);
   const observeBindingRevision = nextRevision => {
     if (typeof nextRevision !== 'string' || !nextRevision.trim()) return;
     const clean = nextRevision.trim();
@@ -261,6 +282,13 @@ export function createProductionProxyController({
     if (typeof latestPhysicalDns === 'string' && latestPhysicalDns.trim()) {
       cachedPhysicalDns = latestPhysicalDns.trim();
     }
+    const deterministicPhysicalInterface = (physicalInterface
+      && topology?.physicalSource !== 'none'
+      && topology?.physicalSource !== 'nics_fallback')
+      ? physicalInterface
+      : null;
+    const topologyFingerprint = computeControllerTopologyFingerprint(topology, cachedPhysicalDns)
+      || computeNetworkTopologyFingerprint(topology, cachedPhysicalDns);
     const dnsT0 = now();
     const originIps = originHost ? await resolveHostIpsWithCache(originHost) : [];
     const dnsMs = originNeedsDns ? Math.max(0, now() - dnsT0) : null;
@@ -275,10 +303,10 @@ export function createProductionProxyController({
       originIp: originIps[0] || (isIP(originHost) !== 0 ? originHost : null),
       originPort,
       dnsMs,
-      physicalInterface,
+      physicalInterface: deterministicPhysicalInterface,
       physicalIpv4,
       physicalDns: cachedPhysicalDns,
-      topologyFingerprint: computeNetworkTopologyFingerprint(topology, cachedPhysicalDns),
+      topologyFingerprint,
     };
   }
 
@@ -308,7 +336,8 @@ export function createProductionProxyController({
     const next = queuedHeartbeat;
     queuedHeartbeat = null;
     const revSnapshot = currentConfigRevision;
-    const key = `${next.state}|${revSnapshot ?? ''}|${next.errorCode ?? ''}`;
+    const envMode = resolveEnvironmentMode();
+    const key = `${next.state}|${revSnapshot ?? ''}|${next.errorCode ?? ''}|${envMode}`;
     if (!next.allowDuplicate && key === lastReportedHeartbeatKey) {
       return;
     }
@@ -318,6 +347,7 @@ export function createProductionProxyController({
         configRevision: revSnapshot,
         localProxyState: next.state,
         errorCode: next.errorCode,
+        environmentMode: envMode,
       }))
       .then(result => {
         if (result?.invalidated === true) {
@@ -414,11 +444,16 @@ export function createProductionProxyController({
     lastLeaseExpiredStopAtMs = null;
     clearTimers();
     clearHeartbeatTimers();
+    queuedHeartbeat = null;
+    lastReportedHeartbeatKey = null;
+    currentConfigRevision = null;
+    activeEnvironmentMode = null;
     renewing = false;
     queuedImmediateRenew = false;
     queuedForceNewBackend = false;
     currentExpiresAtMs = null;
     renewAtMs = null;
+    cachedPhysicalDns = null;
     resetRuntimeWatchers();
     try { Promise.resolve(closeBrowsers()).catch(() => {}); } catch {}
     return proxy.stop();
@@ -430,11 +465,16 @@ export function createProductionProxyController({
     lastLeaseExpiredStopAtMs = null;
     clearTimers();
     clearHeartbeatTimers();
+    queuedHeartbeat = null;
+    lastReportedHeartbeatKey = null;
+    currentConfigRevision = null;
+    activeEnvironmentMode = null;
     renewing = false;
     queuedImmediateRenew = false;
     queuedForceNewBackend = false;
     currentExpiresAtMs = null;
     renewAtMs = null;
+    cachedPhysicalDns = null;
     resetRuntimeWatchers();
     try { await Promise.resolve(closeBrowsers()).catch(() => {}); } catch {}
     if (typeof proxy.stopAndWait === 'function') {
@@ -443,18 +483,22 @@ export function createProductionProxyController({
     return proxy.stop();
   }
 
-  async function shutdownAndReport({ timeoutMs = shutdownHeartbeatTimeoutMs } = {}) {
+  async function shutdownAndReport({ timeoutMs = shutdownHeartbeatTimeoutMs, stopTimeoutMs = 1200 } = {}) {
     if (shuttingDown) return { ok: false, skipped: true, reason: 'already_shutting_down' };
     shuttingDown = true;
     const boundedTimeoutMs = Math.max(50, Math.min(800, Number(timeoutMs) || 800));
+    const boundedStopTimeoutMs = Math.max(100, Math.min(2000, Number(stopTimeoutMs) || 1200));
     const revisionSnapshot = currentConfigRevision;
+    const envMode = resolveEnvironmentMode();
     queuedHeartbeat = null;
     clearHeartbeatTimers();
-    stop();
+    const stopPromise = Promise.resolve(stopAndWait(boundedStopTimeoutMs)).catch(() => {});
     if (typeof auth?.sendTunnelHeartbeat !== 'function') {
+      await stopPromise;
       return { ok: false, skipped: true, reason: 'unsupported' };
     }
     if (typeof auth?.snapshot === 'function' && auth.snapshot()?.status !== 'authenticated') {
+      await stopPromise;
       return { ok: false, skipped: true, reason: 'signed_out' };
     }
     const requestTimeoutMs = Math.max(50, Math.min(700, boundedTimeoutMs));
@@ -470,6 +514,7 @@ export function createProductionProxyController({
         configRevision: revisionSnapshot,
         localProxyState: 'stopped',
         errorCode: null,
+        environmentMode: envMode,
         timeoutMs: requestTimeoutMs,
         skipRefresh: true,
       }))
@@ -480,22 +525,23 @@ export function createProductionProxyController({
         status: error?.status ?? 0,
         retryable: true,
       }));
-    try {
-      return await Promise.race([send, ceiling]);
-    } finally {
+    const heartbeatPromise = Promise.race([send, ceiling]).finally(() => {
       if (ceilingTimer !== null) {
         cancelSchedule(ceilingTimer);
         ceilingTimer = null;
       }
-    }
+    });
+    const [, heartbeatResult] = await Promise.all([stopPromise, heartbeatPromise]);
+    return heartbeatResult;
   }
+
   function armLeaseTimers(expiresAtIso, activeEpoch) {
     clearTimers();
     const until = Date.parse(expiresAtIso);
     if (!Number.isFinite(until)) return;
     currentExpiresAtMs = until;
     if (typeof proxy.reloadConfig !== 'function') return;
-    const ttl = until - now();
+    const ttl = until - leaseNow();
     if (ttl <= 0) {
       audit('proxy_renewal_failed', { code: 'PROXY_CONFIG_UNAVAILABLE' });
       stop();
@@ -503,7 +549,7 @@ export function createProductionProxyController({
     }
 
     const delay = computeRenewalDelayMs(ttl);
-    renewAtMs = now() + delay;
+    renewAtMs = leaseNow() + delay;
     renewTimer = schedule(() => {
       renewTimer = null;
       void renew(activeEpoch);
@@ -513,7 +559,7 @@ export function createProductionProxyController({
     hardDeadlineTimer = schedule(() => {
       hardDeadlineTimer = null;
       if (activeEpoch !== epoch || !proxy.isRunning()) return;
-      if (currentExpiresAtMs !== null && now() >= currentExpiresAtMs) {
+      if (currentExpiresAtMs !== null && leaseNow() >= currentExpiresAtMs) {
         const expiredAt = now();
         audit('proxy_renewal_failed', { code: 'PROXY_CONFIG_UNAVAILABLE' });
         emitTelemetry({
@@ -539,15 +585,16 @@ export function createProductionProxyController({
           resetRuntimeWatchers();
           return;
         }
-        const t = now();
+        const t = leaseNow();
         if (currentExpiresAtMs !== null && t >= currentExpiresAtMs) {
+          const localExpiredAt = now();
           audit('proxy_lease_expired', { code: 'PROXY_LEASE_EXPIRED' });
           emitTelemetry({
             category: 'tunnel', action: 'lease_expired', stage: 'lease_renew',
             status: 'error', errorCode: 'PROXY_LEASE_EXPIRED', retryable: false,
           });
           stop();
-          lastLeaseExpiredStopAtMs = t;
+          lastLeaseExpiredStopAtMs = localExpiredAt;
           return;
         }
         if (renewAtMs !== null && t >= renewAtMs && !renewing && !pending) {
@@ -590,7 +637,7 @@ export function createProductionProxyController({
       const topology = await Promise.resolve(probeNetworkTopology({ forceRefresh: true })).catch(() => null);
       if (activeEpoch !== epoch || !proxy.isRunning() || pending) return;
       const latestDns = typeof resolvePhysicalDns === 'function' ? resolvePhysicalDns() : null;
-      const nextFp = computeNetworkTopologyFingerprint(topology, latestDns);
+      const nextFp = computeControllerTopologyFingerprint(topology, latestDns);
       // Ignore transient disconnected gaps (no active physical NIC) while switching Wi-Fi / hotspot.
       if (!nextFp) return;
       if (!activeTopologyFingerprint) {
@@ -831,11 +878,11 @@ export function createProductionProxyController({
     if (proxy.status?.()?.state === 'starting') {
       queuedImmediateRenew = true;
       if (forceNewBackend) queuedForceNewBackend = true;
-      const remaining = currentExpiresAtMs !== null ? currentExpiresAtMs - now() : 0;
+      const remaining = currentExpiresAtMs !== null ? currentExpiresAtMs - leaseNow() : 0;
       if (remaining > minRetryRemainingMs) {
         if (renewTimer !== null) { cancelSchedule(renewTimer); renewTimer = null; }
         const waitMs = Math.min(500, Math.max(100, remaining - 2_000));
-        renewAtMs = now() + waitMs;
+        renewAtMs = leaseNow() + waitMs;
         renewTimer = schedule(() => {
           renewTimer = null;
           const forceNext = queuedForceNewBackend || forceNewBackend;
@@ -858,17 +905,28 @@ export function createProductionProxyController({
       if (!binary || !hasBinary(binary)) {
         throw fail('PROXY_BINARY_UNAVAILABLE', '本机内核不可用。');
       }
-      if (currentExpiresAtMs !== null && now() >= currentExpiresAtMs) {
+      if (currentExpiresAtMs !== null && leaseNow() >= currentExpiresAtMs) {
         throw fail('PROXY_CONFIG_UNAVAILABLE', '连接租约已到期。');
       }
       if (typeof auth.refreshIfExpiringWithin === 'function') {
         await auth.refreshIfExpiringWithin(preRefreshAccessMs);
       }
       if (activeEpoch !== epoch) return;
+      const requestedMode = resolveEnvironmentMode();
+      if (activeEnvironmentMode && requestedMode !== activeEnvironmentMode) {
+        stop();
+        return;
+      }
       const transport = await loadTransport();
-      if (activeEpoch !== epoch) return;
-      const envelope = await auth.productionConfig(transport, { stageOverride: 'lease_renew' });
-      if (activeEpoch !== epoch) return;
+      if (activeEpoch !== epoch || resolveEnvironmentMode() !== requestedMode) {
+        stop();
+        return;
+      }
+      const envelope = await auth.productionConfig(transport, { stageOverride: 'lease_renew', environmentMode: requestedMode });
+      if (activeEpoch !== epoch || resolveEnvironmentMode() !== requestedMode) {
+        stop();
+        return;
+      }
       if (envelope?.data_source !== 'production' || !envelope.config
           || typeof envelope.expiresAt !== 'string') {
         throw fail('PROXY_CONFIG_INVALID', '生产配置校验失败。');
@@ -880,7 +938,7 @@ export function createProductionProxyController({
         bindingRevision: envelope.bindingRevision,
       });
       const originMeta = await inspectOriginMetadata(envelope.config);
-      if (activeEpoch !== epoch) {
+      if (activeEpoch !== epoch || resolveEnvironmentMode() !== requestedMode) {
         stop();
         return;
       }
@@ -930,7 +988,7 @@ export function createProductionProxyController({
       if (activeEpoch !== epoch) return;
       const code = error?.code || 'PROXY_CONFIG_UNAVAILABLE';
       const renewMs = Math.max(0, now() - renewT0);
-      const remaining = currentExpiresAtMs !== null ? currentExpiresAtMs - now() : 0;
+      const remaining = currentExpiresAtMs !== null ? currentExpiresAtMs - leaseNow() : 0;
       const canRetry = !fatalRenewalErrors.has(code) && proxy.isRunning() && remaining > minRetryRemainingMs;
       if (canRetry) {
         consecutiveRenewalFailures += 1;
@@ -948,7 +1006,7 @@ export function createProductionProxyController({
         const stepDelay = backoffSteps[Math.min(consecutiveRenewalFailures - 1, backoffSteps.length - 1)];
         const baseDelay = code === 'PROXY_START_PENDING' ? 500 : stepDelay;
         const nextDelay = Math.min(baseDelay, Math.max(200, remaining - 2_000));
-        renewAtMs = now() + nextDelay;
+        renewAtMs = leaseNow() + nextDelay;
         renewTimer = schedule(() => {
           renewTimer = null;
           void renew(activeEpoch, { forceNewBackend });
@@ -1043,7 +1101,8 @@ export function createProductionProxyController({
       }
       return;
     }
-    if (currentExpiresAtMs !== null && t >= currentExpiresAtMs) {
+    const leaseTime = leaseNow();
+    if (currentExpiresAtMs !== null && leaseTime >= currentExpiresAtMs) {
       audit('proxy_lease_expired', { code: 'PROXY_LEASE_EXPIRED' });
       emitTelemetry({
         category: 'tunnel', action: 'lease_expired_on_resume', stage: 'lease_renew',
@@ -1059,7 +1118,7 @@ export function createProductionProxyController({
       }
       return;
     }
-    if (!force && renewAtMs !== null && t < renewAtMs) return;
+    if (!force && renewAtMs !== null && leaseTime < renewAtMs) return;
     audit('proxy_resume_renewal', {});
     if (renewTimer !== null) { cancelSchedule(renewTimer); renewTimer = null; }
     if (force) {
@@ -1146,14 +1205,15 @@ export function createProductionProxyController({
     queuedForceNewBackend = false;
     audit('proxy_start_requested', {});
     try {
+      const requestedMode = resolveEnvironmentMode();
       if (typeof auth.refreshIfExpiringWithin === 'function') {
         await auth.refreshIfExpiringWithin(preRefreshAccessMs);
       }
-      if (startedEpoch !== epoch) throw fail('PROXY_START_CANCELLED', '已取消本地连接。');
+      if (startedEpoch !== epoch || resolveEnvironmentMode() !== requestedMode) throw fail('PROXY_START_CANCELLED', '已取消本地连接。');
       const transport = await loadTransport();
-      if (startedEpoch !== epoch) throw fail('PROXY_START_CANCELLED', '已取消本地连接。');
-      const envelope = await auth.productionConfig(transport);
-      if (startedEpoch !== epoch) throw fail('PROXY_START_CANCELLED', '已取消本地连接。');
+      if (startedEpoch !== epoch || resolveEnvironmentMode() !== requestedMode) throw fail('PROXY_START_CANCELLED', '已取消本地连接。');
+      const envelope = await auth.productionConfig(transport, { environmentMode: requestedMode });
+      if (startedEpoch !== epoch || resolveEnvironmentMode() !== requestedMode) throw fail('PROXY_START_CANCELLED', '已取消本地连接。');
       if (envelope?.data_source !== 'production' || !envelope.config
           || typeof envelope.expiresAt !== 'string') {
         throw fail('PROXY_CONFIG_INVALID', '生产配置校验失败。');
@@ -1166,13 +1226,14 @@ export function createProductionProxyController({
       });
       const originMeta = await inspectOriginMetadata(envelope.config);
       preparedDnsMs = originMeta.dnsMs ?? null;
-      if (startedEpoch !== epoch) throw fail('PROXY_START_CANCELLED', '已取消本地连接。');
+      if (startedEpoch !== epoch || resolveEnvironmentMode() !== requestedMode) throw fail('PROXY_START_CANCELLED', '已取消本地连接。');
       const started = await proxy.startConfig({
         binary,
         config: envelope.config,
         configPath,
         expiresAt: envelope.expiresAt,
       });
+      activeEnvironmentMode = requestedMode;
       consecutiveRenewalFailures = 0;
       consecutiveOriginTcpTimeouts = 0;
       resetDeadSlotSignals();
@@ -1204,6 +1265,9 @@ export function createProductionProxyController({
       );
       wrapped.status = error?.status;
       wrapped.requestId = error?.requestId;
+      if (error?.details && typeof error.details === 'object' && !Array.isArray(error.details)) {
+        wrapped.details = error.details;
+      }
       audit('proxy_start_failed', wrapped);
       if (!error?._telemetryRecorded) {
         const failStage = code === 'PROXY_DNS_ERROR' ? 'dns_probe' : 'core_start';

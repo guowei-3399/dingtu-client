@@ -346,10 +346,12 @@ function projectOverviewTraffic(raw, customerRole) {
 }
 
 function projectOverview(payload) {
-  const allowed = ['data_source', 'generatedAt', 'customer', 'subscription', 'devices', 'egress', 'identities', 'identitiesTotal', 'identitiesTruncated', 'exitContext', 'traffic'];
+  const allowed = ['data_source', 'generatedAt', 'customer', 'subscription', 'devices', 'egress', 'identities', 'identitiesTotal', 'identitiesTruncated', 'exitContext', 'traffic', 'activeEnvironmentMode'];
   ownKeys(payload, allowed);
   if (payload.data_source !== 'real' || !date(payload.generatedAt) || !object(payload.customer) || !text(payload.customer.id, 200)
     || !['personal', 'enterprise'].includes(payload.customer.type) || !['owner', 'admin', 'member'].includes(payload.customer.role)) projectionError();
+  if (payload.activeEnvironmentMode !== undefined && payload.activeEnvironmentMode !== null
+    && !['safe_tunnel', 'own_network'].includes(payload.activeEnvironmentMode)) projectionError();
   for (const key of ['subscription', 'devices', 'egress']) {
     if (!object(payload[key])) projectionError();
   }
@@ -371,6 +373,7 @@ function projectOverview(payload) {
     identities, identitiesTotal: payload.identitiesTotal, identitiesTruncated: payload.identitiesTruncated };
   if (exitContext !== undefined) output.exitContext = exitContext;
   if (traffic !== undefined) output.traffic = traffic;
+  if (payload.activeEnvironmentMode !== undefined) output.activeEnvironmentMode = payload.activeEnvironmentMode;
   return output;
 }
 function projectOverviewIdentities(list) {

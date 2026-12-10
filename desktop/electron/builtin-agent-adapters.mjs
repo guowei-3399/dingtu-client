@@ -1,13 +1,22 @@
 const platforms = new Set(['windows', 'macos', 'linux']);
 const fail = (code, message = code) => Object.assign(new Error(message), { code });
-const env = Object.freeze({ HTTP_PROXY: '{{local.http}}', HTTPS_PROXY: '{{local.https}}', ALL_PROXY: '{{local.socks5}}', NO_PROXY: '{{local.host}}' });
-const electronProxyArgs = Object.freeze(['--proxy-server={{local.http}}', '--proxy-bypass-list=localhost;127.0.0.1;[::1];<local>']);
+const env = Object.freeze({
+  HTTP_PROXY: '{{local.http}}',
+  http_proxy: '{{local.http}}',
+  HTTPS_PROXY: '{{local.https}}',
+  https_proxy: '{{local.https}}',
+  ALL_PROXY: '{{local.socks5}}',
+  all_proxy: '{{local.socks5}}',
+  NO_PROXY: '{{local.host}}',
+  no_proxy: '{{local.host}}',
+});
+const electronProxyArgs = Object.freeze(['--proxy-server={{local.http}}', '--proxy-bypass-list=localhost;127.0.0.1;[::1]']);
 
 // Core baseline specs kept in exact legacy order for v1 contract tests.
 const coreSpecs = Object.freeze([
-  { id: 'claude-code', name: 'Claude Code', category: 'coding', relayProtocol: 'anthropic', adapter: 'env-launch', command: 'claude', names: { default: ['claude', 'claude.exe', 'claude.cmd'] } },
-  { id: 'codex-cli', name: 'Codex', category: 'coding', relayProtocol: 'openai', adapter: 'env-launch', command: 'codex', names: { default: ['codex', 'codex.exe', 'codex.cmd'] } },
-  { id: 'claude-desktop', name: 'Claude Desktop', category: 'general', relayProtocol: 'anthropic', adapter: 'electron-launch', command: 'claude', names: { windows: ['Claude.exe', 'claude'], macos: ['/Applications/Claude.app/Contents/MacOS/Claude', 'claude'], linux: ['claude', 'Claude.exe'] }, args: electronProxyArgs },
+  { id: 'claude-code', name: 'Claude Code', category: 'coding', relayProtocol: 'anthropic', adapter: 'env-launch', command: 'claude', names: { windows: ['claude.exe', 'claude.cmd', 'claude'], default: ['claude', 'claude.exe', 'claude.cmd'] } },
+  { id: 'codex-cli', name: 'Codex', category: 'coding', relayProtocol: 'openai', adapter: 'env-launch', command: 'codex', names: { windows: ['codex.cmd', 'codex.exe', 'codex'], default: ['codex', 'codex.exe', 'codex.cmd'] } },
+  { id: 'claude-desktop', name: 'Claude Desktop', category: 'general', relayProtocol: 'anthropic', adapter: 'electron-launch', command: 'claude', names: { windows: ['Claude.exe', 'claude-desktop.exe'], macos: ['/Applications/Claude.app/Contents/MacOS/Claude', 'claude'], linux: ['claude', 'Claude.exe'] }, args: electronProxyArgs },
   { id: 'claude-dot', name: 'Claude Dot', category: 'coding', relayProtocol: 'anthropic', adapter: 'electron-launch', command: 'claude-dot', names: { default: ['claude-dot', 'claude-dot.exe'] }, args: electronProxyArgs },
 ]);
 
@@ -21,8 +30,8 @@ const extendedSpecs = Object.freeze([
   { id: 'windsurf', name: 'Windsurf', category: 'coding', relayProtocol: 'openai', adapter: 'electron-launch', command: 'Windsurf', names: { windows: ['Windsurf.exe', 'windsurf.cmd', 'windsurf'], macos: ['/Applications/Windsurf.app/Contents/MacOS/Electron', 'windsurf'], linux: ['windsurf', 'Windsurf'] }, args: electronProxyArgs },
   { id: 'kiro', name: 'Kiro', category: 'coding', relayProtocol: 'anthropic', adapter: 'electron-launch', command: 'Kiro', names: { windows: ['Kiro.exe', 'kiro.cmd', 'kiro'], macos: ['/Applications/Kiro.app/Contents/MacOS/Electron', 'kiro'], linux: ['kiro', 'Kiro'] }, args: electronProxyArgs },
   { id: 'cursor', name: 'Cursor', category: 'coding', relayProtocol: 'openai', adapter: 'electron-launch', command: 'Cursor', names: { windows: ['Cursor.exe', 'cursor.cmd', 'cursor'], macos: ['/Applications/Cursor.app/Contents/MacOS/Cursor', 'cursor'], linux: ['cursor', 'Cursor'] }, args: electronProxyArgs },
-  { id: 'grok-cli', name: 'Grok CLI', category: 'coding', relayProtocol: 'xai', adapter: 'env-launch', command: 'grok', names: { default: ['grok', 'grok.cmd', 'grok.exe'] } },
-  { id: 'gemini-cli', name: 'Gemini CLI', category: 'coding', relayProtocol: 'gemini', adapter: 'env-launch', command: 'gemini', names: { default: ['gemini', 'gemini.cmd', 'gemini.exe'] } },
+  { id: 'grok-cli', name: 'Grok CLI', category: 'coding', relayProtocol: 'xai', adapter: 'env-launch', command: 'grok', names: { windows: ['grok.cmd', 'grok.exe', 'grok'], default: ['grok', 'grok.cmd', 'grok.exe'] } },
+  { id: 'gemini-cli', name: 'Gemini CLI', category: 'coding', relayProtocol: 'gemini', adapter: 'env-launch', command: 'gemini', names: { windows: ['gemini.cmd', 'gemini.exe', 'gemini'], default: ['gemini', 'gemini.cmd', 'gemini.exe'] } },
   { id: 'muse-desktop', name: 'Meta Muse (macOS)', category: 'task', relayProtocol: null, adapter: 'electron-launch', supportedPlatforms: ['macos'], command: '/Applications/Muse.app/Contents/MacOS/Muse', names: { macos: ['/Applications/Muse.app/Contents/MacOS/Muse', 'Muse'] }, args: electronProxyArgs },
 ]);
 

@@ -65,6 +65,7 @@ test('packaged preload executes in the restricted sandbox and exposes only immut
     site: {},
     portal: {},
     browser: {},
+    floatingCard: {},
   });
   assert.equal(Object.isFrozen(api), true);
   assert.equal(Object.isFrozen(api.localProxy), true);
@@ -76,6 +77,12 @@ test('packaged preload executes in the restricted sandbox and exposes only immut
   assert.equal(Object.isFrozen(api.site), true);
   assert.equal(Object.isFrozen(api.portal), true);
   assert.equal(Object.isFrozen(api.browser), true);
+  assert.equal(Object.isFrozen(api.floatingCard), true);
+  for (const op of ['floatingCard.status', 'floatingCard.toggle', 'floatingCard.refresh', 'floatingCard.focusMain']) {
+    const fRes = await api.floatingCard.invoke(op, {});
+    assert.equal(fRes.ok, true, `Expected ${op} to pass preload allowlist`);
+  }
+  assert.throws(() => api.floatingCard.invoke('floatingCard.eval'));
   for (const op of ['notifications.list', 'notifications.markRead', 'notifications.markAllRead', 'notifications.preferencesGet', 'notifications.preferencesUpdate']) {
     const nRes = await api.notifications.invoke(op, {});
     assert.equal(nRes.ok, true, `Expected ${op} to pass preload allowlist`);
@@ -90,13 +97,14 @@ test('packaged preload executes in the restricted sandbox and exposes only immut
     'accounts.list', 'accounts.importLocal', 'accounts.add', 'accounts.switch', 'accounts.refreshQuota', 'accounts.remove', 'accounts.detectAll',
     'accounts.oauthStart', 'accounts.oauthStatus', 'accounts.oauthSubmitCallback', 'accounts.oauthCancel',
     'accounts.importToken', 'accounts.importJson', 'accounts.exportJson', 'accounts.updateMeta', 'accounts.batchRemove',
+    'accounts.recycleList', 'accounts.recycleRestore', 'accounts.recyclePurge',
     'accounts.totpCompute', 'accounts.totpList', 'accounts.totpSave', 'accounts.totpRemove', 'accounts.totpImport', 'accounts.totpExport',
   ]) {
     const res = await api.accounts.invoke(op, {});
     assert.equal(res.ok, true, `Expected ${op} to pass preload allowlist`);
   }
   assert.throws(() => api.accounts.invoke('accounts.exec'));
-  for (const op of ['agent.adapters', 'agent.list', 'agent.inspect', 'agent.create', 'agent.ensure', 'agent.start', 'agent.stop', 'agent.remove', 'agent.closeApp', 'agent.isRunning']) {
+  for (const op of ['agent.adapters', 'agent.list', 'agent.inspect', 'agent.create', 'agent.ensure', 'agent.start', 'agent.stop', 'agent.remove', 'agent.closeApp', 'agent.isRunning', 'agent.pathsList', 'agent.pathPick', 'agent.pathSet', 'agent.pathClear']) {
     const aRes = await api.agent.invoke(op, {});
     assert.equal(aRes.ok, true, `Expected ${op} to pass preload allowlist`);
   }
@@ -108,7 +116,7 @@ test('packaged preload executes in the restricted sandbox and exposes only immut
   assert.throws(() => api.browser.open('claude', 'main', {}));
   assert.throws(() => api.browser.open('claude', 'main', { engine: 'safari' }));
   assert.throws(() => api.browser.open('claude', 'main', { appShell: true, evil: 1 }));
-  for (const target of ['recharge', 'pricing', 'console']) {
+  for (const target of ['recharge', 'pricing', 'console', 'register', 'renew', 'topup']) {
     const pRes = await api.portal.open(target);
     assert.equal(pRes.ok, true, `Expected portal target ${target} to pass preload allowlist`);
   }

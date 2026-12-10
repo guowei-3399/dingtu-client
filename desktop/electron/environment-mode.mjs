@@ -11,6 +11,7 @@ export const isTunnelEnvironmentMode = mode => mode === 'safe_tunnel';
  */
 export function createEnvironmentModeController({
   initialMode = 'safe_tunnel',
+  platform = process.platform,
   stopTunnel = async () => {},
   closeBrowsers = async () => {},
   onAudit = () => {},
@@ -58,7 +59,7 @@ export function createEnvironmentModeController({
       if (nextMode === mode) return snapshot();
       const previous = mode;
       await Promise.resolve(closeBrowsers()).catch(() => {});
-      if (nextMode === 'own_network' || previous !== 'own_network') {
+      if (nextMode === 'own_network' || previous !== nextMode) {
         await Promise.resolve(stopTunnel()).catch(() => {});
       }
       if (nextMode === 'own_network') {

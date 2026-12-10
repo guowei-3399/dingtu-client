@@ -9,6 +9,7 @@ import {
   decodeAntigravityGenMetadata,
   decodeStepMetadataInfo,
   normalizeModelDisplay,
+  resolveDefaultUsageDir,
 } from './local-usage-scanner.mjs';
 
 function encodeVarint(n) {
@@ -440,4 +441,35 @@ test('Codex parser prevents cached/reasoning double-counting, deduplicates repea
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
+});
+
+test('resolveDefaultUsageDir resolves Library/Application Support on macOS and .config on Linux when appDataDir is omitted', () => {
+  const macHome = '/Users/demo';
+  assert.equal(
+    resolveDefaultUsageDir('cursor', { homeDir: macHome, platform: 'darwin' }),
+    path.join(macHome, 'Library', 'Application Support', 'Cursor', 'User', 'globalStorage'),
+  );
+  assert.equal(
+    resolveDefaultUsageDir('windsurf', { homeDir: macHome, platform: 'macos' }),
+    path.join(macHome, 'Library', 'Application Support', 'Windsurf', 'User', 'globalStorage'),
+  );
+
+  const prevXdg = process.env.XDG_CONFIG_HOME;
+  delete process.env.XDG_CONFIG_HOME;
+  try {
+    const linuxHome = '/home/demo';
+    assert.equal(
+      resolveDefaultUsageDir('cursor', { homeDir: linuxHome, platform: 'linux' }),
+      path.join(linuxHome, '.config', 'Cursor', 'User', 'globalStorage'),
+    );
+  } finally {
+    if (prevXdg !== undefined) process.env.XDG_CONFIG_HOME = prevXdg;
+  }
+
+  const winHome = 'C:\\Users\\Demo';
+  const expectedWinBase = process.env.APPDATA || path.join(winHome, 'AppData', 'Roaming');
+  assert.equal(
+    resolveDefaultUsageDir('cursor', { homeDir: winHome, platform: 'win32' }),
+    path.join(expectedWinBase, 'Cursor', 'User', 'globalStorage'),
+  );
 });

@@ -7,13 +7,14 @@ export const AUTH_AUDIT_EVENTS = Object.freeze([
   'login_started', 'callback_received', 'session_exchange_succeeded', 'session_persisted',
   'login_failed', 'logout_started', 'logout_completed', 'account_read_started',
   'account_read_succeeded', 'account_read_failed',
-  'tunnel_authorization_received', 'tunnel_heartbeat_failed', 'proxy_start_requested', 'production_config_verified', 'proxy_start_failed',
+  'tunnel_authorization_received', 'tunnel_authorization_reauthorized', 'tunnel_heartbeat_failed', 'proxy_start_requested', 'production_config_verified', 'proxy_start_failed',
   'proxy_renewal_started', 'proxy_renewal_succeeded', 'proxy_renewal_retry_scheduled', 'proxy_renewal_failed',
   'proxy_fast_renewal_triggered', 'proxy_exit_probe_failed',
   'proxy_process_exited', 'proxy_resume_renewal', 'proxy_lease_expired',
   'proxy_network_topology_changed', 'proxy_resume_auto_reconnect_started',
   'proxy_resume_auto_reconnect_succeeded', 'proxy_resume_auto_reconnect_failed',
   'environment_mode_changed', 'ipc_operation_failed', 'process_exception',
+  'clock_skew_detected',
   'device_session_response', 'account_response',
   'antigravity_quota_probe', 'account_verification_detected',
   'account_verification_open', 'account_verification_complete',
@@ -135,6 +136,12 @@ export function sanitizeAuthAudit(event, details = {}) {
     if (['sanitized', 'credentials', 'cockpit'].includes(safeDetails.mode)) record.mode = safeDetails.mode;
     if (Number.isSafeInteger(safeDetails.count) && safeDetails.count >= 0 && safeDetails.count <= 1000) record.count = safeDetails.count;
     if (Number.isSafeInteger(safeDetails.skippedCount) && safeDetails.skippedCount >= 0 && safeDetails.skippedCount <= 1000) record.skippedCount = safeDetails.skippedCount;
+  }
+  if (event === 'clock_skew_detected') {
+    const skew = safeDetails.clock_skew_ms ?? safeDetails.clockSkewMs;
+    if (Number.isSafeInteger(skew) && skew >= -365 * 86_400_000 && skew <= 365 * 86_400_000) {
+      record.clock_skew_ms = skew;
+    }
   }
   return record;
 }

@@ -30,7 +30,7 @@ function validateApp(app) {
   if (!template.launch || template.launch.kind !== 'exec' || !Array.isArray(template.launch.argv) || !template.launch.argv.length
     || shellLike(template.launch.argv[0]) || !template.launch.argv.every(value => text(value, 200) && !/[\s\0]/.test(value))) throw fail('PROFILE_TEMPLATE_INVALID');
   const env = template.launch.env;
-  if (!env || typeof env !== 'object' || Array.isArray(env) || Object.keys(env).some(key => !['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'WS_PROXY', 'WSS_PROXY'].includes(key)
+  if (!env || typeof env !== 'object' || Array.isArray(env) || Object.keys(env).some(key => !['HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy', 'NO_PROXY', 'no_proxy', 'WS_PROXY', 'WSS_PROXY'].includes(key)
     || typeof env[key] !== 'string' || !proxyPlaceholders.test(env[key]))) throw fail('PROFILE_TEMPLATE_INVALID');
   const account = validateAccount(template.account);
   return { appId: app.appId, name: app.name, platform: app.platform, status: app.platformStatus, templateRevision: template.templateRevision, adapter: template.adapter, argv: [...template.launch.argv], env: { ...env }, account };

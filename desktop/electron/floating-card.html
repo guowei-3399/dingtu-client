@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'none'; connect-src 'none'; frame-ancestors 'none'; base-uri 'none'">
+  <title>定途 · 桌面额度悬浮卡</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f8fafc;
+      --card: #ffffff;
+      --border: rgba(15, 23, 42, 0.1);
+      --text: #0f172a;
+      --muted: #64748b;
+      --high: #16a34a;
+      --medium: #2563eb;
+      --low: #d97706;
+      --critical: #dc2626;
+      --pill-bg: #eef2ff;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f172a;
+        --card: #1e293b;
+        --border: rgba(255, 255, 255, 0.12);
+        --text: #f8fafc;
+        --muted: #94a3b8;
+        --pill-bg: rgba(59, 130, 246, 0.18);
+      }
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0; height: 100%; overflow: hidden;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg); color: var(--text); font-size: 12px;
+      user-select: none;
+    }
+    .shell {
+      display: flex; flex-direction: column; height: 100%;
+      border: 1px solid var(--border); border-radius: 12px; overflow: hidden;
+    }
+    .titlebar {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 8px 10px; background: var(--card); border-bottom: 1px solid var(--border);
+      -webkit-app-region: drag; gap: 6px;
+    }
+    .brand { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; font-size: 12px; }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: #2563eb; box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.16); }
+    .controls { display: inline-flex; align-items: center; gap: 4px; -webkit-app-region: no-drag; }
+    button.icon-btn {
+      border: 1px solid var(--border); background: transparent; color: var(--muted);
+      border-radius: 6px; height: 22px; min-width: 22px; padding: 0 6px; font-size: 11px;
+      cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+    }
+    button.icon-btn:hover { background: var(--pill-bg); color: var(--text); }
+    .list { flex: 1; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+    .row {
+      background: var(--card); border: 1px solid var(--border); border-radius: 9px;
+      padding: 7px 9px; display: flex; flex-direction: column; gap: 4px;
+    }
+    .row-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .app-name { font-weight: 600; font-size: 12px; white-space: nowrap; }
+    .acct { color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 165px; }
+    .quotas { display: flex; flex-wrap: wrap; gap: 6px; }
+    .q-pill {
+      display: inline-flex; align-items: baseline; gap: 4px; font-size: 11px;
+      background: var(--pill-bg); padding: 2px 7px; border-radius: 999px; font-variant-numeric: tabular-nums;
+    }
+    .q-val { font-weight: 600; }
+    .tone-high { color: var(--high); }
+    .tone-medium, .tone-mid { color: var(--medium); }
+    .tone-low { color: var(--low); }
+    .tone-critical { color: var(--critical); }
+    .empty { margin: auto; text-align: center; color: var(--muted); padding: 18px; line-height: 1.6; }
+    .compact-bar {
+      display: none; align-items: center; justify-content: space-between; height: 100%;
+      padding: 0 10px; background: var(--card); -webkit-app-region: drag; gap: 6px;
+    }
+    body[data-compact="true"] .titlebar, body[data-compact="true"] .list { display: none; }
+    body[data-compact="true"] .compact-bar { display: flex; }
+    .compact-metrics { display: inline-flex; align-items: center; gap: 8px; overflow: hidden; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  </style>
+</head>
+<body data-compact="false">
+  <div class="shell">
+    <div class="titlebar">
+      <span class="brand"><span class="dot"></span><span>定途 · 活跃额度</span></span>
+      <span class="controls">
+        <button type="button" class="icon-btn" id="btn-refresh" title="刷新额度">↻</button>
+        <button type="button" class="icon-btn" id="btn-compact" title="切换紧凑条">—</button>
+        <button type="button" class="icon-btn" id="btn-main" title="返回工作台">主窗</button>
+        <button type="button" class="icon-btn" id="btn-close" title="关闭悬浮卡">×</button>
+      </span>
+    </div>
+    <div class="list" id="card-list">
+      <div class="empty">正在读取本机活跃账号额度…</div>
+    </div>
+    <div class="compact-bar">
+      <span class="compact-metrics" id="compact-summary">定途 · 暂无活跃额度</span>
+      <span class="controls">
+        <button type="button" class="icon-btn" id="btn-expand" title="展开">□</button>
+        <button type="button" class="icon-btn" id="btn-close-compact" title="关闭">×</button>
+      </span>
+    </div>
+  </div>
+  <script src="./floating-card.js"></script>
+</body>
+</html>

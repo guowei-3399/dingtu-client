@@ -53,6 +53,7 @@ const REVOKE_REASONS = new Set([
   'ADMIN_REVOKED', 'OWNER_REVOKED', 'REFRESH_REPLAY', 'AUTH_CODE_REPLAY',
   'MEMBER_DISABLED', 'ACCOUNT_DISABLED', 'SUBSCRIPTION_DISABLED', 'TRAFFIC_QUOTA_EXHAUSTED',
 ]);
+const SUBSCRIPTION_REASONS = new Set(['unsubscribed', 'subscription_expired', 'account_suspended']);
 const TICKET_STATUSES = new Set(['submitted', 'acknowledged', 'investigating', 'waiting_user', 'awaiting_ops', 'awaiting_production', 'resolved', 'closed', 'reopened']);
 const TICKET_CATEGORIES = new Set(['connection', 'exit_ip', 'workbench_app', 'account_billing', 'other']);
 const TICKET_ACTIONS = new Set(['reply', 'reopen', 'close']);
@@ -101,6 +102,8 @@ const fail = (code, message, options) => { throw new ControlClientError(code, me
 const id = (value, label) => { if (typeof value !== 'string' || !ID.test(value)) fail('VALIDATION_ERROR', `${label}无效。`); return value; };
 const platforms = new Set(['windows', 'macos', 'linux', 'ios', 'android']);
 const heartbeatStates = new Set(['unknown', 'stopped', 'starting', 'running', 'degraded', 'failed', 'error']);
+const tunnelAuthModes = new Set(['safe_tunnel']);
+const heartbeatEnvironmentModes = new Set(['safe_tunnel', 'own_network']);
 const heartbeatError = value => value === null || (typeof value === 'string' && /^[A-Z0-9_]{1,64}$/.test(value));
 const validConfigRevision = value => value === null || (Number.isSafeInteger(value) && value >= 0)
   || (typeof value === 'string' && /^[A-Za-z0-9._:-]{1,64}$/.test(value));
@@ -166,7 +169,33 @@ export function sanitizeRevokeDetails(raw) {
       out.replacedByDeviceName = cleanName;
     }
   }
+  const hasSubscriptionReason = typeof raw.subscriptionReason === 'string' && SUBSCRIPTION_REASONS.has(raw.subscriptionReason);
+  if (hasSubscriptionReason) {
+    out.subscriptionReason = raw.subscriptionReason;
+  }
+  if (typeof raw.expiresAt === 'string' && ISO(raw.expiresAt)) {
+    out.expiresAt = new Date(raw.expiresAt).toISOString();
+  } else if (raw.expiresAt === null && hasSubscriptionReason) {
+    out.expiresAt = null;
+  }
   return Object.keys(out).length ? out : null;
+}
+
+function resolveSubscriptionReasonMessage(code, details) {
+  if (!['ACCOUNT_DISABLED', 'SUBSCRIPTION_DISABLED', 'DEVICE_LIMIT_NOT_CONFIGURED'].includes(code)) {
+    return null;
+  }
+  const reason = details?.subscriptionReason;
+  if (reason === 'unsubscribed') {
+    return '账号已注册但尚未开通套餐；付款开通后即可分配独立出口 IP 并使用定途沙箱隔离环境。';
+  }
+  if (reason === 'subscription_expired') {
+    return '当前订阅套餐已到期，请续费恢复套餐后再连接。';
+  }
+  if (reason === 'account_suspended') {
+    return '账号已被停用或授权受限，请联系运营确认。';
+  }
+  return null;
 }
 
 function readProblem(payload, status, headerRequestId) {
@@ -191,7 +220,7 @@ function readProblem(payload, status, headerRequestId) {
   return {
     code,
     // Server error text can contain reflected credentials or private upstreams.
-    message: messages[code] || (status === 401 ? '设备会话已失效，请重新登录。' : '服务暂时不可用。'),
+    message: resolveSubscriptionReasonMessage(code, details) || messages[code] || (status === 401 ? '设备会话已失效，请重新登录。' : '服务暂时不可用。'),
     requestId: safeRequestId(problem.request_id) ? problem.request_id : safeRequestId(headerRequestId) ? headerRequestId : null,
     details,
   };
@@ -202,12 +231,76 @@ function safeResponse(payload, status) {
   return payload;
 }
 
-export function createControlClient({ baseUrl, fetch: fetchImpl = directFetch, tokenProvider, refreshTokenProvider, production = true, timeoutMs = 15000, onResponse } = {}) {
+const CLOCK_SKEW_AUDIT_THRESHOLD_MS = 30_000;
+const MAX_ACCEPTABLE_CLOCK_RTT_MS = 30_000;
+const FAST_RTT_ALWAYS_ACCEPT_MS = 2_000;
+const HTTP_DATE_QUANTIZATION_SLACK_MS = 1_000;
+const MIN_VALID_SERVER_DATE_MS = Date.UTC(2020, 0, 1);
+let serverClockOffsetMs = 0;
+let serverClockCalibrated = false;
+let lastClockSampleRttMs = Number.POSITIVE_INFINITY;
+let clockSkewAuditReported = false;
+
+export function getServerClockOffsetMs() {
+  return serverClockOffsetMs;
+}
+
+export function getServerAlignedNow(clock = Date.now) {
+  const baseClock = typeof clock === 'function' ? clock : Date.now;
+  return Math.round(Number(baseClock()) + serverClockOffsetMs);
+}
+
+export function resetServerClockOffset() {
+  serverClockOffsetMs = 0;
+  serverClockCalibrated = false;
+  lastClockSampleRttMs = Number.POSITIVE_INFINITY;
+  clockSkewAuditReported = false;
+}
+
+export function observeServerDateHeader(dateHeader, {
+  t0,
+  t1,
+  startedAtMs = t0,
+  receivedAtMs = t1,
+  onClockSkew,
+  onSkewAudit = onClockSkew,
+} = {}) {
+  if (typeof dateHeader !== 'string' || !dateHeader.trim()) return null;
+  const serverDateMs = Date.parse(dateHeader.trim());
+  if (!Number.isFinite(serverDateMs) || serverDateMs < MIN_VALID_SERVER_DATE_MS) return null;
+  if (!Number.isFinite(startedAtMs) || !Number.isFinite(receivedAtMs) || receivedAtMs < startedAtMs) return null;
+  const rttMs = receivedAtMs - startedAtMs;
+  if (rttMs > MAX_ACCEPTABLE_CLOCK_RTT_MS) return null;
+  const midpoint = startedAtMs + Math.floor(rttMs / 2);
+  const sampleOffsetMs = Math.round(serverDateMs - midpoint);
+  if (!Number.isSafeInteger(sampleOffsetMs)) return null;
+  const shouldApply = !serverClockCalibrated
+    || rttMs <= FAST_RTT_ALWAYS_ACCEPT_MS
+    || Math.abs(sampleOffsetMs - serverClockOffsetMs) > (rttMs / 2) + HTTP_DATE_QUANTIZATION_SLACK_MS
+    || rttMs <= lastClockSampleRttMs;
+  if (!shouldApply) return serverClockOffsetMs;
+  serverClockOffsetMs = sampleOffsetMs;
+  serverClockCalibrated = true;
+  lastClockSampleRttMs = rttMs;
+  if (Math.abs(sampleOffsetMs) > CLOCK_SKEW_AUDIT_THRESHOLD_MS) {
+    if (!clockSkewAuditReported) {
+      clockSkewAuditReported = true;
+      try { onSkewAudit?.({ clock_skew_ms: sampleOffsetMs }); } catch {}
+    }
+  } else {
+    clockSkewAuditReported = false;
+  }
+  return sampleOffsetMs;
+}
+
+export function createControlClient({ baseUrl, fetch: fetchImpl = directFetch, tokenProvider, refreshTokenProvider, production = true, timeoutMs = 15000, onResponse, now = Date.now, onClockSkew } = {}) {
   const base = resolveControlBase(baseUrl, { production });
   if (!base) fail('CONFIGURATION_INVALID', '生产控制面必须配置 HTTPS 地址。');
   if (typeof fetchImpl !== 'function') fail('CONFIGURATION_INVALID', '控制面请求能力不可用。');
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60000) fail('CONFIGURATION_INVALID', '控制面超时设置无效。');
   if (onResponse !== undefined && typeof onResponse !== 'function') fail('CONFIGURATION_INVALID', '请求记录回调无效。');
+  if (typeof now !== 'function') fail('CONFIGURATION_INVALID', '系统时钟读取能力无效。');
+  if (onClockSkew !== undefined && typeof onClockSkew !== 'function') fail('CONFIGURATION_INVALID', '时钟偏移审计回调无效。');
 
   async function request(path, { method = 'GET', body, authenticated = true, expectedStatus, timeoutMs: requestTimeoutMs } = {}) {
     if (!allowedPath(path)) fail('PATH_NOT_ALLOWED', '客户端路径不在合同内。');
@@ -232,9 +325,13 @@ export function createControlClient({ baseUrl, fetch: fetchImpl = directFetch, t
       }, effectiveTimeoutMs);
     });
     const operation = async () => {
+      const t0 = now();
       let response;
       try { response = await fetchImpl(new URL(path, `${base}/`).toString(), init); }
       catch { fail('NETWORK_ERROR', '暂时无法连接控制面。'); }
+      const t1 = now();
+      const dateHeader = response.headers?.get?.('Date') ?? response.headers?.get?.('date');
+      observeServerDateHeader(dateHeader, { t0, t1, onClockSkew });
       const requestId = response.headers?.get?.('X-Request-Id');
       try { onResponse?.({ path, method, status: response.status, requestId: safeRequestId(requestId) ? requestId : null }); } catch {}
       if (response.redirected || response.status >= 300 && response.status < 400) fail('INVALID_RESPONSE', '控制面重定向已被拒绝。');
@@ -301,8 +398,19 @@ export function createControlClient({ baseUrl, fetch: fetchImpl = directFetch, t
     },
     async getRelays() { return request(CLIENT_PATHS.relays); },
     async listDevices() { return request(CLIENT_PATHS.devices); },
-    async createTunnelAuthorization() {
-      const result = await request(CLIENT_PATHS.tunnelAuthorization, { method: 'POST', body: {}, expectedStatus: 201 });
+    async createTunnelAuthorization(options) {
+      let body = {};
+      if (options !== undefined) {
+        if (!object(options) || Object.keys(options).some(key => key !== 'environmentMode')) {
+          fail('VALIDATION_ERROR', '连接授权参数无效。');
+        }
+        if (options.environmentMode !== undefined) {
+          if (typeof options.environmentMode !== 'string' || !tunnelAuthModes.has(options.environmentMode)) {
+            fail('VALIDATION_ERROR', '连接环境模式无效。');
+          }
+        }
+      }
+      const result = await request(CLIENT_PATHS.tunnelAuthorization, { method: 'POST', body, expectedStatus: 201 });
       if (!object(result) || Object.keys(result).length !== 2
           || typeof result.authorizationHandle !== 'string' || !/^pah_[A-Za-z0-9_-]{43}$/.test(result.authorizationHandle)
           || !ISO(result.expiresAt) || result.expiresAt !== new Date(result.expiresAt).toISOString()) {
@@ -315,15 +423,21 @@ export function createControlClient({ baseUrl, fetch: fetchImpl = directFetch, t
       return result;
     },
     async getTunnelConfig() { return request(CLIENT_PATHS.tunnelConfig); },
-    async heartbeat({ deviceId, clientVersion, configRevision = null, localProxyState = 'unknown', errorCode = null, timeoutMs: requestTimeoutMs } = {}) {
+    async heartbeat({ deviceId, clientVersion, configRevision = null, localProxyState = 'unknown', errorCode = null, environmentMode, timeoutMs: requestTimeoutMs } = {}) {
       id(deviceId, '设备编号');
       if (typeof clientVersion !== 'string' || !/^[0-9A-Za-z.+_-]{1,64}$/.test(clientVersion)) fail('VALIDATION_ERROR', '客户端版本无效。');
       if (!validConfigRevision(configRevision)) fail('VALIDATION_ERROR', '配置版本无效。');
       if (!heartbeatStates.has(localProxyState) || !heartbeatError(errorCode)) fail('VALIDATION_ERROR', '本地代理状态无效。');
+      if (environmentMode !== undefined && environmentMode !== null) {
+        if (typeof environmentMode !== 'string' || !heartbeatEnvironmentModes.has(environmentMode)) {
+          fail('VALIDATION_ERROR', '连接环境模式无效。');
+        }
+      }
       return request(CLIENT_PATHS.tunnelHeartbeat, { method: 'POST', timeoutMs: requestTimeoutMs, body: {
         deviceId, clientVersion: clientVersion.trim(), configRevision,
         localProxy: { host: LOCAL_PROXY.host, port: LOCAL_PROXY.port, state: localProxyState },
         errorCode: errorCode ?? null,
+        ...(typeof environmentMode === 'string' ? { environmentMode } : {}),
       } });
     },
     async getTunnelStatus() { return request(CLIENT_PATHS.tunnelStatus); },

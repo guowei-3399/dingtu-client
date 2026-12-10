@@ -35,7 +35,7 @@ const readArgs = (kind, args) => {
  * factory must be the fixed-path control client; no renderer object is passed
  * into this module. The store is an OS-backed device-session store.
  */
-export function createDeviceAuthHost({ platform, appVersion = '0.2.5', deviceName = '定途桌面端', store, createClient, openExternal, onSessionInvalid, onSessionRefreshed, onAudit, onTelemetryEvent = null, onLatencySample = null, startLoopback = startPkceLoopback, now = Date.now, keyPair, callbackTimeoutMs, tunnelMinAccessTtlMs = 180_000 } = {}) {
+export function createDeviceAuthHost({ platform, appVersion = '0.2.6', deviceName = '定途桌面端', store, createClient, openExternal, onSessionInvalid, onSessionRefreshed, onAudit, onTelemetryEvent = null, onLatencySample = null, startLoopback = startPkceLoopback, now = Date.now, keyPair, callbackTimeoutMs, tunnelMinAccessTtlMs = 180_000 } = {}) {
   if (!platforms.has(platform) || typeof appVersion !== 'string' || !appVersion || typeof deviceName !== 'string' || !deviceName.trim() || !store || typeof store.load !== 'function' || typeof store.save !== 'function' || typeof store.clear !== 'function' || typeof store.available !== 'function' || typeof createClient !== 'function' || typeof openExternal !== 'function') throw fail('DEVICE_AUTH_CONFIGURATION_INVALID');
   if ((onSessionInvalid !== undefined && typeof onSessionInvalid !== 'function')
       || (onSessionRefreshed !== undefined && typeof onSessionRefreshed !== 'function')
@@ -98,6 +98,7 @@ export function createDeviceAuthHost({ platform, appVersion = '0.2.5', deviceNam
     },
     refreshTokenProvider: async () => { if (!record?.session?.refreshToken) throw fail('AUTH_REQUIRED', '设备刷新凭据尚未就绪。'); return record.session.refreshToken; },
     onResponse: observeResponse,
+    onClockSkew: info => audit('clock_skew_detected', info),
   });
   async function invalidateSession(error, expectedEpoch = epoch, expectedDeviceId = record?.device?.id, expectedAccessToken = undefined) {
     if (!record || expectedEpoch !== epoch || record.device.id !== expectedDeviceId) return;
@@ -322,79 +323,103 @@ export function createDeviceAuthHost({ platform, appVersion = '0.2.5', deviceNam
     if (kind === 'me') audit('account_read_succeeded');
     return clone(value);
   }
-  async function productionConfig(transport, { stageOverride = null } = {}) {
+  async function productionConfig(transport, { stageOverride = null, environmentMode = undefined } = {}) {
     if(!transport||typeof transport.getConfig!=='function')throw fail('PROXY_CONFIG_UNAVAILABLE','生产配置入口尚未就绪。');
     await refreshIfExpiringWithin(tunnelMinAccessTtlMs);
     const startedEpoch=epoch;
     const current=clone(record);
-    const usedToken=current?.session?.accessToken;
-    let grant;
-    const authT0 = clock(now);
-    try { grant=await client(usedToken).createTunnelAuthorization(); }
-    catch(error) {
-      if (error?.status===401 && refreshPromise) { try { await refreshPromise; } catch {} }
-      if (error?.status===401 && !closed && startedEpoch===epoch && record?.device?.id===current.device.id
-          && record?.session?.accessToken && record.session.accessToken!==usedToken) {
-        const rotatedToken = record.session.accessToken;
-        try {
-          grant = await client(rotatedToken).createTunnelAuthorization();
-        } catch (retryError) {
-          pushDiag({ code: retryError?.code || null, requestId: retryError?.requestId || null });
+    const authOptions = environmentMode !== undefined ? { environmentMode } : undefined;
+
+    async function acquireAuthorizationGrant() {
+      const usedToken = record?.session?.accessToken;
+      const authT0 = clock(now);
+      let grant;
+      try {
+        grant = await client(usedToken).createTunnelAuthorization(authOptions);
+      } catch (error) {
+        if (error?.status === 401 && refreshPromise) { try { await refreshPromise; } catch {} }
+        if (error?.status === 401 && !closed && startedEpoch === epoch && record?.device?.id === current.device.id
+            && record?.session?.accessToken && record.session.accessToken !== usedToken) {
+          const rotatedToken = record.session.accessToken;
+          try {
+            grant = await client(rotatedToken).createTunnelAuthorization(authOptions);
+          } catch (retryError) {
+            pushDiag({ code: retryError?.code || null, requestId: retryError?.requestId || null });
+            const authMs = Math.max(0, clock(now) - authT0);
+            if (!stageOverride) {
+              emitTelemetry({
+                category: 'tunnel', action: 'tunnel_authorize_failed', stage: 'tunnel_authorize',
+                status: 'error', errorCode: retryError?.code || 'REQUEST_FAILED',
+                httpStatus: retryError?.status ?? null, durationMs: authMs,
+                requestId: retryError?.requestId || null,
+              });
+              emitLatency({
+                trigger: 'error_slow', totalMs: authMs,
+                status: retryError?.code === 'REQUEST_TIMEOUT' ? 'timeout' : 'error',
+                errorCode: retryError?.code || 'REQUEST_FAILED',
+                requestId: retryError?.requestId || null,
+              });
+              if (retryError && typeof retryError === 'object') retryError._telemetryRecorded = true;
+            }
+            if (retryError?.status === 401) await invalidateSession(retryError, startedEpoch, current.device.id, rotatedToken);
+            throw retryError;
+          }
+        } else {
+          pushDiag({ code: error?.code || null, requestId: error?.requestId || null });
           const authMs = Math.max(0, clock(now) - authT0);
           if (!stageOverride) {
             emitTelemetry({
               category: 'tunnel', action: 'tunnel_authorize_failed', stage: 'tunnel_authorize',
-              status: 'error', errorCode: retryError?.code || 'REQUEST_FAILED',
-              httpStatus: retryError?.status ?? null, durationMs: authMs,
-              requestId: retryError?.requestId || null,
+              status: 'error', errorCode: error?.code || 'REQUEST_FAILED',
+              httpStatus: error?.status ?? null, durationMs: authMs,
+              requestId: error?.requestId || null,
             });
             emitLatency({
               trigger: 'error_slow', totalMs: authMs,
-              status: retryError?.code === 'REQUEST_TIMEOUT' ? 'timeout' : 'error',
-              errorCode: retryError?.code || 'REQUEST_FAILED',
-              requestId: retryError?.requestId || null,
+              status: error?.code === 'REQUEST_TIMEOUT' ? 'timeout' : 'error',
+              errorCode: error?.code || 'REQUEST_FAILED',
+              requestId: error?.requestId || null,
             });
-            if (retryError && typeof retryError === 'object') retryError._telemetryRecorded = true;
+            if (error && typeof error === 'object') error._telemetryRecorded = true;
           }
-          if (retryError?.status===401) await invalidateSession(retryError, startedEpoch, current.device.id, rotatedToken);
-          throw retryError;
+          if (error?.status === 401 && startedEpoch === epoch && record?.device?.id === current.device.id) {
+            await invalidateSession(error, startedEpoch, current.device.id, usedToken);
+          }
+          throw error;
         }
-      } else {
-        pushDiag({ code: error?.code || null, requestId: error?.requestId || null });
-        const authMs = Math.max(0, clock(now) - authT0);
-        if (!stageOverride) {
-          emitTelemetry({
-            category: 'tunnel', action: 'tunnel_authorize_failed', stage: 'tunnel_authorize',
-            status: 'error', errorCode: error?.code || 'REQUEST_FAILED',
-            httpStatus: error?.status ?? null, durationMs: authMs,
-            requestId: error?.requestId || null,
-          });
-          emitLatency({
-            trigger: 'error_slow', totalMs: authMs,
-            status: error?.code === 'REQUEST_TIMEOUT' ? 'timeout' : 'error',
-            errorCode: error?.code || 'REQUEST_FAILED',
-            requestId: error?.requestId || null,
-          });
-          if (error && typeof error === 'object') error._telemetryRecorded = true;
+      }
+      const authOkMs = Math.max(0, clock(now) - authT0);
+      if (authOkMs > 2500) {
+        emitLatency({ trigger: 'error_slow', totalMs: authOkMs, status: 'degraded' });
+      }
+      if (closed || startedEpoch !== epoch || record?.device?.id !== current.device.id) {
+        throw fail('AUTH_REQUIRED', '设备会话已结束。');
+      }
+      return grant;
+    }
+
+    async function fetchProductionConfigOnce(targetGrant) {
+      const cfgT0 = clock(now);
+      try {
+        const fetched = await transport.getConfig({
+          authorizationHandle: targetGrant?.authorizationHandle,
+          expiresAt: targetGrant?.expiresAt,
+          deviceId: current.device.id,
+          privateKeyJwk: current.privateKeyJwk,
+        });
+        const cfgOkMs = Math.max(0, clock(now) - cfgT0);
+        if (cfgOkMs > 2500) {
+          emitLatency({ trigger: 'error_slow', totalMs: cfgOkMs, status: 'degraded', requestId: fetched?.requestId || null });
         }
-        if(error?.status===401&&startedEpoch===epoch&&record?.device?.id===current.device.id)await invalidateSession(error, startedEpoch, current.device.id, usedToken);
+        return fetched;
+      } catch (error) {
+        error._cfgElapsedMs = Math.max(0, clock(now) - cfgT0);
         throw error;
       }
     }
-    const authOkMs = Math.max(0, clock(now) - authT0);
-    if (authOkMs > 2500) {
-      emitLatency({ trigger: 'error_slow', totalMs: authOkMs, status: 'degraded' });
-    }
-    if(closed||startedEpoch!==epoch||record?.device?.id!==current.device.id)throw fail('AUTH_REQUIRED','设备会话已结束。');
-    let result;
-    const cfgT0 = clock(now);
-    try {
-      result=await transport.getConfig({
-        authorizationHandle:grant?.authorizationHandle,expiresAt:grant?.expiresAt,
-        deviceId:current.device.id,privateKeyJwk:current.privateKeyJwk,
-      });
-    } catch (error) {
-      const cfgMs = Math.max(0, clock(now) - cfgT0);
+
+    function recordConfigFetchError(error) {
+      const cfgMs = Number.isFinite(error?._cfgElapsedMs) ? error._cfgElapsedMs : 0;
       if (error?.stage === 'config_verify') {
         emitTelemetry({
           category: 'tunnel', action: 'config_verify_failed', stage: 'config_verify',
@@ -419,14 +444,38 @@ export function createDeviceAuthHost({ platform, appVersion = '0.2.5', deviceNam
         });
         if (error && typeof error === 'object') error._telemetryRecorded = true;
       }
-      if (error?.status===401 && error?.code==='SESSION_INVALID') {
-        await invalidateSession(error, startedEpoch, current.device.id);
-      }
-      throw error;
     }
-    const cfgOkMs = Math.max(0, clock(now) - cfgT0);
-    if (cfgOkMs > 2500) {
-      emitLatency({ trigger: 'error_slow', totalMs: cfgOkMs, status: 'degraded', requestId: result?.requestId || null });
+
+    let grant = await acquireAuthorizationGrant();
+    let result;
+    try {
+      result = await fetchProductionConfigOnce(grant);
+    } catch (error) {
+      const canSingleShotReauth = error?.status === 401
+        && error?.code === 'CONFIG_AUTHORIZATION_INVALID'
+        && !closed
+        && startedEpoch === epoch
+        && record?.device?.id === current.device.id;
+      grant = null;
+      if (canSingleShotReauth) {
+        const freshGrant = await acquireAuthorizationGrant();
+        audit('tunnel_authorization_reauthorized', { reason: 'CONFIG_AUTHORIZATION_INVALID' });
+        try {
+          result = await fetchProductionConfigOnce(freshGrant);
+        } catch (retryError) {
+          recordConfigFetchError(retryError);
+          if (retryError?.status === 401 && retryError?.code === 'SESSION_INVALID') {
+            await invalidateSession(retryError, startedEpoch, current.device.id);
+          }
+          throw retryError;
+        }
+      } else {
+        recordConfigFetchError(error);
+        if (error?.status === 401 && error?.code === 'SESSION_INVALID') {
+          await invalidateSession(error, startedEpoch, current.device.id);
+        }
+        throw error;
+      }
     }
     if(closed||startedEpoch!==epoch||record?.device?.id!==current.device.id)throw fail('AUTH_REQUIRED','设备会话已结束。');
     return result;
@@ -462,9 +511,12 @@ export function createDeviceAuthHost({ platform, appVersion = '0.2.5', deviceNam
     if (closed || callEpoch !== epoch || !record || record.device.id !== deviceId) throw fail('AUTH_REQUIRED', '设备会话已结束。');
     return clone(value);
   }
-  async function sendTunnelHeartbeat({ configRevision = null, localProxyState = 'unknown', errorCode = null, timeoutMs, skipRefresh = false } = {}) {
+  async function sendTunnelHeartbeat({ configRevision = null, localProxyState = 'unknown', errorCode = null, environmentMode = undefined, timeoutMs, skipRefresh = false } = {}) {
     if (closed) return { ok: false, skipped: true, reason: 'closed' };
     if (!heartbeatStates.has(localProxyState)) return { ok: false, skipped: true, reason: 'invalid_state' };
+    const safeEnvironmentMode = typeof environmentMode === 'string' && ['safe_tunnel', 'own_network'].includes(environmentMode)
+      ? environmentMode
+      : undefined;
     if (!skipRefresh) {
       await ready;
       if (closed || !record) return { ok: false, skipped: true, reason: 'signed_out' };
@@ -493,8 +545,7 @@ export function createDeviceAuthHost({ platform, appVersion = '0.2.5', deviceNam
     const safeRevision = normalizeHeartbeatConfigRevision(configRevision);
     const safeErrorCode = typeof errorCode === 'string' && /^[A-Z0-9_]{1,64}$/.test(errorCode) ? errorCode : null;
     const clientVersion = appVersion.trim();
-    const execHeartbeat = tok => {
-      const api = client(tok);
+    const invokeHeartbeat = api => {
       if (typeof api?.heartbeat !== 'function') return null;
       return api.heartbeat({
         deviceId,
@@ -502,6 +553,7 @@ export function createDeviceAuthHost({ platform, appVersion = '0.2.5', deviceNam
         configRevision: safeRevision,
         localProxyState,
         errorCode: safeErrorCode,
+        ...(safeEnvironmentMode ? { environmentMode: safeEnvironmentMode } : {}),
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       });
     };
@@ -544,14 +596,7 @@ export function createDeviceAuthHost({ platform, appVersion = '0.2.5', deviceNam
       return { ok: false, invalidated: false, errorCode: errCode, status: err?.status ?? 0, retryable: true };
     };
     try {
-      await firstProbe.heartbeat({
-        deviceId,
-        clientVersion,
-        configRevision: safeRevision,
-        localProxyState,
-        errorCode: safeErrorCode,
-        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-      });
+      await invokeHeartbeat(firstProbe);
       return { ok: true, state: localProxyState, clientVersion, configRevision: safeRevision };
     } catch (error) {
       if (!skipRefresh && error?.status === 401 && refreshPromise) {
@@ -561,7 +606,7 @@ export function createDeviceAuthHost({ platform, appVersion = '0.2.5', deviceNam
           && record?.session?.accessToken && record.session.accessToken !== usedToken) {
         const rotatedToken = record.session.accessToken;
         try {
-          await execHeartbeat(rotatedToken);
+          await invokeHeartbeat(client(rotatedToken));
           return { ok: true, state: localProxyState, clientVersion, configRevision: safeRevision };
         } catch (retryError) {
           return handleHeartbeatFailure(retryError, rotatedToken);
@@ -593,6 +638,6 @@ export function createDeviceAuthHost({ platform, appVersion = '0.2.5', deviceNam
     markAllNotificationsRead: options => callAuthenticatedClient(api => api.markAllNotificationsRead(options)),
     getNotificationPreferences: () => callAuthenticatedClient(api => api.getNotificationPreferences()),
     updateNotificationPreferences: patch => callAuthenticatedClient(api => api.updateNotificationPreferences(patch)),
-    getPublicSiteConfig: async () => clone(await createClient({ onResponse: observeResponse }).getPublicSiteConfig()),
+    getPublicSiteConfig: async () => clone(await createClient({ onResponse: observeResponse, onClockSkew: info => audit('clock_skew_detected', info) }).getPublicSiteConfig()),
   });
 }
