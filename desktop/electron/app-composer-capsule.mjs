@@ -917,6 +917,104 @@ const CODEX_CAPSULE_CSS = `
 `.trim();
 
 /**
+ * Computes collision-free fixed coordinates for the Codex Desktop composer capsule.
+ * Strategy A embeds the capsule inline inside the bottom composer toolbar gap just to
+ * the left of the right-hand controls (Model selector / mic / send). When horizontal
+ * space is too narrow, Strategy B places it 6px above the outer composer card top-right.
+ */
+export function resolveCodexCapsulePlacement({
+  shellRect,
+  toolbarControls = [],
+  obstacles = [],
+  capsuleWidth = 160,
+  capsuleHeight = 24,
+  viewportWidth = 1280,
+  viewportHeight = 800,
+} = {}) {
+  const clamp = (val, min, max) => Math.max(min, Math.min(max, val));
+  const validRect = r => Boolean(
+    r && Number.isFinite(r.left) && Number.isFinite(r.right)
+    && Number.isFinite(r.top) && Number.isFinite(r.bottom)
+    && (r.right - r.left) > 0 && (r.bottom - r.top) > 0,
+  );
+  const overlaps = (a, b, pad = 2) => Boolean(
+    a.left - pad < b.right && a.right + pad > b.left
+    && a.top - pad < b.bottom && a.bottom + pad > b.top,
+  );
+
+  const cw = Math.max(40, Math.round(Number(capsuleWidth) || 160));
+  const ch = Math.max(18, Math.round(Number(capsuleHeight) || 24));
+  const vw = Math.max(120, Math.round(Number(viewportWidth) || 1280));
+  const vh = Math.max(120, Math.round(Number(viewportHeight) || 800));
+  const makeBox = (left, top) => ({ left, top, right: left + cw, bottom: top + ch });
+
+  if (!validRect(shellRect)) {
+    return {
+      left: Math.round(Math.max(12, vw - Math.max(170, cw) - 24)),
+      top: Math.round(Math.max(12, vh - ch - 14)),
+      strategy: 'viewport_fallback',
+    };
+  }
+
+  const allControls = Array.isArray(toolbarControls) ? toolbarControls.filter(validRect) : [];
+  const allObstacles = Array.isArray(obstacles) ? obstacles.filter(validRect) : [];
+  const blockers = [...allControls, ...allObstacles];
+
+  const bandControls = allControls
+    .filter(c => c.bottom >= shellRect.bottom - 56 && c.top <= shellRect.bottom + 8)
+    .sort((a, b) => a.left - b.left || a.right - b.right);
+
+  if (bandControls.length >= 1) {
+    let leftClusterRight = shellRect.left + 12;
+    let rightClusterLeft = bandControls[0].left;
+    let maxGap = rightClusterLeft - leftClusterRight;
+
+    for (let i = 0; i < bandControls.length - 1; i += 1) {
+      const gap = bandControls[i + 1].left - bandControls[i].right;
+      if (gap > maxGap) {
+        maxGap = gap;
+        leftClusterRight = bandControls[i].right;
+        rightClusterLeft = bandControls[i + 1].left;
+      }
+    }
+
+    const availableGap = (rightClusterLeft - 10) - (leftClusterRight + 10);
+    if (availableGap >= cw) {
+      const rightCluster = bandControls.filter(c => c.left >= rightClusterLeft - 2);
+      const centerSum = rightCluster.reduce((acc, c) => acc + (c.top + c.bottom) / 2, 0);
+      const toolbarCenterY = rightCluster.length ? centerSum / rightCluster.length : (bandControls[0].top + bandControls[0].bottom) / 2;
+      const candLeft = Math.round(clamp(rightClusterLeft - cw - 10, 12, Math.max(12, vw - cw - 12)));
+      const candTop = Math.round(clamp(toolbarCenterY - ch / 2, 12, Math.max(12, vh - ch - 12)));
+      const candBox = makeBox(candLeft, candTop);
+      if (candLeft >= leftClusterRight + 6 && !blockers.some(b => overlaps(candBox, b, 1))) {
+        return { left: candLeft, top: candTop, strategy: 'toolbar_inline' };
+      }
+    }
+  }
+
+  let fbLeft = Math.round(clamp(shellRect.right - cw - 8, 12, Math.max(12, vw - cw - 12)));
+  let fbTop = Math.round(Math.max(12, shellRect.top - ch - 6));
+
+  for (let pass = 0; pass < 6; pass += 1) {
+    const box = makeBox(fbLeft, fbTop);
+    const hit = blockers.find(b => overlaps(box, b, 2));
+    if (!hit) break;
+    const aboveTop = Math.round(hit.top - ch - 6);
+    const leftGap = Math.round(hit.left - cw - 8);
+    if (aboveTop >= 12) {
+      fbTop = aboveTop;
+    } else if (leftGap >= 12 && !blockers.some(b => overlaps(makeBox(leftGap, fbTop), b, 2))) {
+      fbLeft = leftGap;
+      break;
+    } else {
+      break;
+    }
+  }
+
+  return { left: fbLeft, top: fbTop, strategy: 'above_composer' };
+}
+
+/**
  * Builds a strictly sanitized, non-invasive read-only CDP capsule script for Codex Desktop.
  * Zero external network calls and zero token exposure: quota metrics are pushed over 127.0.0.1 CDP
  * from the parent process and output speed is measured purely via local DOM text mutations.
@@ -932,7 +1030,7 @@ export function buildCodexComposerInjectionScript(snapshot = null) {
     updatedAt: typeof snapshot.updatedAt === 'string' ? snapshot.updatedAt.slice(0, 64) : null,
   } : { label: null, plan: null, pct5h: null, reset5h: null, pctWeekly: null, resetWeekly: null, updatedAt: null };
 
-  const fnSource = (snap, cssText, globalKey) => {
+  const fnSource = (snap, cssText, globalKey, placeCapsule) => {
     if (window.top !== window) return false;
     if (window[globalKey] && typeof window[globalKey].updateSnapshot === 'function') {
       return window[globalKey].updateSnapshot(snap);
@@ -979,6 +1077,7 @@ export function buildCodexComposerInjectionScript(snapshot = null) {
     let renderTimerId = null;
     let lastRenderAtMs = 0;
     let disposed = false;
+    let observedShellEl = null;
 
     const isOwnNode = node => Boolean(
       node && (
@@ -1009,11 +1108,70 @@ export function buildCodexComposerInjectionScript(snapshot = null) {
       return hrs < 24 ? `${hrs}h${rem ? ` ${rem}m` : ''}` : `${Math.floor(hrs / 24)}d ${hrs % 24}h`;
     };
 
-    function findAnchor() {
-      const form = document.querySelector('form textarea, form [contenteditable="true"], [data-testid*="composer"], main form');
-      if (!form) return null;
-      const box = form.closest('form') || form.parentElement;
-      return box ? box.getBoundingClientRect() : form.getBoundingClientRect();
+    const toPlainRect = rect => (rect ? {
+      left: Number(rect.left) || 0,
+      top: Number(rect.top) || 0,
+      right: Number(rect.right) || 0,
+      bottom: Number(rect.bottom) || 0,
+      width: Number(rect.width) || 0,
+      height: Number(rect.height) || 0,
+    } : null);
+
+    function findComposerShell() {
+      const queried = typeof document.querySelectorAll === 'function'
+        ? Array.from(document.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"]'))
+        : (typeof document.querySelector === 'function'
+          ? [document.querySelector('form textarea, form [contenteditable="true"], [data-testid*="composer"], main form')].filter(Boolean)
+          : []);
+      const inputs = queried
+        .filter(el => el && !isOwnNode(el))
+        .map(el => ({ el, rect: toPlainRect(el.getBoundingClientRect?.()) }))
+        .filter(item => item.rect && item.rect.width >= 160 && item.rect.height > 0);
+      if (!inputs.length) return null;
+      inputs.sort((a, b) => b.rect.bottom - a.rect.bottom);
+      const editor = inputs[0].el;
+
+      const maxH = Math.min(420, (window.innerHeight || 800) * 0.65);
+      const maxW = window.innerWidth || 1280;
+      let cur = editor;
+      let bestWithToolbar = null;
+      let bestFallback = editor.parentElement || editor;
+      for (let depth = 0; depth < 8 && cur && cur.parentElement; depth += 1) {
+        const parent = cur.parentElement;
+        const tag = String(parent.tagName || '').toLowerCase();
+        if (!parent || tag === 'main' || tag === 'body' || tag === 'html') break;
+        const pRect = toPlainRect(parent.getBoundingClientRect?.());
+        if (!pRect || pRect.width <= 0 || pRect.height <= 0) break;
+        if (pRect.height > maxH || pRect.width > maxW) break;
+        bestFallback = parent;
+        const btns = typeof parent.querySelectorAll === 'function'
+          ? Array.from(parent.querySelectorAll('button, [role="button"], [role="combobox"]')).filter(b => {
+              if (!b || isOwnNode(b)) return false;
+              const r = b.getBoundingClientRect?.();
+              return r && r.width > 0 && r.height > 0 && r.bottom >= pRect.bottom - 56;
+            })
+          : [];
+        if (btns.length >= 1) bestWithToolbar = parent;
+        cur = parent;
+      }
+      return bestWithToolbar || bestFallback || editor;
+    }
+
+    const shellResizeObserver = typeof ResizeObserver === 'function'
+      ? new ResizeObserver(() => {
+          if (!disposed) scheduleRender();
+        })
+      : null;
+
+    function syncShellObserver(shellEl) {
+      if (!shellResizeObserver) return;
+      if (observedShellEl && observedShellEl !== shellEl) {
+        try { shellResizeObserver.unobserve?.(observedShellEl); } catch {}
+      }
+      if (shellEl && shellEl !== observedShellEl) {
+        try { shellResizeObserver.observe?.(shellEl); } catch {}
+      }
+      observedShellEl = shellEl || null;
     }
 
     function makeMetric(key, label, value, tone = null) {
@@ -1063,18 +1221,42 @@ export function buildCodexComposerInjectionScript(snapshot = null) {
         lastCapsuleSig = capsuleSig;
       }
       if (capsule.hidden) capsule.hidden = false;
-      const anchor = findAnchor();
-      const width = Number.isFinite(capsule.offsetWidth) ? capsule.offsetWidth : 0;
-      const left = (anchor && anchor.width > 80 && anchor.bottom > 40)
-        ? Math.max(12, Math.min(window.innerWidth - width - 16, anchor.right - width - 8))
-        : Math.max(12, window.innerWidth - Math.max(170, width) - 24);
-      const top = (anchor && anchor.width > 80 && anchor.bottom > 40)
-        ? Math.max(12, Math.min(window.innerHeight - 36, anchor.bottom + 6))
-        : Math.max(12, window.innerHeight - 38);
-      const posSig = `${left}|${top}`;
+
+      const shellEl = findComposerShell();
+      syncShellObserver(shellEl);
+      const shellRect = shellEl ? toPlainRect(shellEl.getBoundingClientRect?.()) : null;
+      const toolbarControls = shellEl && typeof shellEl.querySelectorAll === 'function'
+        ? Array.from(shellEl.querySelectorAll('button, [role="button"], [role="combobox"]'))
+            .filter(el => el && !isOwnNode(el))
+            .map(el => toPlainRect(el.getBoundingClientRect?.()))
+            .filter(r => r && r.width > 0 && r.height > 0)
+        : [];
+      const obstacles = shellEl && typeof shellEl.querySelectorAll === 'function'
+        ? Array.from(shellEl.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"], input'))
+            .filter(el => el && !isOwnNode(el))
+            .map(el => toPlainRect(el.getBoundingClientRect?.()))
+            .filter(r => r && r.width > 0 && r.height > 0)
+        : [];
+      const capRect = toPlainRect(capsule.getBoundingClientRect?.());
+      const measuredW = (Number.isFinite(capsule.offsetWidth) && capsule.offsetWidth > 0)
+        ? capsule.offsetWidth
+        : (capRect && capRect.width > 0 ? capRect.width : 160);
+      const measuredH = (Number.isFinite(capsule.offsetHeight) && capsule.offsetHeight > 0)
+        ? capsule.offsetHeight
+        : (capRect && capRect.height > 0 ? capRect.height : 24);
+      const placed = placeCapsule({
+        shellRect,
+        toolbarControls,
+        obstacles,
+        capsuleWidth: measuredW,
+        capsuleHeight: measuredH,
+        viewportWidth: window.innerWidth || 1280,
+        viewportHeight: window.innerHeight || 800,
+      });
+      const posSig = `${placed.left}|${placed.top}`;
       if (posSig !== lastPosSig) {
-        capsule.style.left = `${left}px`;
-        capsule.style.top = `${top}px`;
+        capsule.style.left = `${placed.left}px`;
+        capsule.style.top = `${placed.top}px`;
         lastPosSig = posSig;
       }
       if (!details.hidden) {
@@ -1135,6 +1317,15 @@ export function buildCodexComposerInjectionScript(snapshot = null) {
       scheduleNextFrame();
     }
 
+    const docResizeObserver = typeof ResizeObserver === 'function'
+      ? new ResizeObserver(() => {
+          if (!disposed) scheduleRender();
+        })
+      : null;
+    if (docResizeObserver && document.documentElement) {
+      try { docResizeObserver.observe(document.documentElement); } catch {}
+    }
+
     const domObserver = typeof MutationObserver === 'function'
       ? new MutationObserver(mutations => {
           if (disposed) return;
@@ -1182,7 +1373,8 @@ export function buildCodexComposerInjectionScript(snapshot = null) {
       details.hidden = true;
       capsule.setAttribute('aria-expanded', 'false');
     }, { signal: lifecycle.signal });
-    window.addEventListener('resize', scheduleRender, { signal: lifecycle.signal });
+    window.addEventListener?.('resize', scheduleRender, { signal: lifecycle.signal });
+    document.addEventListener?.('fullscreenchange', scheduleRender, { signal: lifecycle.signal });
 
     root.updateSnapshot = nextSnap => {
       root.snap = { ...(root.snap || {}), ...(nextSnap && typeof nextSnap === 'object' ? nextSnap : {}) };
@@ -1194,6 +1386,9 @@ export function buildCodexComposerInjectionScript(snapshot = null) {
       cancelScheduledRender();
       lifecycle.abort();
       domObserver.disconnect();
+      try { docResizeObserver?.disconnect?.(); } catch {}
+      try { shellResizeObserver?.disconnect?.(); } catch {}
+      observedShellEl = null;
       capsule.remove();
       details.remove();
       style.remove();
@@ -1203,7 +1398,7 @@ export function buildCodexComposerInjectionScript(snapshot = null) {
     return root.updateSnapshot(snap);
   };
 
-  return `(${fnSource.toString()})(${JSON.stringify(safeSnap)}, ${JSON.stringify(CODEX_CAPSULE_CSS)}, ${JSON.stringify(CODEX_COMPOSER_CAPSULE_GLOBAL_KEY)})`;
+  return `(${fnSource.toString()})(${JSON.stringify(safeSnap)}, ${JSON.stringify(CODEX_CAPSULE_CSS)}, ${JSON.stringify(CODEX_COMPOSER_CAPSULE_GLOBAL_KEY)}, ${resolveCodexCapsulePlacement.toString()})`;
 }
 
 export function buildCodexComposerDisposeScript() {

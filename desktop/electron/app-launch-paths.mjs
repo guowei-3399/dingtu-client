@@ -204,14 +204,14 @@ export function createAppLaunchPathStore({
   function isEntryValid(entry) {
     if (!entry) return false;
     if (entry.kind === 'appx') {
+      if (isAppxPackagePath(entry.path)) {
+        try { return Boolean(exists(entry.path)); } catch { return false; }
+      }
       if (entry.executionAlias) {
         try { if (exists(entry.executionAlias)) return true; } catch {}
       }
       if (entry.path) {
         try { if (exists(entry.path)) return true; } catch {}
-      }
-      if (entry.packageFamilyName && entry.appId && entry.aumid) {
-        return entry.source === 'manual' ? false : true;
       }
       return false;
     }

@@ -3,7 +3,14 @@ import { getServers as getSystemDnsServers } from 'node:dns';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { isIP } from 'node:net';
 import path from 'node:path';
-import { LOCAL_PROXY } from './runtime-contract.mjs';
+import {
+  EXIT_POOL_LOCAL_PORT_END,
+  EXIT_POOL_LOCAL_PORT_START,
+  LOCAL_PROXY,
+  MAX_EXIT_POOL_SIZE,
+  isAllowedDingtuLoopbackPort,
+  isAllowedDingtuProxyUrl,
+} from './runtime-contract.mjs';
 
 
 const fail = (code, message) => Object.assign(new Error(message), { code });
@@ -119,7 +126,7 @@ export function resolveInstanceProfileDir({ rootDir, scope, appId, instanceId })
   return path.join(rootDir, 'workbench-profiles', scopeDigest, appId, instanceId);
 }
 
-export const OWN_NETWORK_PROXY_ENV_KEYS = Object.freeze([
+export const SAFE_LAUNCH_PROXY_ENV_KEYS = Object.freeze([
   'HTTP_PROXY',
   'http_proxy',
   'HTTPS_PROXY',
@@ -133,6 +140,41 @@ export const OWN_NETWORK_PROXY_ENV_KEYS = Object.freeze([
   'NODE_USE_ENV_PROXY',
 ]);
 
+export const SAFE_LAUNCH_GEO_ENV_KEYS = Object.freeze([
+  'TZ',
+  'LANG',
+  'LANGUAGE',
+  'LC_TIME',
+  'LC_MESSAGES',
+  'LC_CTYPE',
+  'LC_NUMERIC',
+  'LC_ALL',
+]);
+
+export const SAFE_LAUNCH_PROFILE_ENV_KEYS = Object.freeze([
+  'CODEX_HOME',
+  'CLAUDE_CONFIG_DIR',
+  'GROK_HOME',
+  'GEMINI_CLI_HOME',
+  'XDG_CONFIG_HOME',
+]);
+
+export const SAFE_LAUNCH_RELAY_ENV_KEYS = Object.freeze([
+  'ANTHROPIC_BASE_URL',
+  'OPENAI_BASE_URL',
+  'GOOGLE_GEMINI_BASE_URL',
+  'XAI_BASE_URL',
+]);
+
+export const SAFE_LAUNCH_AUGMENTATION_ENV_KEYS = Object.freeze([
+  ...SAFE_LAUNCH_PROXY_ENV_KEYS,
+  ...SAFE_LAUNCH_GEO_ENV_KEYS,
+  ...SAFE_LAUNCH_PROFILE_ENV_KEYS,
+  ...SAFE_LAUNCH_RELAY_ENV_KEYS,
+]);
+
+export const OWN_NETWORK_PROXY_ENV_KEYS = SAFE_LAUNCH_PROXY_ENV_KEYS;
+
 const OWN_NETWORK_URL_PROXY_KEYS = Object.freeze([
   'HTTP_PROXY',
   'http_proxy',
@@ -145,7 +187,7 @@ const OWN_NETWORK_URL_PROXY_KEYS = Object.freeze([
 ]);
 
 const DINGTU_LOOPBACK_PROXY_SEGMENT_RE = new RegExp(
-  `^(?:(?:https?|socks5h?|socks4a?|socks|wss?):\\/\\/)?(?:[^/@\\s]+@)?(?:127\\.0\\.0\\.1|localhost|\\[::1\\]):${LOCAL_PROXY.port}(?:[/?#]|$)`,
+  '^(?:(?:https?|socks5h?|socks4a?|socks|wss?):\\/\\/)?(?:[^/@\\s]+@)?(?:127\\.0\\.0\\.1|localhost|\\[::1\\]):(?:17899|179(?:0[1-9]|1[0-6]))(?:[/?#]|$)',
   'i',
 );
 
@@ -165,6 +207,8 @@ export function buildSafeLaunchAugmentation({
   mode = 'safe_tunnel',
   adapter = 'env-launch',
   appId = '',
+  proxyUrl = null,
+  proxyLabel = null,
   profileDir = null,
   relayEndpoint = null,
   hostEnv = process.env,
@@ -172,23 +216,37 @@ export function buildSafeLaunchAugmentation({
   if (!['safe_tunnel', 'own_network'].includes(mode)) {
     throw fail('SAFE_ENV_MODE_INVALID', '网络环境模式无效。');
   }
+  const normalizedProxyLabel = typeof proxyLabel === 'string'
+    ? (proxyLabel.replace(/[\r\n\u0000-\u001f\u007f]/g, '').trim().slice(0, 64) || null)
+    : null;
   const extraArgs = [];
   const envPatch = {};
   const stripEnvKeys = [];
   let stripDingtuProxyOnly = false;
+  let effectiveHttpProxyUrl = null;
 
   if (mode === 'safe_tunnel') {
-    envPatch.HTTP_PROXY = LOCAL_PROXY.http;
-    envPatch.http_proxy = LOCAL_PROXY.http;
-    envPatch.HTTPS_PROXY = LOCAL_PROXY.http;
-    envPatch.https_proxy = LOCAL_PROXY.http;
+    let targetPort = LOCAL_PROXY.port;
+    if (proxyUrl !== null && proxyUrl !== undefined && String(proxyUrl).trim() !== '') {
+      if (!isAllowedDingtuProxyUrl(proxyUrl)) {
+        throw fail('PROXY_PORT_LOCKED', '仅允许注入受控本机 127.0.0.1 安全出口代理。');
+      }
+      targetPort = Number(new URL(proxyUrl.trim()).port);
+    }
+    const httpProxy = `http://${LOCAL_PROXY.host}:${targetPort}`;
+    const socks5hProxy = `socks5h://${LOCAL_PROXY.host}:${targetPort}`;
+    effectiveHttpProxyUrl = httpProxy;
+    envPatch.HTTP_PROXY = httpProxy;
+    envPatch.http_proxy = httpProxy;
+    envPatch.HTTPS_PROXY = httpProxy;
+    envPatch.https_proxy = httpProxy;
     if (appId === 'antigravity-cli') {
       // Go-based `agy` CLI uses HTTP/HTTPS proxy cleanly (matching Cockpit Tools); avoid forcing
       // socks5h ALL_PROXY which can disrupt Go HTTP transport behavior.
       stripEnvKeys.push('ALL_PROXY', 'all_proxy');
     } else {
-      envPatch.ALL_PROXY = REMOTE_SOCKS5H_PROXY;
-      envPatch.all_proxy = REMOTE_SOCKS5H_PROXY;
+      envPatch.ALL_PROXY = socks5hProxy;
+      envPatch.all_proxy = socks5hProxy;
     }
     // Strip stale WS_PROXY/WSS_PROXY inherited from host shell profiles; Node CLIs obtain
     // proxy closure via HTTP(S)_PROXY/ALL_PROXY/NODE_USE_ENV_PROXY=1.
@@ -197,7 +255,7 @@ export function buildSafeLaunchAugmentation({
     envPatch.no_proxy = `${LOCAL_PROXY.host},localhost,::1`;
     envPatch.NODE_USE_ENV_PROXY = '1';
     if (adapter === 'electron-launch') {
-      extraArgs.push(`--proxy-server=${LOCAL_PROXY.http}`);
+      extraArgs.push(`--proxy-server=${httpProxy}`);
       extraArgs.push(`--proxy-bypass-list=${LOCAL_PROXY.host};localhost;[::1]`);
     }
   } else {
@@ -229,6 +287,8 @@ export function buildSafeLaunchAugmentation({
     } else if (appId === 'gemini-cli') {
       envPatch.GEMINI_CLI_HOME = profileDir;
     }
+  } else if (mode !== 'own_network' && (appId === 'codex-cli' || appId === 'codex' || appId === 'codex-desktop')) {
+    stripEnvKeys.push('CODEX_HOME');
   }
 
   if (relayEndpoint) {
@@ -262,6 +322,8 @@ export function buildSafeLaunchAugmentation({
     stripEnvKeys: Object.freeze(stripEnvKeys),
     stripDingtuProxyOnly,
     exitGeo: null,
+    proxyUrl: effectiveHttpProxyUrl,
+    proxyLabel: normalizedProxyLabel,
   });
 }
 

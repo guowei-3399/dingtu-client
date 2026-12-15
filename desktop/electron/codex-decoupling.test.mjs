@@ -240,7 +240,7 @@ test('Codex (CLI) and Codex Desktop are strictly decoupled across pool, quickLau
     assert.deepEqual(launchSeq.map(e => [e.op, e.payload]), [
       ['agent.closeApp', { appId: 'codex-desktop' }],
       ['accounts.switch', { appId: 'codex-desktop', accountId: 'cx-desk-2' }],
-      ['agent.start', { instanceId: 'codex-desktop-main' }],
+      ['agent.start', { instanceId: 'codex-desktop-main', accountId: 'cx-desk-2' }],
     ]);
 
     // 6. Codex CLI pure switch does NOT close old CLI processes; switch-and-launch closes 'codex-cli'

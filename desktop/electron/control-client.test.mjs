@@ -697,14 +697,14 @@ test('v1.51 §41.5 createTunnelAuthorization and heartbeat validate and transmit
   // 2. Heartbeat omits environmentMode when unspecified, includes when valid, rejects invalid values
   await client.heartbeat({
     deviceId: 'dev_01',
-    clientVersion: '0.2.6',
+    clientVersion: '0.2.7',
     configRevision: 'cfg-rev-1',
     localProxyState: 'running',
   });
   for (const mode of ['safe_tunnel', 'own_network']) {
     await client.heartbeat({
       deviceId: 'dev_01',
-      clientVersion: '0.2.6',
+      clientVersion: '0.2.7',
       configRevision: 'cfg-rev-1',
       localProxyState: 'running',
       environmentMode: mode,
@@ -713,7 +713,7 @@ test('v1.51 §41.5 createTunnelAuthorization and heartbeat validate and transmit
   for (const badMode of ['strong_tun', 'tun', 'cf_worker', 'direct', 123]) {
     await assert.rejects(client.heartbeat({
       deviceId: 'dev_01',
-      clientVersion: '0.2.6',
+      clientVersion: '0.2.7',
       configRevision: null,
       localProxyState: 'running',
       environmentMode: badMode,
@@ -844,4 +844,103 @@ test('observeServerDateHeader rejects >30s RTT / backward clocks and enforces An
   } finally {
     resetServerClockOffset();
   }
+});
+
+test('v1.56 §45.4 createTunnelAuthorization validates and forwards multi_exit_v1 capabilities cleanly', async () => {
+  const authHandle = 'pah_' + Buffer.alloc(32, 0x43).toString('base64url');
+  const requests = [];
+  const client = createControlClient({
+    baseUrl: 'https://control.example.test',
+    production: false,
+    tokenProvider: async () => token,
+    fetch: async (url, init) => {
+      requests.push({ url, body: JSON.parse(init.body) });
+      return response(201, { authorizationHandle: authHandle, expiresAt: '2026-12-04T12:00:00.000Z' });
+    },
+  });
+
+  await assert.rejects(
+    () => client.createTunnelAuthorization({ environmentMode: 'strong_tun', capabilities: ['multi_exit_v1'] }),
+    { code: 'VALIDATION_ERROR' },
+  );
+
+  await client.createTunnelAuthorization({
+    environmentMode: 'safe_tunnel',
+    capabilities: ['multi_exit_v1'],
+  });
+  assert.deepEqual(requests[0].body, {
+    capabilities: ['multi_exit_v1'],
+  });
+
+  await client.createTunnelAuthorization({ capabilities: ['multi_exit_v1'] });
+  assert.deepEqual(requests[1].body, {
+    capabilities: ['multi_exit_v1'],
+  });
+
+  // Backwards compatible when capabilities omitted
+  await client.createTunnelAuthorization({ environmentMode: 'safe_tunnel' });
+  assert.deepEqual(requests[2].body, {});
+
+  for (const badArgs of [
+    { capabilities: 'multi_exit_v1' },
+    { capabilities: ['unknown_cap'] },
+    { capabilities: ['multi_exit_v1', 'bad_cap'] },
+    { capabilities: [''] },
+  ]) {
+    await assert.rejects(client.createTunnelAuthorization(badArgs), { code: 'VALIDATION_ERROR' });
+  }
+});
+
+test('v1.60 §48 extracts X-Noya-Exit-Pool-Digest from 204 heartbeat/responses and validates strict 3-field requestTunnelFailover', async () => {
+  const digestA = 'a'.repeat(64);
+  const digestB = 'b'.repeat(64);
+  const requests = [];
+  let nextDigest = digestA;
+  const client = createControlClient({
+    baseUrl: 'https://control.example.test',
+    production: false,
+    tokenProvider: async () => token,
+    fetch: async (url, init) => {
+      requests.push({ url, method: init.method, body: init.body ? JSON.parse(init.body) : null });
+      if (url.endsWith('/tunnel/heartbeat')) {
+        return new Response(null, {
+          status: 204,
+          headers: { 'X-Noya-Exit-Pool-Digest': nextDigest },
+        });
+      }
+      return response(200, { ok: true, swapped: true });
+    },
+  });
+
+  const hb1 = await client.heartbeat({ deviceId: 'device-1', clientVersion: '0.2.7', configRevision: 'cfg-1', localProxyState: 'running' });
+  assert.equal(hb1?.exitPoolDigest, digestA);
+  assert.equal(client.getLastExitPoolDigest(), digestA);
+
+  nextDigest = digestB;
+  const hb2 = await client.heartbeat({ deviceId: 'device-1', clientVersion: '0.2.7', configRevision: 'cfg-1', localProxyState: 'running' });
+  assert.equal(hb2?.exitPoolDigest, digestB);
+  assert.equal(client.getLastExitPoolDigest(), digestB);
+
+  const allocUuid = '11111111-1111-4111-8111-111111111111';
+  const foRes = await client.requestTunnelFailover({
+    deviceId: 'device-1',
+    failedAllocationId: allocUuid,
+    reason: 'all_exits_unavailable',
+  });
+  assert.equal(foRes.swapped, true);
+  assert.equal(requests.at(-1).url, 'https://control.example.test/api/v1/client/tunnel/failover');
+  assert.deepEqual(requests.at(-1).body, {
+    deviceId: 'device-1',
+    failedAllocationId: allocUuid,
+    reason: 'all_exits_unavailable',
+  });
+
+  await assert.rejects(
+    client.requestTunnelFailover({ deviceId: 'device-1', failedAllocationId: 'not-uuid', reason: 'exit_probe_failed' }),
+    { code: 'VALIDATION_ERROR' },
+  );
+  await assert.rejects(
+    client.requestTunnelFailover({ deviceId: 'device-1', failedAllocationId: null, reason: 'arbitrary_override' }),
+    { code: 'VALIDATION_ERROR' },
+  );
 });

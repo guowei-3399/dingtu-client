@@ -751,3 +751,39 @@ test('v1.55 external OAuth and Chrome app launch specs enforce proxy flags with 
   assert.equal(oauthSpec.env.LANGUAGE, undefined);
   assert.equal(oauthSpec.env.LC_MESSAGES, undefined);
 });
+
+test('v1.56 §45.4 external-oauth-browser accepts 127.0.0.1:17901..17916 proxyUrl with matching exitGeo and rejects foreign ports', () => {
+  const oauthSpec = buildExternalOAuthLaunchSpec({
+    url: 'https://accounts.google.com/o/oauth2/v2/auth?client_id=test',
+    userDataDir: 'C:\\Users\\Test\\AppData\\Local\\Temp\\oauth-exit2',
+    environmentMode: 'safe_tunnel',
+    proxyReady: true,
+    proxyUrl: 'http://127.0.0.1:17902',
+    exitGeo: { countryCode: 'JP', timezone: 'Asia/Tokyo', locale: 'ja-JP' },
+    baseEnv: {},
+  });
+  assert.ok(oauthSpec.args.includes('--proxy-server=http://127.0.0.1:17902'));
+  assert.equal(oauthSpec.proxyServer, 'http://127.0.0.1:17902');
+  assert.equal(oauthSpec.env.TZ, undefined);
+  assert.equal(oauthSpec.env.LANGUAGE, undefined);
+
+  const chromeAppSpec = buildIsolatedChromeAppLaunchSpec({
+    url: 'https://chatgpt.com/',
+    userDataDir: 'C:\\Users\\Test\\AppData\\Local\\Temp\\chrome-exit2',
+    environmentMode: 'safe_tunnel',
+    proxyReady: true,
+    proxyUrl: 'http://127.0.0.1:17903',
+    exitGeo: { countryCode: 'SG', timezone: 'Asia/Singapore', locale: 'en-SG' },
+    baseEnv: {},
+  });
+  assert.ok(chromeAppSpec.args.includes('--proxy-server=http://127.0.0.1:17903'));
+  assert.equal(chromeAppSpec.env.TZ, undefined);
+
+  assert.throws(() => buildExternalOAuthLaunchSpec({
+    url: 'https://accounts.google.com/o/oauth2/v2/auth?client_id=test',
+    userDataDir: 'C:\\Users\\Test\\AppData\\Local\\Temp\\oauth-bad',
+    environmentMode: 'safe_tunnel',
+    proxyReady: true,
+    proxyUrl: 'http://127.0.0.1:7890',
+  }), { code: 'LOCAL_PROXY_NOT_READY' });
+});

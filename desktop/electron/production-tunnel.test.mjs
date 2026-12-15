@@ -2,7 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash,createPrivateKey,generateKeyPairSync,sign,verify} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
-import {createProductionTunnelClient,productionConfigSigningInput} from './production-tunnel.mjs';
+import {
+  CONFIG_SIGNATURE_DOMAIN_V1,
+  CONFIG_SIGNATURE_DOMAIN_V156,
+  canonicalExitPoolJson,
+  createProductionTunnelClient,
+  productionConfigSigningInput,
+} from './production-tunnel.mjs';
 import {getServerAlignedNow,observeServerDateHeader,resetServerClockOffset} from './control-client.mjs';
 
 test('production config exchanges a one-time device proof and validates exact signed bytes',async()=>{
@@ -306,4 +312,142 @@ test('Track A A1: production-tunnel uses getServerAlignedNow so 6.87s slow or 12
   } finally {
     resetServerClockOffset();
   }
+});
+
+test('v1.56 §45.4 verifies exitPool canonical Ed25519 signature, forwards capabilities, and rejects tampered/malformed exitPool', async () => {
+  const device = generateKeyPairSync('ed25519');
+  const production = generateKeyPairSync('ed25519');
+  const publicJwk = production.publicKey.export({ format: 'jwk' });
+  const keyId = 'ed25519-' + createHash('sha256').update(Buffer.from(publicJwk.x, 'base64url')).digest('hex');
+  const origin = 'https://production.noyapi.cn';
+  const now = Date.parse('2026-12-04T00:00:00Z');
+  const handle = 'pah_' + Buffer.alloc(32, 0x42).toString('base64url');
+  const deviceId = '22222222-2222-4222-8222-222222222222';
+  const exitPool = [
+    {
+      allocationId: '33333333-3333-4333-8333-333333333331',
+      lineId: 'line-us-1',
+      outboundTag: 'noya-exit-1',
+      localPort: 17901,
+      role: 'primary',
+      isDefault: true,
+      priority: 1,
+      countryCode: 'US',
+      regionLabel: '美国 · 洛杉矶',
+      timezone: 'America/Los_Angeles',
+      locale: 'en-US',
+      egressIpMasked: '203.0.113.*',
+      egressRelayRegion: 'us-west',
+      health: 'healthy',
+    },
+    {
+      allocationId: '33333333-3333-4333-8333-333333333332',
+      lineId: 'line-jp-1',
+      outboundTag: 'noya-exit-2',
+      localPort: 17902,
+      role: 'primary',
+      isDefault: false,
+      priority: 2,
+      countryCode: 'JP',
+      regionLabel: '日本 · 东京',
+      timezone: 'Asia/Tokyo',
+      locale: 'ja-JP',
+      egressIpMasked: '198.51.100.*',
+      health: 'healthy',
+    },
+  ];
+  const canonicalPool = canonicalExitPoolJson(exitPool);
+  assert.ok(canonicalPool.includes('"egressRelayRegion":"us-west"'));
+  assert.ok(!canonicalPool.split('},{')[1].includes('egressRelayRegion'));
+
+  const multiConfig = JSON.stringify({
+    inbounds: [
+      { type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: 17899 },
+      { type: 'mixed', tag: 'mixed-exit-1', listen: '127.0.0.1', listen_port: 17901 },
+      { type: 'mixed', tag: 'mixed-exit-2', listen: '127.0.0.1', listen_port: 17902 },
+    ],
+    outbounds: [
+      { type: 'vless', tag: 'noya-device', server: 'edge1.example.invalid', server_port: 443, uuid: '00000000-0000-4000-8000-000000000000' },
+      { type: 'vless', tag: 'noya-exit-1', server: 'edge1.example.invalid', server_port: 443, uuid: '11111111-1111-4111-8111-111111111111' },
+      { type: 'vless', tag: 'noya-exit-2', server: 'edge2.example.invalid', server_port: 443, uuid: '22222222-2222-4222-8222-222222222222' },
+    ],
+    route: {
+      final: 'noya-device',
+      rules: [
+        { inbound: ['mixed-exit-1'], outbound: 'noya-exit-1' },
+        { inbound: ['mixed-exit-2'], outbound: 'noya-exit-2' },
+        { inbound: ['mixed-in'], outbound: 'noya-device' },
+      ],
+    },
+  });
+
+  let mode = 'valid';
+  const client = createProductionTunnelClient({
+    origin,
+    trustedKeys: { [keyId]: publicJwk },
+    now: () => now,
+    fetch: async (_url, init) => {
+      const req = JSON.parse(init.body);
+      assert.deepEqual(Object.keys(req).sort(), ['authorizationHandle', 'deviceProof', 'issuedAt']);
+      const digest = createHash('sha256').update(handle).digest('hex');
+      const envelope = {
+        data_source: 'production',
+        deviceId,
+        authorizationHandleDigest: digest,
+        bindingRevision: 'binding-156',
+        configRevision: 'cfg-' + createHash('sha256').update(multiConfig).digest('hex'),
+        expiresAt: new Date(now + 60_000).toISOString(),
+        config: multiConfig,
+        exitPool: structuredClone(exitPool),
+        signature: { domain: CONFIG_SIGNATURE_DOMAIN_V156, keyId, value: '' },
+      };
+      if (mode === 'bad_port') {
+        envelope.exitPool[1].localPort = 17905;
+      } else if (mode === 'bad_domain_v1') {
+        envelope.signature.domain = CONFIG_SIGNATURE_DOMAIN_V1;
+        const legacySign = Buffer.from([
+          CONFIG_SIGNATURE_DOMAIN_V1,
+          envelope.data_source,
+          envelope.deviceId,
+          envelope.authorizationHandleDigest,
+          envelope.bindingRevision,
+          envelope.configRevision,
+          envelope.expiresAt,
+          envelope.signature.keyId,
+          createHash('sha256').update(envelope.config).digest('hex'),
+        ].join('\n'), 'utf8');
+        envelope.signature.value = sign(null, legacySign, production.privateKey).toString('base64url');
+        return new Response(JSON.stringify(envelope), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      const signBytes = productionConfigSigningInput(envelope);
+      assert.ok(signBytes.toString('utf8').startsWith(`${CONFIG_SIGNATURE_DOMAIN_V156}\n`));
+      envelope.signature.value = sign(null, signBytes, production.privateKey).toString('base64url');
+      if (mode === 'tamper_pool') {
+        envelope.exitPool[1].countryCode = 'SG';
+      }
+      return new Response(JSON.stringify(envelope), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    },
+  });
+
+  const reqBase = {
+    authorizationHandle: handle,
+    expiresAt: new Date(now + 60_000).toISOString(),
+    deviceId,
+    privateKeyJwk: device.privateKey.export({ format: 'jwk' }),
+    capabilities: ['multi_exit_v1'],
+  };
+
+  const valid = await client.getConfig(reqBase);
+  assert.equal(valid.exitPool.length, 2);
+  assert.equal(Object.isFrozen(valid.exitPool), true);
+  assert.equal(valid.exitPool[1].outboundTag, 'noya-exit-2');
+
+  mode = 'tamper_pool';
+  await assert.rejects(client.getConfig(reqBase), { code: 'PROXY_CONFIG_INVALID' });
+
+  mode = 'bad_domain_v1';
+  await assert.rejects(client.getConfig(reqBase), { code: 'PROXY_CONFIG_INVALID' });
+
+  mode = 'bad_port';
+  await assert.rejects(client.getConfig(reqBase), { code: 'PROXY_CONFIG_INVALID' });
 });

@@ -1,6 +1,6 @@
 {
   "name": "dingtu-desktop",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -75,7 +75,8 @@
       "production-trust.mjs",
       "production-tunnel.mjs",
       "production-proxy.mjs",
-      "production-config-policy.mjs"
+      "production-config-policy.mjs",
+      "exit-pool-scheduler.mjs"
     ],
     "linux": {
       "target": [

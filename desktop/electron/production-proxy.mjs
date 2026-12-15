@@ -116,12 +116,13 @@ export function computeRenewalDelayMs(ttlMs) {
 // This controller lives in the main process. It never accepts renderer options
 // or chooses an exit. loadTransport reads the reviewed release trust asset.
 export function createProductionProxyController({
-  auth, proxy, binary, configPath, hasBinary, loadTransport,
+  auth, proxy, binary, resolveBinary = null, configPath, hasBinary, loadTransport,
   closeBrowsers = () => {}, onAudit = () => {},
   onTelemetryEvent = null,
   onLatencySample = null,
   onOriginResolved = null,
   onBindingChanged = null,
+  onExitPoolUpdated = null,
   environmentModeProvider = () => 'safe_tunnel',
   resolveHostIps = defaultResolveHostIps,
   resolvePhysicalDns = () => resolvePhysicalHostDns(),
@@ -140,6 +141,9 @@ export function createProductionProxyController({
   stderrBurstWindowMs = 5_000,
   stderrBurstThreshold = 2,
   heartbeatIntervalMs = 45_000,
+  degradedHeartbeatIntervalMs = 20_000,
+  hasDegradedExitProvider = () => false,
+  emergencyFailoverCooldownMs = 30_000,
   heartbeatDebounceMs = 0,
   shutdownHeartbeatTimeoutMs = 800,
   networkWatchIntervalMs = 3_000,
@@ -148,9 +152,21 @@ export function createProductionProxyController({
   if (typeof auth?.productionConfig !== 'function' || typeof proxy?.startConfig !== 'function'
       || typeof proxy?.stop !== 'function' || typeof proxy?.status !== 'function'
       || typeof proxy?.isRunning !== 'function' || typeof hasBinary !== 'function'
-      || typeof loadTransport !== 'function' || typeof binary !== 'string' || typeof configPath !== 'string') {
+      || typeof loadTransport !== 'function' || typeof binary !== 'string' || typeof configPath !== 'string'
+      || (resolveBinary !== null && typeof resolveBinary !== 'function')) {
     throw fail('CONFIGURATION_INVALID', '连接控制配置无效。');
   }
+  const resolveActiveBinary = () => {
+    if (typeof resolveBinary === 'function') {
+      try {
+        const candidate = resolveBinary();
+        return typeof candidate === 'string' ? candidate : '';
+      } catch {
+        return '';
+      }
+    }
+    return binary;
+  };
   const backoffSteps = Array.isArray(retryBackoffMs) && retryBackoffMs.length > 0 && retryBackoffMs.every(n => Number.isFinite(n) && n >= 50)
     ? retryBackoffMs.map(n => Math.round(n))
     : (Number.isFinite(retryDelayMs) && retryDelayMs !== 3_000 && retryDelayMs >= 50
@@ -180,6 +196,10 @@ export function createProductionProxyController({
   let lastReportedHeartbeatKey = null;
   let currentConfigRevision = null;
   let currentBindingRevision = null;
+  let lastObservedExitPoolDigest = null;
+  let activeHeartbeatIntervalMs = null;
+  let lastEmergencyFailoverAtMs = Number.NEGATIVE_INFINITY;
+  let emergencyFailoverInFlight = null;
   let activeEnvironmentMode = null;
   let shuttingDown = false;
   let suppressHeartbeatDuringStop = false;
@@ -323,6 +343,73 @@ export function createProductionProxyController({
   function clearHeartbeatTimers() {
     if (heartbeatTimer !== null) { cancelInterval(heartbeatTimer); heartbeatTimer = null; }
     if (heartbeatDebounceTimer !== null) { cancelSchedule(heartbeatDebounceTimer); heartbeatDebounceTimer = null; }
+    activeHeartbeatIntervalMs = null;
+  }
+
+  function resolveDesiredHeartbeatIntervalMs() {
+    const base = Number.isFinite(heartbeatIntervalMs) && heartbeatIntervalMs >= 100 ? heartbeatIntervalMs : null;
+    if (!base) return null;
+    let degraded = false;
+    try { degraded = Boolean(hasDegradedExitProvider?.()); } catch { degraded = false; }
+    if (degraded && Number.isFinite(degradedHeartbeatIntervalMs) && degradedHeartbeatIntervalMs >= 100) {
+      return degradedHeartbeatIntervalMs;
+    }
+    return base;
+  }
+
+  function refreshHeartbeatCadence(activeEpoch = epoch) {
+    if (shuttingDown || activeEpoch !== epoch || typeof auth?.sendTunnelHeartbeat !== 'function' || !proxy.isRunning()) {
+      return;
+    }
+    const desired = resolveDesiredHeartbeatIntervalMs();
+    if (!desired || typeof scheduleInterval !== 'function') return;
+    if (heartbeatTimer !== null && activeHeartbeatIntervalMs === desired) return;
+    if (heartbeatTimer !== null) {
+      cancelInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    activeHeartbeatIntervalMs = desired;
+    heartbeatTimer = scheduleInterval(() => {
+      if (shuttingDown || activeEpoch !== epoch || !proxy.isRunning()) {
+        clearHeartbeatTimers();
+        return;
+      }
+      const st = proxy.status?.()?.state;
+      if (st && st !== 'running') return;
+      queueHeartbeat('running', { errorCode: null, allowDuplicate: true });
+    }, desired);
+    heartbeatTimer?.unref?.();
+  }
+
+  function requestEmergencyFailover({ failedAllocationId = null, reason = 'all_exits_unavailable', skipFastRenew = false } = {}) {
+    if (shuttingDown || !proxy.isRunning() || typeof auth?.requestEmergencyExitFailover !== 'function') {
+      return Promise.resolve({ requested: false, reason: 'unavailable' });
+    }
+    if (emergencyFailoverInFlight) return emergencyFailoverInFlight;
+    const t = now();
+    const cooldown = Number.isFinite(emergencyFailoverCooldownMs) && emergencyFailoverCooldownMs >= 0
+      ? emergencyFailoverCooldownMs
+      : 30_000;
+    if (t - lastEmergencyFailoverAtMs < cooldown) {
+      return Promise.resolve({ requested: false, reason: 'cooldown' });
+    }
+    lastEmergencyFailoverAtMs = t;
+    const safeReason = typeof reason === 'string' && reason ? reason : 'all_exits_unavailable';
+    audit('proxy_emergency_failover_requested', { code: safeReason });
+    const run = Promise.resolve()
+      .then(() => auth.requestEmergencyExitFailover({ failedAllocationId, reason: safeReason }))
+      .then(res => {
+        if (!skipFastRenew && res?.ok !== false && !shuttingDown && proxy.isRunning()) {
+          triggerFastRenew('emergency_failover');
+        }
+        return { requested: Boolean(res?.ok !== false), result: res };
+      })
+      .catch(() => ({ requested: false, reason: 'request_failed' }))
+      .finally(() => {
+        if (emergencyFailoverInFlight === run) emergencyFailoverInFlight = null;
+      });
+    emergencyFailoverInFlight = run;
+    return run;
   }
 
   const validHeartbeatStates = new Set(['unknown', 'stopped', 'starting', 'running', 'degraded', 'failed', 'error']);
@@ -365,6 +452,21 @@ export function createProductionProxyController({
         if (result && result.ok === false && result.retryable) {
           // Transient error: clear dedupe key so next state transition or periodic tick retries cleanly.
           if (lastReportedHeartbeatKey === key) lastReportedHeartbeatKey = null;
+          return;
+        }
+        if (result?.ok) {
+          const observedDigest = (typeof result.exitPoolDigest === 'string' && /^[a-f0-9]{64}$/.test(result.exitPoolDigest))
+            ? result.exitPoolDigest
+            : (auth?.getLastExitPoolDigest?.() || null);
+          if (observedDigest) {
+            if (lastObservedExitPoolDigest && lastObservedExitPoolDigest !== observedDigest) {
+              lastObservedExitPoolDigest = observedDigest;
+              triggerFastRenew('exit_pool_digest_changed');
+            } else {
+              lastObservedExitPoolDigest = observedDigest;
+            }
+          }
+          refreshHeartbeatCadence();
         }
       })
       .catch(() => {
@@ -399,19 +501,7 @@ export function createProductionProxyController({
   }
 
   function ensureHeartbeatTimer(activeEpoch) {
-    if (shuttingDown || typeof auth?.sendTunnelHeartbeat !== 'function') return;
-    if (heartbeatTimer !== null) return;
-    if (!Number.isFinite(heartbeatIntervalMs) || heartbeatIntervalMs < 100 || typeof scheduleInterval !== 'function') return;
-    heartbeatTimer = scheduleInterval(() => {
-      if (shuttingDown || activeEpoch !== epoch || !proxy.isRunning()) {
-        clearHeartbeatTimers();
-        return;
-      }
-      const st = proxy.status?.()?.state;
-      if (st && st !== 'running') return;
-      queueHeartbeat('running', { errorCode: null, allowDuplicate: true });
-    }, heartbeatIntervalMs);
-    heartbeatTimer?.unref?.();
+    refreshHeartbeatCadence(activeEpoch);
   }
 
   function resetDeadSlotSignals({ preserveConflictHint = false } = {}) {
@@ -447,6 +537,8 @@ export function createProductionProxyController({
     queuedHeartbeat = null;
     lastReportedHeartbeatKey = null;
     currentConfigRevision = null;
+    lastObservedExitPoolDigest = null;
+    emergencyFailoverInFlight = null;
     activeEnvironmentMode = null;
     renewing = false;
     queuedImmediateRenew = false;
@@ -455,6 +547,7 @@ export function createProductionProxyController({
     renewAtMs = null;
     cachedPhysicalDns = null;
     resetRuntimeWatchers();
+    try { onExitPoolUpdated?.([], { stopped: true }); } catch {}
     try { Promise.resolve(closeBrowsers()).catch(() => {}); } catch {}
     return proxy.stop();
   }
@@ -468,6 +561,8 @@ export function createProductionProxyController({
     queuedHeartbeat = null;
     lastReportedHeartbeatKey = null;
     currentConfigRevision = null;
+    lastObservedExitPoolDigest = null;
+    emergencyFailoverInFlight = null;
     activeEnvironmentMode = null;
     renewing = false;
     queuedImmediateRenew = false;
@@ -476,6 +571,7 @@ export function createProductionProxyController({
     renewAtMs = null;
     cachedPhysicalDns = null;
     resetRuntimeWatchers();
+    try { onExitPoolUpdated?.([], { stopped: true }); } catch {}
     try { await Promise.resolve(closeBrowsers()).catch(() => {}); } catch {}
     if (typeof proxy.stopAndWait === 'function') {
       return proxy.stopAndWait(timeoutMs);
@@ -757,6 +853,13 @@ export function createProductionProxyController({
         const eofWindowMs = Number.isFinite(recentEofWindowMs) && recentEofWindowMs > 0 ? recentEofWindowMs : 30_000;
         const hasRecentEof = lastDataPlaneEofAt !== null && (t - lastDataPlaneEofAt) <= eofWindowMs;
         if (triggerReason === 'exit_probe_failed' && (hasRecentEof || consecutiveExitProbeFailures >= 2)) {
+          if (consecutiveExitProbeFailures >= 2 && !localConflictHint && typeof auth?.requestEmergencyExitFailover === 'function') {
+            await requestEmergencyFailover({
+              failedAllocationId: null,
+              reason: 'exit_probe_failed',
+              skipFastRenew: true,
+            }).catch(() => {});
+          }
           const res = triggerFastRenew('upstream_eof_despite_tcp_ok');
           return {
             slotAlive: false,
@@ -902,7 +1005,8 @@ export function createProductionProxyController({
     const renewT0 = now();
     audit('proxy_renewal_started', {});
     try {
-      if (!binary || !hasBinary(binary)) {
+      const activeBinary = resolveActiveBinary();
+      if (!activeBinary || !hasBinary(activeBinary)) {
         throw fail('PROXY_BINARY_UNAVAILABLE', '本机内核不可用。');
       }
       if (currentExpiresAtMs !== null && leaseNow() >= currentExpiresAtMs) {
@@ -922,7 +1026,11 @@ export function createProductionProxyController({
         stop();
         return;
       }
-      const envelope = await auth.productionConfig(transport, { stageOverride: 'lease_renew', environmentMode: requestedMode });
+      const envelope = await auth.productionConfig(transport, {
+        stageOverride: 'lease_renew',
+        environmentMode: requestedMode,
+        capabilities: ['multi_exit_v1'],
+      });
       if (activeEpoch !== epoch || resolveEnvironmentMode() !== requestedMode) {
         stop();
         return;
@@ -933,6 +1041,10 @@ export function createProductionProxyController({
       }
       currentConfigRevision = envelope.configRevision ?? null;
       observeBindingRevision(envelope.bindingRevision);
+      const envDigest = (typeof envelope?.exitPoolDigest === 'string' && /^[a-f0-9]{64}$/.test(envelope.exitPoolDigest))
+        ? envelope.exitPoolDigest
+        : (auth?.getLastExitPoolDigest?.() || null);
+      if (envDigest) lastObservedExitPoolDigest = envDigest;
       audit('production_config_verified', {
         requestId: envelope.requestId, configRevision: envelope.configRevision,
         bindingRevision: envelope.bindingRevision,
@@ -943,7 +1055,7 @@ export function createProductionProxyController({
         return;
       }
       const renewResult = await proxy.reloadConfig({
-        binary,
+        binary: resolveActiveBinary() || binary,
         config: envelope.config,
         configPath,
         expiresAt: envelope.expiresAt,
@@ -953,6 +1065,15 @@ export function createProductionProxyController({
         stop();
         return;
       }
+      try {
+        onExitPoolUpdated?.(envelope.exitPool || [], {
+          bindingRevision: envelope.bindingRevision,
+          configRevision: envelope.configRevision,
+          isRenewal: true,
+          stopped: false,
+        });
+      } catch {}
+      refreshHeartbeatCadence(activeEpoch);
       consecutiveRenewalFailures = 0;
       consecutiveOriginTcpTimeouts = 0;
       resetDeadSlotSignals({ preserveConflictHint: true });
@@ -1186,7 +1307,8 @@ export function createProductionProxyController({
 
   async function start() {
     if (pending || proxy.isRunning()) throw fail('PROXY_ALREADY_RUNNING', '连接已在进行中。');
-    if (!binary || !hasBinary(binary)) {
+    const activeBinary = resolveActiveBinary();
+    if (!activeBinary || !hasBinary(activeBinary)) {
       const unavailable = fail('PROXY_BINARY_UNAVAILABLE', '本机内核不可用。');
       audit('proxy_start_failed', unavailable);
       emitTelemetry({
@@ -1212,7 +1334,10 @@ export function createProductionProxyController({
       if (startedEpoch !== epoch || resolveEnvironmentMode() !== requestedMode) throw fail('PROXY_START_CANCELLED', '已取消本地连接。');
       const transport = await loadTransport();
       if (startedEpoch !== epoch || resolveEnvironmentMode() !== requestedMode) throw fail('PROXY_START_CANCELLED', '已取消本地连接。');
-      const envelope = await auth.productionConfig(transport, { environmentMode: requestedMode });
+      const envelope = await auth.productionConfig(transport, {
+        environmentMode: requestedMode,
+        capabilities: ['multi_exit_v1'],
+      });
       if (startedEpoch !== epoch || resolveEnvironmentMode() !== requestedMode) throw fail('PROXY_START_CANCELLED', '已取消本地连接。');
       if (envelope?.data_source !== 'production' || !envelope.config
           || typeof envelope.expiresAt !== 'string') {
@@ -1220,6 +1345,10 @@ export function createProductionProxyController({
       }
       currentConfigRevision = envelope.configRevision ?? null;
       observeBindingRevision(envelope.bindingRevision);
+      const envDigest = (typeof envelope?.exitPoolDigest === 'string' && /^[a-f0-9]{64}$/.test(envelope.exitPoolDigest))
+        ? envelope.exitPoolDigest
+        : (auth?.getLastExitPoolDigest?.() || null);
+      if (envDigest) lastObservedExitPoolDigest = envDigest;
       audit('production_config_verified', {
         requestId: envelope.requestId, configRevision: envelope.configRevision,
         bindingRevision: envelope.bindingRevision,
@@ -1228,11 +1357,20 @@ export function createProductionProxyController({
       preparedDnsMs = originMeta.dnsMs ?? null;
       if (startedEpoch !== epoch || resolveEnvironmentMode() !== requestedMode) throw fail('PROXY_START_CANCELLED', '已取消本地连接。');
       const started = await proxy.startConfig({
-        binary,
+        binary: resolveActiveBinary() || binary,
         config: envelope.config,
         configPath,
         expiresAt: envelope.expiresAt,
       });
+      try {
+        onExitPoolUpdated?.(envelope.exitPool || [], {
+          bindingRevision: envelope.bindingRevision,
+          configRevision: envelope.configRevision,
+          isRenewal: false,
+          stopped: false,
+        });
+      } catch {}
+      refreshHeartbeatCadence(startedEpoch);
       activeEnvironmentMode = requestedMode;
       consecutiveRenewalFailures = 0;
       consecutiveOriginTcpTimeouts = 0;
@@ -1329,5 +1467,7 @@ export function createProductionProxyController({
     notifyExitProbeFailed,
     notifyExitProbeSucceeded,
     triggerFastRenew,
+    requestEmergencyFailover,
+    refreshHeartbeatCadence,
   });
 }

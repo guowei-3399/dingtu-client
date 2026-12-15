@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { createIsolatedBrowserHost, BROWSER_APPLICATIONS, safeResource } from './isolated-browser.mjs';
@@ -793,7 +794,7 @@ test('isolated-browser opens persistent partition and chrome_app in safe_tunnel 
           const ses = new EventEmitter();
           ses.partition = partition;
           ses.webRequest = { onBeforeRequest() {}, onBeforeSendHeaders() {} };
-          ses.setProxy = async () => {};
+          ses.setProxy = async opts => { ses.proxy = opts; };
           ses.closeAllConnections = async () => {};
           ses.setPermissionRequestHandler = () => {};
           ses.setPermissionCheckHandler = () => {};
@@ -835,5 +836,208 @@ test('isolated-browser opens persistent partition and chrome_app in safe_tunnel 
     await host.closeAll();
   } finally {
     rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('v1.56 §45.4 isolated-browser applies resolved 17901..17916 exit proxy and geo override per account instance', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-iso-v156-'));
+  try {
+    const sessions = new Map();
+    const cdpCalls = [];
+    class Contents extends EventEmitter {
+      constructor() {
+        super();
+        this.debugger = {
+          attach() {},
+          detach() {},
+          isAttached: () => true,
+          sendCommand: async (method, params) => {
+            cdpCalls.push({ method, params });
+            return {};
+          },
+        };
+      }
+      setWindowOpenHandler() {}
+      setWebRTCIPHandlingPolicy() {}
+      stop() {}
+    }
+    class Window extends EventEmitter {
+      constructor(options) { super(); this.options = options; this.webContents = new Contents(); this.destroyed = false; }
+      async loadURL() {}
+      show() {}
+      focus() {}
+      isDestroyed() { return this.destroyed; }
+      destroy() { this.destroyed = true; this.emit('closed'); }
+    }
+    const session = {
+      fromPartition(partition) {
+        if (!sessions.has(partition)) {
+          const ses = new EventEmitter();
+          ses.partition = partition;
+          ses.webRequest = { onBeforeRequest() {}, onBeforeSendHeaders() {} };
+          ses.setProxy = async opts => { ses.proxy = opts; };
+          ses.closeAllConnections = async () => {};
+          ses.setPermissionRequestHandler = () => {};
+          ses.setPermissionCheckHandler = () => {};
+          sessions.set(partition, ses);
+        }
+        return sessions.get(partition);
+      },
+    };
+
+    const host = createIsolatedBrowserHost({
+      BrowserWindow: Window,
+      session,
+      isAuthenticated: () => true,
+      isProxyReady: () => true,
+      scopeProvider: () => 'scope-iso-v156',
+      profileRootDir: tmp,
+      environmentModeProvider: () => 'safe_tunnel',
+      exitRouteResolver: ({ appId, instanceId }) => ({
+        mode: 'multi_exit',
+        proxyUrl: instanceId === 'tokyo-slot' ? 'http://127.0.0.1:17902' : 'http://127.0.0.1:17901',
+        exitGeo: instanceId === 'tokyo-slot'
+          ? { countryCode: 'JP', timezone: 'Asia/Tokyo', locale: 'ja-JP' }
+          : { countryCode: 'US', timezone: 'America/Los_Angeles', locale: 'en-US' },
+      }),
+    });
+
+    await host.open({ appId: 'claude', instanceId: 'tokyo-slot', engine: 'electron' });
+    const ses = [...sessions.values()][0];
+    assert.equal(ses.proxy.proxyRules, 'http://127.0.0.1:17902');
+    assert.equal(cdpCalls.length, 0);
+    await host.closeAll();
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('v1.60 §48 isolated-browser purges deleted slot partitions, clears empty_registered partitions, and wipes stale cookies before seeding conflicting session', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-iso-purge-'));
+  const scope = 'scope-iso-purge';
+  try {
+    const partitionHash = createHash('sha256').update(JSON.stringify([scope, 'claude', 'claude-2'])).digest('hex');
+    const electronPartDir = path.join(tmp, 'Partitions', `dingtu-browser-${partitionHash}`);
+    const chromePartDir = path.join(tmp, 'chrome-app-profiles', partitionHash.slice(0, 32));
+    mkdirSync(electronPartDir, { recursive: true });
+    mkdirSync(chromePartDir, { recursive: true });
+    writeFileSync(path.join(electronPartDir, 'Cookies'), 'old-cookie', 'utf8');
+    writeFileSync(path.join(chromePartDir, 'Preferences'), '{}', 'utf8');
+
+    const clearedOps = [];
+    const cookiesByPart = new Map();
+    const sessions = new Map();
+    class Contents extends EventEmitter {
+      setWindowOpenHandler() {}
+      setWebRTCIPHandlingPolicy() {}
+      stop() {}
+    }
+    class Window extends EventEmitter {
+      constructor(options) { super(); this.options = options; this.webContents = new Contents(); this.destroyed = false; }
+      async loadURL() {}
+      show() {}
+      focus() {}
+      isDestroyed() { return this.destroyed; }
+      destroy() { this.destroyed = true; this.emit('closed'); }
+    }
+    const makeCookiesApi = partition => ({
+      get: async () => cookiesByPart.get(partition) || [],
+      remove: async (_url, name) => {
+        clearedOps.push({ op: 'removeCookie', partition, name });
+        const cur = cookiesByPart.get(partition) || [];
+        cookiesByPart.set(partition, cur.filter(c => c.name !== name));
+      },
+      set: async cookie => {
+        clearedOps.push({ op: 'setCookie', partition, name: cookie.name, value: cookie.value });
+        const cur = cookiesByPart.get(partition) || [];
+        cookiesByPart.set(partition, [...cur.filter(c => c.name !== cookie.name), cookie]);
+      },
+    });
+    const session = {
+      fromPartition(partition) {
+        if (!sessions.has(partition)) {
+          const ses = new EventEmitter();
+          ses.partition = partition;
+          ses.webRequest = { onBeforeRequest() {}, onBeforeSendHeaders() {} };
+          ses.setProxy = async opts => { ses.proxy = opts; };
+          ses.closeAllConnections = async () => {};
+          ses.setPermissionRequestHandler = () => {};
+          ses.setPermissionCheckHandler = () => {};
+          ses.cookies = makeCookiesApi(partition);
+          ses.clearStorageData = async () => { clearedOps.push({ op: 'clearStorageData', partition }); };
+          ses.clearCache = async () => { clearedOps.push({ op: 'clearCache', partition }); };
+          ses.clearAuthCache = async () => { clearedOps.push({ op: 'clearAuthCache', partition }); };
+          sessions.set(partition, ses);
+        }
+        return sessions.get(partition);
+      },
+    };
+
+    let nextSlotSeed = { seed: null, slotState: 'empty_registered' };
+    const host = createIsolatedBrowserHost({
+      BrowserWindow: Window,
+      session,
+      userDataDir: tmp,
+      profileRootDir: tmp,
+      isAuthenticated: () => true,
+      isProxyReady: () => true,
+      scopeProvider: () => scope,
+      environmentModeProvider: () => 'own_network',
+      slotCookieSeedProvider: () => nextSlotSeed,
+    });
+
+    // 1. Pre-seed conflicting stale cookie on claude-2; opening with empty_registered must wipe it instead of keeping/migrating
+    const partName = `persist:dingtu-browser-${partitionHash}`;
+    cookiesByPart.set(partName, [{ name: 'sessionKey', value: 'stale-old-session', domain: '.claude.ai', path: '/' }]);
+    await host.open({ appId: 'claude', instanceId: 'claude-2', engine: 'electron' });
+    assert.equal((cookiesByPart.get(partName) || []).length, 0, 'empty_registered must wipe stale partition cookies');
+    assert.ok(clearedOps.some(e => e.op === 'clearStorageData' && e.partition === partName));
+
+    // 2. Purge closes window & deletes both Electron Partition and Chrome App Profile dirs
+    const purged = await host.purgeSlot({ appId: 'claude', accountSlot: 'claude-2' });
+    assert.equal(purged.purged, true);
+    assert.equal(existsSync(electronPartDir), false);
+    assert.equal(existsSync(chromePartDir), false);
+
+    // 3. Opening claude-3 with a new seed that conflicts with stale partition cookies wipes storage/cookies before injecting new seed
+    const hash3 = createHash('sha256').update(JSON.stringify([scope, 'claude', 'claude-3'])).digest('hex');
+    const part3 = `persist:dingtu-browser-${hash3}`;
+    cookiesByPart.set(part3, [{ name: 'sessionKey', value: 'old-leaked-cookie', domain: '.claude.ai', path: '/' }]);
+    nextSlotSeed = { cookieName: 'sessionKey', cookieValue: 'fresh-new-cookie', cookieHeader: 'sessionKey=fresh-new-cookie' };
+    await host.open({ appId: 'claude', instanceId: 'claude-3', engine: 'electron' });
+    assert.ok(clearedOps.some(e => e.op === 'clearStorageData' && e.partition === part3));
+    assert.equal(cookiesByPart.get(part3)?.[0]?.value, 'fresh-new-cookie');
+    await host.closeAll();
+
+    // 4. Coordinator anti-leak fixes: empty_registered clears .claude.com/.anthropic.com cookies
+    // and multi-exit routing uses per-slot proxyUrl from exitRouteResolver
+    const multiExitHost = createIsolatedBrowserHost({
+      BrowserWindow: Window,
+      session,
+      userDataDir: tmp,
+      profileRootDir: tmp,
+      isAuthenticated: () => true,
+      isProxyReady: () => true,
+      scopeProvider: () => scope,
+      environmentModeProvider: () => 'safe_tunnel',
+      slotCookieSeedProvider: () => ({ seed: null, slotState: 'empty_registered' }),
+      exitRouteResolver: ({ alias }) => ({
+        mode: 'multi_exit',
+        proxyUrl: alias === 'jp-slot' ? 'http://127.0.0.1:17902' : 'http://127.0.0.1:17901',
+      }),
+    });
+    const jpHash = createHash('sha256').update(JSON.stringify([scope, 'claude', 'jp-slot'])).digest('hex');
+    const jpPart = `persist:dingtu-browser-${jpHash}`;
+    cookiesByPart.set(jpPart, [
+      { name: '__cf_bm', value: 'tracker-1', domain: '.claude.com', path: '/' },
+      { name: 'anthropic-device-id', value: 'dev-99', domain: '.anthropic.com', path: '/' },
+    ]);
+    await multiExitHost.open({ appId: 'claude', instanceId: 'jp-slot', engine: 'electron' });
+    assert.equal((cookiesByPart.get(jpPart) || []).length, 0, '.claude.com/.anthropic.com cookies must be purged on empty_registered');
+    assert.equal(sessions.get(jpPart)?.proxy?.proxyRules, 'http://127.0.0.1:17902');
+    assert.equal(multiExitHost.checkFingerprint, undefined);
+    await multiExitHost.closeAll();
+  } finally {
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

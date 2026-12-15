@@ -192,3 +192,71 @@ test('buildSafeLaunchAugmentation injects lowercase http_proxy/https_proxy and s
   assert.equal(isDingtuProxyEnvValue('http://127.0.0.1:7890'), false);
   assert.ok(OWN_NETWORK_PROXY_ENV_KEYS.includes('HTTP_PROXY'));
 });
+
+test('v1.56 §45.4 per-account multi-exit 17901..17916 env routing, proxyLabel sanitization, and CODEX_HOME isolation', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-v156-env-check-'));
+  try {
+    // 1. Per-account buildSafeLaunchAugmentation honors 17901..17916 and rejects foreign ports
+    const customAug = buildSafeLaunchAugmentation({
+      mode: 'safe_tunnel',
+      adapter: 'env-launch',
+      appId: 'codex-cli',
+      proxyUrl: 'http://127.0.0.1:17902',
+    });
+    assert.equal(customAug.envPatch.HTTP_PROXY, 'http://127.0.0.1:17902');
+    assert.equal(customAug.envPatch.HTTPS_PROXY, 'http://127.0.0.1:17902');
+    assert.equal(customAug.envPatch.ALL_PROXY, 'socks5h://127.0.0.1:17902');
+    assert.equal(customAug.envPatch.TZ, undefined);
+    assert.throws(() => buildSafeLaunchAugmentation({
+      mode: 'safe_tunnel',
+      adapter: 'env-launch',
+      appId: 'codex-cli',
+      proxyUrl: 'http://127.0.0.1:7890',
+    }), { code: 'PROXY_PORT_LOCKED' });
+
+    // 2. P2-3: proxyLabel strips control chars and freezes null when blank
+    const labeled = buildSafeLaunchAugmentation({
+      mode: 'safe_tunnel',
+      adapter: 'env-launch',
+      appId: 'codex-cli',
+      proxyUrl: 'http://127.0.0.1:17902',
+      proxyLabel: 'JP-Tokyo\r\n\u0007',
+    });
+    assert.equal(labeled.proxyLabel, 'JP-Tokyo');
+    const blankLabel = buildSafeLaunchAugmentation({
+      mode: 'safe_tunnel',
+      adapter: 'env-launch',
+      appId: 'codex-cli',
+      proxyLabel: '  \n\t  ',
+    });
+    assert.equal(blankLabel.proxyLabel, null);
+
+    // 3. Default Codex instances strip host CODEX_HOME under safe_tunnel, preserve explicit profileDir, and keep own_network untouched
+    for (const codexApp of ['codex-cli', 'codex', 'codex-desktop']) {
+      const defAug = buildSafeLaunchAugmentation({
+        mode: 'safe_tunnel',
+        adapter: codexApp === 'codex-desktop' ? 'electron-launch' : 'env-launch',
+        appId: codexApp,
+      });
+      assert.equal(defAug.stripEnvKeys.includes('CODEX_HOME'), true, `${codexApp} default must strip CODEX_HOME`);
+      assert.equal(defAug.envPatch.CODEX_HOME, undefined);
+    }
+    const isoAug = buildSafeLaunchAugmentation({
+      mode: 'safe_tunnel',
+      adapter: 'env-launch',
+      appId: 'codex-cli',
+      profileDir: path.join(tmp, 'codex-iso'),
+    });
+    assert.equal(isoAug.stripEnvKeys.includes('CODEX_HOME'), false);
+    assert.equal(isoAug.envPatch.CODEX_HOME, path.join(tmp, 'codex-iso'));
+
+    const ownAug = buildSafeLaunchAugmentation({
+      mode: 'own_network',
+      adapter: 'env-launch',
+      appId: 'codex-cli',
+    });
+    assert.equal(ownAug.stripEnvKeys.includes('CODEX_HOME'), false);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -39,8 +39,8 @@ const FATAL_ERROR_CODES = new Set([
 ]);
 const WARN_ERROR_CODES = new Set([
   'AUTHORIZATION_CANCELLED', 'PROXY_START_CANCELLED',
-  'PROXY_START_PENDING', 'PERSONAL_SINGLE_OPEN_LIMIT', 'LOCAL_INSTANCE_LIMIT_REACHED',
-  'PERSONAL_MULTI_LOGIN_FORBIDDEN',
+  'PROXY_START_PENDING', 'LOCAL_PROXY_NOT_READY', 'PERSONAL_SINGLE_OPEN_LIMIT',
+  'LOCAL_INSTANCE_LIMIT_REACHED', 'PERSONAL_MULTI_LOGIN_FORBIDDEN',
 ]);
 const NON_RETRYABLE_CODES = new Set([
   'ACCOUNT_DISABLED', 'SUBSCRIPTION_DISABLED', 'INSUFFICIENT_SCOPE',
@@ -131,7 +131,7 @@ export function measureTcpConnectMs(host, port, timeoutMs = 4000) {
     socket.once('connect', () => {
       finish({ ok: true, durationMs: clampDurationMs(Date.now() - startedAt), errorCode: null, errno: null });
     });
-    socket.once('error', err => {
+    socket.on('error', err => {
       const errno = typeof err?.code === 'string' ? err.code.toUpperCase() : null;
       finish({
         ok: false,
@@ -156,6 +156,7 @@ export function measureProxyHttpLatency({
   return new Promise(resolve => {
     let settled = false;
     let tlsSocket = null;
+    let connectSocket = null;
     let connectReq = null;
     let timer = null;
     const finish = result => {
@@ -163,6 +164,7 @@ export function measureProxyHttpLatency({
       settled = true;
       if (timer !== null) { clearTimeout(timer); timer = null; }
       try { tlsSocket?.destroy(); } catch {}
+      try { connectSocket?.destroy(); } catch {}
       try { connectReq?.destroy(); } catch {}
       resolve(result);
     };
@@ -198,7 +200,7 @@ export function measureProxyHttpLatency({
       return;
     }
 
-    connectReq.once('error', () => {
+    connectReq.on('error', () => {
       finish({
         ok: false,
         status: 'error',
@@ -210,6 +212,18 @@ export function measureProxyHttpLatency({
     });
 
     connectReq.once('connect', (res, socket) => {
+      connectSocket = socket;
+      // Keep a persistent error handler on the raw CONNECT tunnel socket so delayed RSTs never crash.
+      socket.on('error', () => {
+        finish({
+          ok: false,
+          status: 'error',
+          e2eTtfbMs: null,
+          totalMs: clampDurationMs(Date.now() - startedAt),
+          httpStatus: sanitizeHttpStatus(res?.statusCode),
+          errorCode: 'PROXY_CONNECT_FAILED',
+        });
+      });
       if (settled) { try { socket.destroy(); } catch {} return; }
       if (res.statusCode !== 200) {
         try { socket.destroy(); } catch {}
@@ -226,7 +240,7 @@ export function measureProxyHttpLatency({
       tlsSocket = tls.connect({ socket, servername: targetHost, rejectUnauthorized: true }, () => {
         if (settled) return;
         tlsSocket.write(
-          `GET ${targetPath} HTTP/1.1\r\nHost: ${targetHost}\r\nUser-Agent: DingtuDesktop/0.2.6\r\nConnection: close\r\n\r\n`,
+          `GET ${targetPath} HTTP/1.1\r\nHost: ${targetHost}\r\nUser-Agent: DingtuDesktop/0.2.7\r\nConnection: close\r\n\r\n`,
         );
       });
       let ttfbMs = null;
@@ -257,7 +271,7 @@ export function measureProxyHttpLatency({
           errorCode: ok ? null : 'EXIT_PROBE_FAILED',
         });
       });
-      tlsSocket.once('error', () => {
+      tlsSocket.on('error', () => {
         finish({
           ok: false,
           status: 'error',
@@ -279,7 +293,7 @@ export function createTelemetrySyncer({
   proxy,
   accounts,
   platform = ({ win32: 'windows', darwin: 'macos', linux: 'linux' }[process.platform] || 'windows'),
-  appVersion = '0.2.6',
+  appVersion = '0.2.7',
   now = Date.now,
   fastFlushDebounceMs = FAST_FLUSH_DEBOUNCE_MS,
   dataPlaneDedupWindowMs = DATA_PLANE_DEDUP_WINDOW_MS,
@@ -301,7 +315,7 @@ export function createTelemetrySyncer({
   const safePlatform = PLATFORM_SET.has(platform) ? platform : 'windows';
   const safeVersion = typeof appVersion === 'string' && appVersion.trim()
     ? appVersion.trim().slice(0, 32)
-    : '0.2.6';
+    : '0.2.7';
   const boundedDedupWindowMs = Number.isFinite(dataPlaneDedupWindowMs) && dataPlaneDedupWindowMs >= 0
     ? Math.min(300_000, Math.round(dataPlaneDedupWindowMs))
     : DATA_PLANE_DEDUP_WINDOW_MS;

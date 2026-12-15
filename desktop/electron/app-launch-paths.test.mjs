@@ -89,3 +89,39 @@ test('app launch path store persists detected paths, prioritizes valid manual ov
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('app launch path store invalidates stale WindowsApps appx path even when stable executionAlias still exists', () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-appx-stale-'));
+  try {
+    const storeFile = path.join(tmp, 'app-launch-paths.json');
+    const oldWinAppsExe = 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1120_x64__2p2nqsd0c76g0\\app\\Codex.exe';
+    const newWinAppsExe = 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1123_x64__2p2nqsd0c76g0\\app\\Codex.exe';
+    const stableAlias = 'C:\\Users\\Demo\\AppData\\Local\\Microsoft\\WindowsApps\\codex-desktop.exe';
+    let currentExe = oldWinAppsExe;
+
+    const store = createAppLaunchPathStore({
+      filePath: storeFile,
+      platform: 'win32',
+      exists: p => p === currentExe || p === stableAlias,
+      stat: () => ({ isFile: () => true, isDirectory: () => false }),
+    });
+
+    const saved = store.setDetected('codex-desktop', {
+      path: oldWinAppsExe,
+      kind: 'appx',
+      aumid: 'OpenAI.Codex_2p2nqsd0c76g0!App',
+      packageFamilyName: 'OpenAI.Codex_2p2nqsd0c76g0',
+      appId: 'App',
+      executionAlias: stableAlias,
+    });
+    assert.equal(saved.path, oldWinAppsExe);
+    assert.equal(store.get('codex-desktop')?.path, oldWinAppsExe);
+
+    // Simulate Microsoft Store auto-upgrade replacing 26.1120 -> 26.1123 on disk while alias remains at fixed path
+    currentExe = newWinAppsExe;
+    assert.equal(store.get('codex-desktop'), null, 'stale WindowsApps versioned exe must invalidate cached appx entry');
+    assert.equal(store.list().entries['codex-desktop']?.valid, false);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

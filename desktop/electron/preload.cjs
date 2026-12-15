@@ -123,7 +123,7 @@ contextBridge.exposeInMainWorld('NoyaDesktop', Object.freeze({
   } }),
   accounts: Object.freeze({
     invoke(operation, args = {}) {
-      if (typeof operation !== 'string' || !/^accounts\.(?:list|importLocal|add|switch|refreshQuota|openVerification|completeVerification|remove|recycleList|recycleRestore|recyclePurge|detectAll|oauthStart|oauthStatus|oauthCopyUrl|oauthCaptureNow|oauthFocusWindow|oauthSubmitCallback|oauthCancel|importToken|importJson|exportJson|updateMeta|batchRemove|groupsList|groupsSave|groupsRemove|groupsAssign|usageScan|usageSetDir|wakeupList|wakeupSave|wakeupToggle|wakeupRemove|wakeupRunNow|settingsGet|settingsUpdate|totpCompute|totpList|totpSave|totpRemove|totpImport|totpExport|totpMigrationPayload)$/.test(operation)
+      if (typeof operation !== 'string' || !/^accounts\.(?:list|importLocal|add|switch|refreshQuota|openVerification|completeVerification|remove|recycleList|recycleRestore|recyclePurge|detectAll|oauthStart|oauthStatus|oauthCopyUrl|oauthCaptureNow|oauthFocusWindow|oauthSubmitCallback|oauthCancel|importToken|importJson|exportJson|updateMeta|batchRemove|groupsList|groupsSave|groupsRemove|groupsAssign|usageScan|usageSetDir|wakeupList|wakeupSave|wakeupToggle|wakeupRemove|wakeupRunNow|settingsGet|settingsUpdate|setExitBinding|exitPoolStatus|totpCompute|totpList|totpSave|totpRemove|totpImport|totpExport|totpMigrationPayload)$/.test(operation)
         || !args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Invalid Noya desktop accounts operation');
       return ipcRenderer.invoke('noya:desktop', { ...args, operation });
     },
@@ -178,7 +178,11 @@ contextBridge.exposeInMainWorld('NoyaDesktop', Object.freeze({
       if (options !== undefined) {
         if (!options || typeof options !== 'object' || Array.isArray(options)) throw new Error('Invalid browser options');
         const optionKeys = Object.keys(options);
-        if (optionKeys.length === 0 || optionKeys.some(key => key !== 'appShell' && key !== 'engine')) throw new Error('Invalid browser options');
+        if (optionKeys.length === 0 || optionKeys.some(key => key !== 'accountSlot' && key !== 'appShell' && key !== 'engine')) throw new Error('Invalid browser options');
+        if (options.accountSlot !== undefined) {
+          if (typeof options.accountSlot !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(options.accountSlot)) throw new Error('Invalid browser options');
+          payload.accountSlot = options.accountSlot;
+        }
         if (options.appShell !== undefined) {
           if (typeof options.appShell !== 'boolean') throw new Error('Invalid browser options');
           payload.appShell = options.appShell;

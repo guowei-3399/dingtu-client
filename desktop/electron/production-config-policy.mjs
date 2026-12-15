@@ -87,6 +87,17 @@ export function validateProductionConfigPolicy(config) {
       } else if (ruleSet.type !== 'inline' && ruleSet.type !== 'local') throw invalid();
     }
   }
+  const inboundByTag = new Map();
+  if (config.inbounds !== undefined) {
+    if (!Array.isArray(config.inbounds) || !config.inbounds.length) throw invalid();
+    for (const inbound of config.inbounds) {
+      if (!object(inbound)) throw invalid();
+      if (inbound.tag !== undefined) {
+        if (typeof inbound.tag !== 'string' || !inbound.tag || inboundByTag.has(inbound.tag)) throw invalid();
+        inboundByTag.set(inbound.tag, inbound);
+      }
+    }
+  }
   const actions = new Set(['route', 'reject', 'resolve', 'sniff', 'hijack-dns', 'route-options']);
   function checkRules(rules) {
     if (rules === undefined) return;
@@ -95,6 +106,10 @@ export function validateProductionConfigPolicy(config) {
       if (!object(rule) || rule.action !== undefined && !actions.has(rule.action)) throw invalid();
       if (['resolve', 'hijack-dns'].includes(rule.action) && config.dns === undefined) throw invalid();
       if (rule.outbound !== undefined) reference(rule.outbound);
+      if (rule.inbound !== undefined && inboundByTag.size > 0) {
+        const inboundList = Array.isArray(rule.inbound) ? rule.inbound : [rule.inbound];
+        if (!inboundList.length || inboundList.some(t => typeof t !== 'string' || !inboundByTag.has(t))) throw invalid();
+      }
       checkRules(rule.rules);
     }
   }

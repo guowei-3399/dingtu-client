@@ -11,9 +11,13 @@ import {
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { LOCAL_PROXY } from './runtime-contract.mjs';
+import { LOCAL_PROXY, isAllowedDingtuProxyUrl } from './runtime-contract.mjs';
 import { getDefaultMsixJobDir, writeMsixLaunchJob } from './msix-launch-helper.mjs';
-import { isDingtuProxyEnvValue, OWN_NETWORK_PROXY_ENV_KEYS } from './safe-environment.mjs';
+import {
+  OWN_NETWORK_PROXY_ENV_KEYS,
+  SAFE_LAUNCH_AUGMENTATION_ENV_KEYS,
+  isDingtuProxyEnvValue,
+} from './safe-environment.mjs';
 
 const allowedEnv = new Set([
   'HTTP_PROXY', 'http_proxy',
@@ -36,12 +40,7 @@ const safeBaseEnv = new Set([
   'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_RUNTIME_DIR',
   'CODEX_HOME', 'NO_COLOR', 'CI', 'TERM_PROGRAM',
 ]);
-const safeAugmentationEnvKeys = new Set([
-  'HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy',
-  'NO_PROXY', 'no_proxy', 'WS_PROXY', 'WSS_PROXY', 'NODE_USE_ENV_PROXY',
-  'CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'GROK_HOME', 'GEMINI_CLI_HOME', 'XDG_CONFIG_HOME',
-  'ANTHROPIC_BASE_URL', 'OPENAI_BASE_URL', 'GOOGLE_GEMINI_BASE_URL', 'XAI_BASE_URL',
-]);
+const safeAugmentationEnvKeys = new Set(SAFE_LAUNCH_AUGMENTATION_ENV_KEYS);
 const token = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
 const AUMID_PATTERN = /^[A-Za-z0-9._-]+![A-Za-z0-9._-]+$/;
 const DEFAULT_CODEX_AUMID = 'OpenAI.Codex_2p2nqsd0c76g0!App';
@@ -331,6 +330,36 @@ export function pickBestWindowsExecutable(stdout) {
   return lines[0];
 }
 
+const CODEX_NATIVE_TARGETS = Object.freeze({
+  x64: Object.freeze({ pkgArch: 'x64', triple: 'x86_64-pc-windows-msvc' }),
+  arm64: Object.freeze({ pkgArch: 'arm64', triple: 'aarch64-pc-windows-msvc' }),
+});
+
+/**
+ * Resolves the bundled native Rust `codex.exe` binary alongside an npm `.cmd`/`.bat` wrapper on Windows
+ * so Codex CLI launches directly without inheriting shell-script proxy or CODEX_HOME overrides.
+ */
+export function resolveNativeCodexCliFromWrapper(candidatePath, existsFn = defaultExists, arch = process.arch) {
+  if (typeof candidatePath !== 'string' || !candidatePath.trim()) return candidatePath;
+  const trimmed = candidatePath.trim();
+  const base = path.win32.basename(trimmed).toLowerCase();
+  if (base !== 'codex.cmd' && base !== 'codex.bat') return candidatePath;
+  const target = CODEX_NATIVE_TARGETS[arch];
+  if (!target || typeof existsFn !== 'function') return candidatePath;
+  const dir = path.win32.dirname(trimmed);
+  const nativeCandidates = [
+    path.win32.join(dir, 'node_modules', '@openai', 'codex', 'node_modules', '@openai', `codex-win32-${target.pkgArch}`, 'vendor', target.triple, 'bin', 'codex.exe'),
+    path.win32.join(dir, 'node_modules', '@openai', `codex-win32-${target.pkgArch}`, 'vendor', target.triple, 'bin', 'codex.exe'),
+    path.win32.join(dir, 'node_modules', '@openai', 'codex', 'vendor', target.triple, 'bin', 'codex.exe'),
+  ];
+  for (const nativeExe of nativeCandidates) {
+    try {
+      if (existsFn(nativeExe)) return nativeExe;
+    } catch {}
+  }
+  return candidatePath;
+}
+
 function cleanWindowsPathToken(raw) {
   if (typeof raw !== 'string') return null;
   let s = raw.trim();
@@ -557,6 +586,7 @@ export function createAppLauncher({
   msixReceiptTimeoutMs = 6000,
   msixPollIntervalMs = 80,
   platform: rawPlatform = process.platform,
+  arch = process.arch,
   env = process.env,
 } = {}) {
   const platform = rawPlatform === 'windows' ? 'win32' : rawPlatform === 'macos' ? 'darwin' : rawPlatform;
@@ -564,6 +594,11 @@ export function createAppLauncher({
   const detectedPaths = new Map();
   const detectedMeta = new Map();
   const appxCache = new Map();
+
+  function maybeUpgradeCodexBinary(appId, candidatePath, isManual = false) {
+    if (platform !== 'win32' || isManual || appId !== 'codex-cli') return candidatePath;
+    return resolveNativeCodexCliFromWrapper(candidatePath, exists, arch);
+  }
 
   function getAntigravityInstallDir() {
     const cached = detectedPaths.get('antigravity') || pathStore?.get?.('antigravity')?.path || null;
@@ -581,10 +616,10 @@ export function createAppLauncher({
     const aliasNames = dedupeStrings([manifestAliasName, ...(spec?.aliasCandidates || [])]);
     const candidates = [];
     for (const aliasName of aliasNames) {
+      candidates.push(path.win32.join(localAppData, 'Microsoft', 'WindowsApps', aliasName));
       if (packageFamilyName) {
         candidates.push(path.win32.join(localAppData, 'Microsoft', 'WindowsApps', packageFamilyName, aliasName));
       }
-      candidates.push(path.win32.join(localAppData, 'Microsoft', 'WindowsApps', aliasName));
     }
     for (const candidate of candidates) {
       if (exists(candidate)) return [candidate, ...candidates];
@@ -921,10 +956,15 @@ export function createAppLauncher({
         };
       }
       detectedMeta.delete(app.id);
+      const upgradedCachedPath = maybeUpgradeCodexBinary(app.id, cachedEntry.path, cachedEntry.source === 'manual');
+      if (upgradedCachedPath !== cachedEntry.path) {
+        detectedPaths.set(app.id, upgradedCachedPath);
+        persistDetectedEntry(app.id, { path: upgradedCachedPath, kind: 'exe' });
+      }
       return {
         status: 'installed',
-        path: cachedEntry.path,
-        command: cachedEntry.source === 'manual' ? cachedEntry.path : argv[0],
+        path: upgradedCachedPath,
+        command: cachedEntry.source === 'manual' ? upgradedCachedPath : argv[0],
         source: cachedEntry.source,
       };
     }
@@ -937,10 +977,11 @@ export function createAppLauncher({
       }
       if (pathLike(name)) {
         if (exists(name)) {
-          detectedPaths.set(app.id, name);
+          const resolvedName = maybeUpgradeCodexBinary(app.id, name);
+          detectedPaths.set(app.id, resolvedName);
           detectedMeta.delete(app.id);
-          persistDetectedEntry(app.id, { path: name, kind: 'exe' });
-          return { status: 'installed', path: name, command: argv[0], source: 'detected' };
+          persistDetectedEntry(app.id, { path: resolvedName, kind: 'exe' });
+          return { status: 'installed', path: resolvedName, command: argv[0], source: 'detected' };
         }
         continue;
       }
@@ -948,10 +989,11 @@ export function createAppLauncher({
       if (platform === 'win32') {
         for (const candidatePath of windowsStandardPaths(name, env, app.id, extraCtx)) {
           if (exists(candidatePath)) {
-            detectedPaths.set(app.id, candidatePath);
+            const resolvedCandidate = maybeUpgradeCodexBinary(app.id, candidatePath);
+            detectedPaths.set(app.id, resolvedCandidate);
             detectedMeta.delete(app.id);
-            persistDetectedEntry(app.id, { path: candidatePath, kind: 'exe' });
-            return { status: 'installed', path: candidatePath, command: candidatePath, source: 'detected' };
+            persistDetectedEntry(app.id, { path: resolvedCandidate, kind: 'exe' });
+            return { status: 'installed', path: resolvedCandidate, command: resolvedCandidate, source: 'detected' };
           }
         }
       } else {
@@ -972,10 +1014,11 @@ export function createAppLauncher({
         return resolve(pickBestWindowsExecutable(filtered));
       }));
       if (foundRaw) {
-        detectedPaths.set(app.id, foundRaw);
+        const resolvedFound = maybeUpgradeCodexBinary(app.id, foundRaw);
+        detectedPaths.set(app.id, resolvedFound);
         detectedMeta.delete(app.id);
-        persistDetectedEntry(app.id, { path: foundRaw, kind: 'exe' });
-        return { status: 'installed', path: foundRaw, command: argv[0], source: 'detected' };
+        persistDetectedEntry(app.id, { path: resolvedFound, kind: 'exe' });
+        return { status: 'installed', path: resolvedFound, command: argv[0], source: 'detected' };
       }
     }
 
@@ -983,10 +1026,11 @@ export function createAppLauncher({
     if (platform === 'win32') {
       const regPath = await detectViaWindowsRegistry(app.id);
       if (regPath && !(MSIX_PACKAGE_SPECS[app.id] && /[\\/]WindowsApps[\\/]/i.test(regPath))) {
-        detectedPaths.set(app.id, regPath);
+        const resolvedReg = maybeUpgradeCodexBinary(app.id, regPath);
+        detectedPaths.set(app.id, resolvedReg);
         detectedMeta.delete(app.id);
-        persistDetectedEntry(app.id, { path: regPath, kind: 'exe' });
-        return { status: 'installed', path: regPath, command: regPath, source: 'detected' };
+        persistDetectedEntry(app.id, { path: resolvedReg, kind: 'exe' });
+        return { status: 'installed', path: resolvedReg, command: resolvedReg, source: 'detected' };
       }
 
       if (MSIX_PACKAGE_SPECS[app.id]) {
@@ -1015,10 +1059,11 @@ export function createAppLauncher({
 
       const shortcutPath = await detectViaShortcutsOrRunningProcess(app.id);
       if (shortcutPath) {
-        detectedPaths.set(app.id, shortcutPath);
+        const resolvedShortcut = maybeUpgradeCodexBinary(app.id, shortcutPath);
+        detectedPaths.set(app.id, resolvedShortcut);
         detectedMeta.delete(app.id);
-        persistDetectedEntry(app.id, { path: shortcutPath, kind: 'exe' });
-        return { status: 'installed', path: shortcutPath, command: shortcutPath, source: 'detected' };
+        persistDetectedEntry(app.id, { path: resolvedShortcut, kind: 'exe' });
+        return { status: 'installed', path: resolvedShortcut, command: resolvedShortcut, source: 'detected' };
       }
     }
 
@@ -1045,13 +1090,13 @@ export function createAppLauncher({
     if (manualOrCached?.source === 'manual' && manualOrCached.path) {
       return manualOrCached.path;
     }
-    if (pathLike(rawCommand)) return rawCommand;
+    if (pathLike(rawCommand)) return maybeUpgradeCodexBinary(appId, rawCommand, false);
     const namesToProbe = [rawCommand, ...(Array.isArray(detectNames) ? detectNames : [])];
     const extraCtx = { antigravityDir: getAntigravityInstallDir() };
     if (platform === 'win32') {
       for (const candidateName of namesToProbe) {
         for (const fullPath of windowsStandardPaths(candidateName, env, appId, extraCtx)) {
-          if (exists(fullPath)) return fullPath;
+          if (exists(fullPath)) return maybeUpgradeCodexBinary(appId, fullPath, false);
         }
       }
       return rawCommand;
@@ -1222,6 +1267,35 @@ export function createAppLauncher({
     );
   }
 
+  async function launchMsixWithRescan({ appId, initialMeta, mode, msixArgs, mergedEnv }) {
+    let activeMeta = initialMeta;
+    if (
+      activeMeta?.executablePath
+      && /[\\/]Program Files[\\/]WindowsApps[\\/]/i.test(activeMeta.executablePath)
+      && !exists(activeMeta.executablePath)
+    ) {
+      appxCache.delete(appId);
+      detectedMeta.delete(appId);
+      detectedPaths.delete(appId);
+      try { pathStore?.clear?.(appId); } catch {}
+      const refreshedMeta = await detectWindowsAppxPackage(appId);
+      if (refreshedMeta) {
+        detectedMeta.set(appId, refreshedMeta);
+        detectedPaths.set(appId, refreshedMeta.executablePath);
+        persistDetectedEntry(appId, {
+          path: refreshedMeta.executablePath,
+          kind: 'appx',
+          aumid: refreshedMeta.aumid,
+          packageFamilyName: refreshedMeta.packageFamilyName,
+          appId: refreshedMeta.appId,
+          executionAlias: refreshedMeta.executionAlias,
+        });
+        activeMeta = refreshedMeta;
+      }
+    }
+    return launchMsixWithSafeContext({ appxMeta: activeMeta, mode, msixArgs, mergedEnv });
+  }
+
   function launch(app) {
     const { template, argv, env: templateEnv } = validateApp(app);
     const cachedEntry = pathStore?.get?.(app.id);
@@ -1243,16 +1317,47 @@ export function createAppLauncher({
     return child;
   }
 
+  function resolveEffectiveHttpProxyUrl(augmentation) {
+    const candidate = typeof augmentation?.proxyUrl === 'string' ? augmentation.proxyUrl.trim() : '';
+    if (candidate && isAllowedDingtuProxyUrl(candidate)) {
+      try {
+        const port = Number(new URL(candidate).port);
+        if (Number.isInteger(port) && port >= 1 && port <= 65535) {
+          return `http://${LOCAL_PROXY.host}:${port}`;
+        }
+      } catch {}
+    }
+    return LOCAL_PROXY.http;
+  }
+
+  function sanitizeBannerText(raw, fallback = '') {
+    const text = typeof raw === 'string'
+      ? raw.replace(/[\r\n\u0000-\u001f\u007f]/g, '').trim().slice(0, 64)
+      : '';
+    return text || fallback;
+  }
+
+  function buildLaunchStatusHint({ mode, effectiveProxyPort, proxyLabel, appLabel }) {
+    const cleanApp = sanitizeBannerText(appLabel, 'app');
+    if (mode === 'own_network') {
+      return `[定途] 自有网络模式 · ${cleanApp}`;
+    }
+    const cleanExit = sanitizeBannerText(proxyLabel, '');
+    const exitSuffix = cleanExit ? ` (${cleanExit})` : '';
+    return `[定途] 已接入安全代理 127.0.0.1:${effectiveProxyPort}${exitSuffix} · ${cleanApp}`;
+  }
+
   function launchWithSafeContext(app, augmentation = {}) {
     const { template, argv, env: templateEnv } = validateApp(app);
     const mode = augmentation?.mode === 'own_network' ? 'own_network' : 'safe_tunnel';
+    const effectiveHttpProxyUrl = mode === 'own_network' ? null : resolveEffectiveHttpProxyUrl(augmentation);
     const baseArgs = mode === 'own_network'
       ? argv.slice(1).filter(arg => !arg.startsWith('--proxy-server=') && !arg.startsWith('--proxy-bypass-list='))
-      : argv.slice(1);
+      : argv.slice(1).map(arg => (arg.startsWith('--proxy-server=') ? `--proxy-server=${effectiveHttpProxyUrl}` : arg));
     const extraArgs = Array.isArray(augmentation?.extraArgs) ? augmentation.extraArgs : [];
     for (const arg of extraArgs) {
       if (typeof arg !== 'string' || arg.length === 0 || arg.length > 512 || /[\r\n\u0000]/.test(arg)) {
-        throwFail('TEMPLATE_INVALID', '安全沙箱附加参数无效。');
+        throwFail('SAFE_ENV_AUGMENTATION_INVALID', '安全沙箱附加参数无效。');
       }
     }
 
@@ -1300,13 +1405,14 @@ export function createAppLauncher({
     if (augmentation?.envPatch && typeof augmentation.envPatch === 'object') {
       for (const [key, value] of Object.entries(augmentation.envPatch)) {
         if (!safeAugmentationEnvKeys.has(key) || typeof value !== 'string' || /[\r\n\u0000]/.test(value)) {
-          throwFail('TEMPLATE_INVALID', '安全沙箱环境变量不在允许范围内。');
+          const safeKey = typeof key === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(key) ? key : 'unknown';
+          throwFail('SAFE_ENV_AUGMENTATION_INVALID', `安全沙箱环境变量不在允许范围内 (${safeKey})。`);
         }
         mergedEnv[key] = value;
       }
     }
 
-    for (const dirCandidate of [mergedEnv.CODEX_HOME, mergedEnv.CLAUDE_CONFIG_DIR]) {
+    for (const dirCandidate of [mergedEnv.CODEX_HOME, mergedEnv.CLAUDE_CONFIG_DIR, mergedEnv.GROK_HOME, mergedEnv.GEMINI_CLI_HOME]) {
       if (dirCandidate) { try { mkdir(dirCandidate, { recursive: true }); } catch {} }
     }
     for (const arg of extraArgs) {
@@ -1317,7 +1423,7 @@ export function createAppLauncher({
     }
 
     const cachedEntry = pathStore?.get?.(app.id);
-    const executable = typeof augmentation?.resolvedCommand === 'string' && augmentation.resolvedCommand.trim()
+    const rawExecutable = typeof augmentation?.resolvedCommand === 'string' && augmentation.resolvedCommand.trim()
       ? augmentation.resolvedCommand
       : (
         (cachedEntry?.source === 'manual' ? cachedEntry.path : null)
@@ -1325,16 +1431,38 @@ export function createAppLauncher({
         || cachedEntry?.path
         || resolveExecutableCommand(argv[0], template.detect?.names, app.id)
       );
+    const isManualEntry = cachedEntry?.source === 'manual';
+    const executable = maybeUpgradeCodexBinary(app.id, rawExecutable, isManualEntry);
+    if (executable !== rawExecutable && !isManualEntry) {
+      detectedPaths.set(app.id, executable);
+      persistDetectedEntry(app.id, { path: executable, kind: 'exe' });
+    }
 
     // MSIX Store apps (only when NOT overridden by a manual non-MSIX executable path).
-    const isManualOverride = cachedEntry?.source === 'manual'
+    const isManualOverride = isManualEntry
       && !/[\\/]Program Files[\\/]WindowsApps[\\/]/i.test(executable)
       && !/[\\/]Microsoft[\\/]WindowsApps[\\/]/i.test(executable);
     const appxMeta = isManualOverride ? null : resolveAppxMeta(app.id, executable);
     if (appxMeta) {
       const msixArgs = [...baseArgs, ...extraArgs];
-      return launchMsixWithSafeContext({ appxMeta, mode, msixArgs, mergedEnv });
+      return launchMsixWithRescan({ appId: app.id, initialMeta: appxMeta, mode, msixArgs, mergedEnv });
     }
+
+    const effectiveProxyPort = (() => {
+      if (effectiveHttpProxyUrl) {
+        try {
+          const parsedPort = Number(new URL(effectiveHttpProxyUrl).port);
+          if (Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535) return parsedPort;
+        } catch {}
+      }
+      return LOCAL_PROXY.port;
+    })();
+    const statusHint = buildLaunchStatusHint({
+      mode,
+      effectiveProxyPort,
+      proxyLabel: augmentation?.proxyLabel,
+      appLabel: app.name || app.id,
+    });
 
     if (platform === 'win32' && template.adapter === 'env-launch' && augmentation?.interactiveTerminal !== false) {
       const safeTitle = `定途 · ${String(app.name || app.id).replace(/[\r\n\u0000]/g, '').slice(0, 48)}`;
@@ -1343,15 +1471,12 @@ export function createAppLauncher({
       const stripStatements = augmentation?.stripDingtuProxyOnly
         ? [
             ...stripKeys.map(key => `Remove-Item Env:${key} -ErrorAction SilentlyContinue`),
-            `foreach ($k in @('HTTP_PROXY','http_proxy','HTTPS_PROXY','https_proxy','ALL_PROXY','all_proxy','WS_PROXY','WSS_PROXY')) { $v = [Environment]::GetEnvironmentVariable($k, 'Process'); if ($v -and $v -match '(?i)(?:127\\.0\\.0\\.1|localhost|\\[::1\\]):${LOCAL_PROXY.port}') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue } }`,
+            `foreach ($k in @('HTTP_PROXY','http_proxy','HTTPS_PROXY','https_proxy','ALL_PROXY','all_proxy','WS_PROXY','WSS_PROXY')) { $v = [Environment]::GetEnvironmentVariable($k, 'Process'); if ($v -and $v -match '(?i)(?:127\\.0\\.0\\.1|localhost|\\[::1\\]):(?:17899|1790[1-9]|1791[0-6])') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue } }`,
           ]
         : stripKeys.map(key => `Remove-Item Env:${key} -ErrorAction SilentlyContinue`);
       const envStatements = Object.keys(mergedEnv)
         .filter(key => safeAugmentationEnvKeys.has(key))
         .map(key => `$env:${key} = ${psSingleQuote(mergedEnv[key])}`);
-      const statusHint = mode === 'own_network'
-        ? `[定途] 自有网络模式 · ${app.name || app.id}`
-        : `[定途] 已接入安全代理 127.0.0.1:${LOCAL_PROXY.port} · ${app.name || app.id}`;
       const invokeLine = allArgs.length
         ? `& ${psSingleQuote(executable)} ${allArgs.map(psSingleQuote).join(' ')}`
         : `& ${psSingleQuote(executable)}`;
@@ -1394,12 +1519,13 @@ export function createAppLauncher({
         ? [
             ...(stripKeys.length ? [`unset ${stripKeys.join(' ')}`] : []),
             'for k in HTTP_PROXY http_proxy HTTPS_PROXY https_proxy ALL_PROXY all_proxy WS_PROXY WSS_PROXY; do eval "v=\\${$k:-}"; case "$v" in '
-              + `*127.0.0.1:${LOCAL_PROXY.port}*|*localhost:${LOCAL_PROXY.port}*|*'[::1]:${LOCAL_PROXY.port}'*) unset "$k" ;; esac; done`,
+              + `*127.0.0.1:${LOCAL_PROXY.port}*|*localhost:${LOCAL_PROXY.port}*|*'[::1]:${LOCAL_PROXY.port}'*|*127.0.0.1:1790[1-9]*|*127.0.0.1:1791[0-6]*) unset "$k" ;; esac; done`,
           ]
         : (stripKeys.length ? [`unset ${stripKeys.join(' ')}`] : []);
       const shellCmd = [
         ...(launchCwd ? [`cd -- ${posixSingleQuote(launchCwd)}`] : []),
         ...darwinStripCmds,
+        `printf '%s\\n' ${posixSingleQuote(statusHint)}`,
         envPrefix ? `${envPrefix} ${execCmd}` : execCmd,
       ].join(' && ');
       const appleEscaped = shellCmd.replace(/\\/g, '\\\\').replace(/"/g, '\\"');

@@ -31,6 +31,7 @@ const operations = new Set([
   'accounts.usageScan', 'accounts.usageSetDir',
   'accounts.wakeupList', 'accounts.wakeupSave', 'accounts.wakeupToggle', 'accounts.wakeupRemove', 'accounts.wakeupRunNow',
   'accounts.settingsGet', 'accounts.settingsUpdate',
+  'accounts.setExitBinding', 'accounts.exitPoolStatus',
   'accounts.totpCompute', 'accounts.totpList', 'accounts.totpSave', 'accounts.totpRemove', 'accounts.totpImport', 'accounts.totpExport', 'accounts.totpMigrationPayload',
   'telemetry.status', 'telemetry.sync',
   'tickets.list', 'tickets.create', 'tickets.detail', 'tickets.reply',
@@ -92,7 +93,8 @@ function validRequest(value) {
     : value.operation === 'agent.pathSet' ? ['operation', 'appId', 'filePath']
     : value.operation === 'agent.pathsList' || value.operation === 'floatingCard.status' || value.operation === 'floatingCard.refresh' || value.operation === 'floatingCard.focusMain' ? ['operation']
     : value.operation === 'floatingCard.toggle' ? ['operation', 'visible']
-    : value.operation === 'agent.start' || value.operation === 'agent.stop' || value.operation === 'agent.remove' ? ['operation', 'instanceId']
+    : value.operation === 'agent.start' ? ['operation', 'instanceId', 'accountId']
+    : value.operation === 'agent.stop' || value.operation === 'agent.remove' ? ['operation', 'instanceId']
     : value.operation === 'agent.create' || value.operation === 'agent.ensure' ? ['operation', 'alias', 'appId', 'credentialSlotIds', 'relayId']
     : value.operation === 'accounts.list' || value.operation === 'accounts.recycleList' ? ['operation', 'appId']
     : value.operation === 'accounts.recycleRestore' ? ['operation', 'deletedId']
@@ -102,7 +104,8 @@ function validRequest(value) {
     : value.operation === 'accounts.switch' || value.operation === 'accounts.remove' || value.operation === 'accounts.completeVerification' ? ['operation', 'appId', 'accountId']
     : value.operation === 'accounts.openVerification' ? ['operation', 'appId', 'accountId', 'manualUrl']
     : value.operation === 'accounts.refreshQuota' ? ['operation', 'appId', 'accountId']
-    : value.operation === 'accounts.detectAll' || value.operation === 'accounts.totpList' || value.operation === 'accounts.totpExport' || value.operation === 'accounts.groupsList' || value.operation === 'accounts.settingsGet' ? ['operation']
+    : value.operation === 'accounts.detectAll' || value.operation === 'accounts.totpList' || value.operation === 'accounts.totpExport' || value.operation === 'accounts.groupsList' || value.operation === 'accounts.settingsGet' || value.operation === 'accounts.exitPoolStatus' ? ['operation']
+    : value.operation === 'accounts.setExitBinding' ? ['operation', 'appId', 'accountId', 'allocationId']
     : value.operation === 'accounts.groupsSave' ? ['operation', 'id', 'name', 'color']
     : value.operation === 'accounts.groupsRemove' || value.operation === 'accounts.wakeupToggle' || value.operation === 'accounts.wakeupRemove' || value.operation === 'accounts.wakeupRunNow' ? (value.operation === 'accounts.wakeupToggle' ? ['operation', 'id', 'enabled'] : ['operation', 'id'])
     : value.operation === 'accounts.groupsAssign' ? ['operation', 'groupId', 'appId', 'accountId', 'member']
@@ -110,9 +113,9 @@ function validRequest(value) {
     : value.operation === 'accounts.usageSetDir' ? ['operation', 'appId', 'pick', 'reset', 'dirPath']
     : value.operation === 'accounts.wakeupList' ? ['operation', 'appId']
     : value.operation === 'accounts.wakeupSave' ? ['operation', 'id', 'appId', 'accountId', 'name', 'enabled', 'scheduleType', 'intervalMinutes', 'dailyTime', 'action']
-    : value.operation === 'accounts.settingsUpdate' ? ['operation', 'autoRefreshMinutes', 'activeAppId', 'webContainerEngine', 'antigravityComposerCapsule', 'codexComposerCapsule', 'floatingQuotaCard']
+    : value.operation === 'accounts.settingsUpdate' ? ['operation', 'autoRefreshMinutes', 'activeAppId', 'webContainerEngine', 'antigravityComposerCapsule', 'codexComposerCapsule', 'floatingQuotaCard', 'strictExitDensityCap']
     : value.operation === 'accounts.totpMigrationPayload' ? ['operation', 'ids']
-    : value.operation === 'accounts.oauthStart' ? ['operation', 'appId', 'alias']
+    : value.operation === 'accounts.oauthStart' ? ['operation', 'appId', 'alias', 'allocationId']
     : value.operation === 'accounts.oauthStatus' || value.operation === 'accounts.oauthCopyUrl' || value.operation === 'accounts.oauthCaptureNow' || value.operation === 'accounts.oauthFocusWindow' || value.operation === 'accounts.oauthCancel' ? ['operation', 'flowId']
     : value.operation === 'accounts.oauthSubmitCallback' ? ['operation', 'flowId', 'callbackUrl']
     : value.operation === 'accounts.importToken' ? ['operation', 'appId', 'alias', 'token', 'refreshToken', 'email', 'plan', 'label', 'tags', 'note']
@@ -124,7 +127,7 @@ function validRequest(value) {
     : value.operation === 'accounts.totpSave' ? ['operation', 'input', 'name']
     : value.operation === 'accounts.totpRemove' ? ['operation', 'ids', 'target']
     : value.operation === 'accounts.totpImport' ? ['operation', 'jsonText']
-    : value.operation === 'browser.open' ? ['operation', 'appId', 'instanceId', 'appShell', 'engine']
+    : value.operation === 'browser.open' ? ['operation', 'appId', 'instanceId', 'accountSlot', 'appShell', 'engine']
     : value.operation === 'browser.close' ? ['operation', 'appId', 'instanceId']
     : value.operation === 'telemetry.sync' ? ['operation', 'appIds', 'days']
     : value.operation === 'tickets.list' ? ['operation', 'status', 'limit']
@@ -150,9 +153,11 @@ function validRequest(value) {
   }
   if (value.operation === 'browser.open') {
     if (!browserAppSet.has(value.appId) || typeof value.instanceId !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(value.instanceId)
+        || (value.accountSlot !== undefined && (typeof value.accountSlot !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(value.accountSlot)))
         || (value.appShell !== undefined && typeof value.appShell !== 'boolean')
         || (value.engine !== undefined && !['electron', 'chrome_app'].includes(value.engine))) throw fail('IPC_MESSAGE_INVALID', '浏览器实例参数无效。');
     const out = { operation: value.operation, appId: value.appId, instanceId: value.instanceId };
+    if (value.accountSlot !== undefined) out.accountSlot = value.accountSlot;
     if (value.appShell !== undefined) out.appShell = value.appShell;
     if (value.engine !== undefined) out.engine = value.engine;
     return out;
@@ -191,6 +196,17 @@ function validRequest(value) {
   }
   if (value.operation === 'agent.start' || value.operation === 'agent.stop' || value.operation === 'agent.remove') {
     if (typeof value.instanceId !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(value.instanceId)) throw fail('IPC_MESSAGE_INVALID', '应用实例名称无效。');
+    if (value.operation === 'agent.start') {
+      if (value.accountId !== undefined && value.accountId !== null
+        && (typeof value.accountId !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(value.accountId))) {
+        throw fail('IPC_MESSAGE_INVALID', '账号别名无效。');
+      }
+      return {
+        operation: value.operation,
+        instanceId: value.instanceId,
+        ...(value.accountId ? { accountId: value.accountId } : {}),
+      };
+    }
     return { operation: value.operation, instanceId: value.instanceId };
   }
   if (value.operation === 'agent.create' || value.operation === 'agent.ensure') {
@@ -297,11 +313,19 @@ function validRequest(value) {
     return { operation: value.operation, appId: value.appId || null, accountId: value.accountId || null };
   }
   if (value.operation === 'accounts.oauthStart') {
+    const allocValid = value.allocationId === undefined || value.allocationId === null || value.allocationId === ''
+      || (typeof value.allocationId === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value.allocationId.trim()));
     if (typeof value.appId !== 'string' || !/^[a-z0-9-]{1,64}$/.test(value.appId)
-      || (value.alias !== undefined && (typeof value.alias !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(value.alias)))) {
+      || (value.alias !== undefined && (typeof value.alias !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(value.alias)))
+      || !allocValid) {
       throw fail('IPC_MESSAGE_INVALID', 'OAuth 启动参数无效。');
     }
-    return { operation: value.operation, appId: value.appId, alias: value.alias || 'main' };
+    return {
+      operation: value.operation,
+      appId: value.appId,
+      alias: value.alias || 'main',
+      ...(value.allocationId ? { allocationId: value.allocationId.trim() } : {}),
+    };
   }
   if (value.operation === 'accounts.oauthStatus' || value.operation === 'accounts.oauthCopyUrl' || value.operation === 'accounts.oauthCaptureNow' || value.operation === 'accounts.oauthFocusWindow' || value.operation === 'accounts.oauthCancel') {
     if (typeof value.flowId !== 'string' || !/^[a-f0-9]{8,64}$/.test(value.flowId)) {
@@ -533,7 +557,7 @@ function validRequest(value) {
     if (value.autoRefreshMinutes === undefined && value.activeAppId === undefined
       && value.webContainerEngine === undefined
       && value.antigravityComposerCapsule === undefined && value.codexComposerCapsule === undefined
-      && value.floatingQuotaCard === undefined) {
+      && value.floatingQuotaCard === undefined && value.strictExitDensityCap === undefined) {
       throw fail('IPC_MESSAGE_INVALID', '设置更新参数不能为空。');
     }
     const out = { operation: value.operation };
@@ -573,7 +597,31 @@ function validRequest(value) {
       }
       out.floatingQuotaCard = value.floatingQuotaCard;
     }
+    if (value.strictExitDensityCap !== undefined) {
+      if (typeof value.strictExitDensityCap !== 'boolean') {
+        throw fail('IPC_MESSAGE_INVALID', '多出口同平台密度上限开关参数无效。');
+      }
+      out.strictExitDensityCap = value.strictExitDensityCap;
+    }
     return out;
+  }
+  if (value.operation === 'accounts.setExitBinding') {
+    const validAlloc = value.allocationId === null || value.allocationId === undefined || value.allocationId === ''
+      || (typeof value.allocationId === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value.allocationId.trim()));
+    if (!safeAppId(value.appId)
+      || typeof value.accountId !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(value.accountId)
+      || !validAlloc) {
+      throw fail('IPC_MESSAGE_INVALID', '多出口绑定参数无效。');
+    }
+    return {
+      operation: value.operation,
+      appId: value.appId,
+      accountId: value.accountId,
+      allocationId: value.allocationId ? value.allocationId.trim() : null,
+    };
+  }
+  if (value.operation === 'accounts.exitPoolStatus') {
+    return { operation: value.operation };
   }
   if (value.operation === 'telemetry.sync') {
     if ((value.appIds !== undefined && (!Array.isArray(value.appIds) || value.appIds.length > 20 || !value.appIds.every(id => safeAppId(id))))
@@ -876,10 +924,22 @@ export function resolvePortalTargetUrl(portalBaseUrl, target, { production = fal
   return `${parsed.origin}${ALLOWED_PORTAL_TARGETS[target]}`;
 }
 
-export function registerDesktopIpc({ ipcMain, getWindow, portalUrl, portalBaseUrl = null, production = false, openExternalUrl = null, host, agents, proxy, browser, environment, relayCache, concurrency, accountScope = null, accounts, oauth, usageScanner, wakeup, pickDirectory, pickExecutable = null, launchPaths = null, floatingCard = null, telemetry, processRestarter = null, hostNetworkTopology = null, composerCapsule = null, writeClipboardText = null, onAudit = null } = {}) {
+export function registerDesktopIpc({ ipcMain, getWindow, portalUrl, portalBaseUrl = null, production = false, openExternalUrl = null, host, agents, proxy, browser, environment, relayCache, concurrency, accountScope = null, accounts, oauth, usageScanner, wakeup, pickDirectory, pickExecutable = null, launchPaths = null, floatingCard = null, telemetry, processRestarter = null, hostNetworkTopology = null, composerCapsule = null, writeClipboardText = null, onAudit = null, onSyncUnhealthyPool = null, proxyStartingWaitMs = 3000 } = {}) {
   if (!ipcMain || typeof ipcMain.handle !== 'function' || typeof ipcMain.removeHandler !== 'function' || typeof getWindow !== 'function' || !(typeof portalUrl === 'string' || (Array.isArray(portalUrl) && portalUrl.every(item => typeof item === 'string'))) || !host) throw fail('IPC_CONFIGURATION_INVALID', '桌面桥接配置无效。');
   let cachedReleaseDownloadHref = null;
   const reportedNotInstalledApps = new Set();
+  async function waitForLocalProxyIfStarting(maxWaitMs = proxyStartingWaitMs) {
+    if (environment && typeof environment.getMode === 'function' && environment.getMode() === 'own_network') return;
+    if (!proxy || typeof proxy.status !== 'function') return;
+    const deadline = Date.now() + Math.max(0, Math.min(5000, Number(maxWaitMs) || 0));
+    while (true) {
+      const st = proxy.status();
+      if (!st || st.state !== 'starting') return;
+      const remain = deadline - Date.now();
+      if (remain <= 0) return;
+      await new Promise(resolve => setTimeout(resolve, Math.min(50, remain)));
+    }
+  }
   async function ensureAccountScopeHydrated() {
     if (!accountScope || typeof accountScope.needsHydration !== 'function' || !accountScope.needsHydration()) return;
     if (host.snapshot?.().status !== 'authenticated' || typeof host.read !== 'function') return;
@@ -1087,6 +1147,7 @@ export function registerDesktopIpc({ ipcMain, getWindow, portalUrl, portalBaseUr
         await ensureAccountScopeHydrated();
         await ensureExitGeoHydrated();
         const openInput = { appId: request.appId, instanceId: request.instanceId };
+        if (request.accountSlot !== undefined) openInput.accountSlot = request.accountSlot;
         if (request.appShell !== undefined) openInput.appShell = request.appShell;
         if (request.engine !== undefined) openInput.engine = request.engine;
         const opened = await browser.open(openInput);
@@ -1094,6 +1155,7 @@ export function registerDesktopIpc({ ipcMain, getWindow, portalUrl, portalBaseUr
         value = {
           appId: request.appId,
           instanceId: request.instanceId,
+          ...(request.accountSlot !== undefined ? { accountSlot: request.accountSlot } : {}),
           ...(request.appShell !== undefined ? { appShell: request.appShell } : {}),
           ...(opened?.engine ? { engine: opened.engine } : (request.engine ? { engine: request.engine } : {})),
           ...(opened?.browser ? { browser: opened.browser } : {}),
@@ -1333,8 +1395,14 @@ export function registerDesktopIpc({ ipcMain, getWindow, portalUrl, portalBaseUr
             capsuleLaunch = null;
           }
         }
-        const startArgs = capsuleLaunch?.enabled && Array.isArray(capsuleLaunch.extraArgs) && capsuleLaunch.extraArgs.length
-          ? [request.instanceId, { extraArgs: capsuleLaunch.extraArgs }]
+        const startOpts = {
+          ...(capsuleLaunch?.enabled && Array.isArray(capsuleLaunch.extraArgs) && capsuleLaunch.extraArgs.length
+            ? { extraArgs: capsuleLaunch.extraArgs }
+            : {}),
+          ...(request.accountId ? { accountId: request.accountId } : {}),
+        };
+        const startArgs = Object.keys(startOpts).length
+          ? [request.instanceId, startOpts]
           : [request.instanceId];
         value = projectAgentRecord(await agent.start(...startArgs));
         if (capsuleLaunch?.enabled && capsuleLaunch?.port && typeof composerCapsule?.attach === 'function') {
@@ -1457,6 +1525,7 @@ export function registerDesktopIpc({ ipcMain, getWindow, portalUrl, portalBaseUr
           if (request.antigravityComposerCapsule !== undefined) patch.antigravityComposerCapsule = request.antigravityComposerCapsule;
           if (request.codexComposerCapsule !== undefined) patch.codexComposerCapsule = request.codexComposerCapsule;
           if (request.floatingQuotaCard !== undefined) patch.floatingQuotaCard = request.floatingQuotaCard;
+          if (request.strictExitDensityCap !== undefined) patch.strictExitDensityCap = request.strictExitDensityCap;
           value = await accounts.settingsUpdate(patch);
           if (request.antigravityComposerCapsule !== undefined && typeof composerCapsule?.setEnabled === 'function') {
             try { await composerCapsule.setEnabled(Boolean(value?.antigravityComposerCapsule), 'antigravity'); } catch {}
@@ -1525,7 +1594,11 @@ export function registerDesktopIpc({ ipcMain, getWindow, portalUrl, portalBaseUr
           if (!oauth) return safeError('OAUTH_FLOW_UNSUPPORTED', 'OAuth 授权通道尚未就绪。');
           await ensureExitGeoHydrated();
           await Promise.resolve(hostNetworkTopology?.probe?.()).catch(() => null);
-          value = await oauth.start({ appId: request.appId, alias: request.alias });
+          value = await oauth.start({
+            appId: request.appId,
+            alias: request.alias,
+            ...(request.allocationId ? { allocationId: request.allocationId } : {}),
+          });
         } else if (request.operation === 'accounts.oauthStatus') {
           if (!oauth) return safeError('OAUTH_FLOW_UNSUPPORTED', 'OAuth 授权通道尚未就绪。');
           value = await oauth.status({ flowId: request.flowId });
@@ -1588,6 +1661,7 @@ export function registerDesktopIpc({ ipcMain, getWindow, portalUrl, portalBaseUr
           value = await accounts.updateMeta(request);
         } else if (request.operation === 'accounts.batchRemove') {
           value = await accounts.batchRemove(request);
+          await accounts.flushPendingPurges?.();
           try { floatingCard?.pushUpdate?.(); } catch {}
         } else if (request.operation === 'accounts.switch') {
           value = await accounts.switchAccount({ appId: request.appId, accountId: request.accountId });
@@ -1597,6 +1671,14 @@ export function registerDesktopIpc({ ipcMain, getWindow, portalUrl, portalBaseUr
           }
           telemetry?.recordEvent?.({ category: 'account_switch', action: 'account_switched', appId: request.appId, stage: 'account_switch', status: 'ok', severity: 'info', durationMs: Date.now() - opStartedAt });
         } else if (request.operation === 'accounts.refreshQuota') {
+          if (typeof onSyncUnhealthyPool === 'function' && typeof accounts.getExitPoolStatus === 'function') {
+            try {
+              const poolSnap = accounts.getExitPoolStatus();
+              if (Array.isArray(poolSnap?.exits) && poolSnap.exits.some(ex => ex && (ex.health !== 'healthy' || ex.failoverActive))) {
+                void Promise.resolve(onSyncUnhealthyPool('manual_sync_unhealthy')).catch(() => {});
+              }
+            } catch {}
+          }
           value = await accounts.refreshQuota({ appId: request.appId, accountId: request.accountId });
           try { floatingCard?.pushUpdate?.(); } catch {}
           if (!request.appId || request.appId === 'codex' || request.appId === 'codex-desktop') {
@@ -1604,6 +1686,7 @@ export function registerDesktopIpc({ ipcMain, getWindow, portalUrl, portalBaseUr
           }
         } else if (request.operation === 'accounts.openVerification') {
           if (typeof accounts.openVerification !== 'function') return safeError('BROWSER_UNAVAILABLE', '账号验证通道尚未就绪。');
+          await waitForLocalProxyIfStarting();
           await ensureExitGeoHydrated();
           await Promise.resolve(hostNetworkTopology?.probe?.()).catch(() => null);
           value = await accounts.openVerification({ appId: request.appId, accountId: request.accountId, manualUrl: request.manualUrl });
@@ -1612,6 +1695,7 @@ export function registerDesktopIpc({ ipcMain, getWindow, portalUrl, portalBaseUr
           value = await accounts.completeVerification({ appId: request.appId, accountId: request.accountId });
         } else if (request.operation === 'accounts.remove') {
           value = await accounts.remove({ appId: request.appId, accountId: request.accountId });
+          await accounts.flushPendingPurges?.();
           try { floatingCard?.pushUpdate?.(); } catch {}
         } else if (request.operation === 'accounts.recycleList') {
           if (typeof accounts.recycleList !== 'function') return safeError('ACCOUNTS_UNAVAILABLE', '回收站功能尚未初始化。');
@@ -1623,6 +1707,21 @@ export function registerDesktopIpc({ ipcMain, getWindow, portalUrl, portalBaseUr
         } else if (request.operation === 'accounts.recyclePurge') {
           if (typeof accounts.recyclePurge !== 'function') return safeError('ACCOUNTS_UNAVAILABLE', '回收站功能尚未初始化。');
           value = await accounts.recyclePurge({ deletedId: request.deletedId, all: request.all, appId: request.appId });
+          await accounts.flushPendingPurges?.();
+        } else if (request.operation === 'accounts.setExitBinding') {
+          if (typeof accounts.setExitBinding !== 'function') return safeError('EXIT_BINDING_UNAVAILABLE', '多出口调度功能尚未初始化。');
+          value = await accounts.setExitBinding({
+            appId: request.appId,
+            accountId: request.accountId,
+            allocationId: request.allocationId ?? null,
+          });
+        } else if (request.operation === 'accounts.exitPoolStatus') {
+          value = typeof accounts.getExitPoolStatus === 'function'
+            ? await accounts.getExitPoolStatus()
+            : { mode: 'single_exit', standbyActive: false, strictExitDensityCap: false, densityThreshold: 3, exits: [] };
+          if (typeof onSyncUnhealthyPool === 'function' && Array.isArray(value?.exits) && value.exits.some(ex => ex && (ex.health !== 'healthy' || ex.failoverActive))) {
+            try { void Promise.resolve(onSyncUnhealthyPool('manual_sync_unhealthy')).catch(() => {}); } catch {}
+          }
         }
       }
       else {
@@ -1637,7 +1736,7 @@ export function registerDesktopIpc({ ipcMain, getWindow, portalUrl, portalBaseUr
       if (!senderAllowed(event, getWindow(), portalUrl)) return safeError('IPC_SENDER_INVALID', '桌面请求来源无效。');
       return { ok: true, value };
     } catch (error) {
-      const exposedCode = ['ACCOUNT_DISABLED','DEVICE_LIMIT_REACHED','DEVICE_LIMIT_NOT_CONFIGURED','DEVICE_REVOKED','DEVICE_MISMATCH','TRAFFIC_QUOTA_EXHAUSTED','NOT_FOUND','IDENTITY_UNAVAILABLE','SESSION_INVALID','REFRESH_REPLAY','AUTHORIZATION_CODE_INVALID','AUTHORIZATION_TIMEOUT','AUTHORIZATION_DENIED','PORTAL_OPEN_FAILED','BROWSER_UNAVAILABLE','BROWSER_OPEN_FAILED','BROWSER_LOAD_FAILED','BROWSER_PROXY_FAILED','BROWSER_URL_NOT_ALLOWED','RELAY_NOT_AVAILABLE','PERSONAL_MULTI_LOGIN_FORBIDDEN','PERSONAL_SINGLE_OPEN_LIMIT','LOCAL_INSTANCE_LIMIT_REACHED','AGENT_ACTIVE','ACCOUNT_NOT_FOUND','LOCAL_ACCOUNT_NOT_FOUND','ACCOUNT_LIMIT_REACHED','ACCOUNT_SWITCH_FAILED','ACCOUNT_APP_UNSUPPORTED','ACCOUNT_ALIAS_INVALID','OAUTH_FLOW_UNSUPPORTED','OAUTH_FLOW_NOT_FOUND','OAUTH_TOKEN_EXCHANGE_FAILED','TOKEN_INVALID','JSON_IMPORT_INVALID','SENSITIVE_EXPORT_UNCONFIRMED','EXPORT_MODE_INVALID','CREDENTIAL_WRITE_FAILED','ANTIGRAVITY_CREDENTIAL_TOO_LARGE','TOTP_SECRET_INVALID','PROXY_CONNECT_FAILED','QUOTA_FETCH_FAILED','AUTH_FAILED','CALLBACK_LISTEN_FAILED','TELEMETRY_PRIVACY_VIOLATION','TICKET_NOT_FOUND','TICKET_STATE_CONFLICT','REQUEST_FAILED','FORBIDDEN','INSUFFICIENT_SCOPE','RATE_LIMITED','INTERNAL_ERROR','VALIDATION_ERROR','AUTH_UNAVAILABLE','UPSTREAM_UNAVAILABLE','CONTRACT_MISMATCH','PRODUCTION_MAPPING_NOT_READY','BRIDGE_UNAVAILABLE','CONFIG_AUTHORIZATION_INVALID','SUBSCRIPTION_DISABLED','PRODUCTION_LEASE_UNAVAILABLE','THIRD_PARTY_TUN_CONFLICT','PROXY_DNS_ERROR','PROXY_ACCESS_DENIED','PROXY_ROUTE_ERROR','PROXY_SPAWN_ERROR','PROXY_LISTEN_TIMEOUT','PROXY_FRONTEND_EXITED','PROXY_START_PENDING','LAUNCH_FAILED','AGENT_START_FAILED','MSIX_PROXY_PASSTHROUGH_UNAVAILABLE','APP_LAUNCH_PATH_INVALID','APP_LAUNCH_PATH_UNSUPPORTED_APP','APP_NOT_INSTALLED','EPERM','EACCES','ENOENT','TEMPLATE_INVALID'].includes(error?.code);
+      const exposedCode = ['ACCOUNT_DISABLED','DEVICE_LIMIT_REACHED','DEVICE_LIMIT_NOT_CONFIGURED','DEVICE_REVOKED','DEVICE_MISMATCH','TRAFFIC_QUOTA_EXHAUSTED','NOT_FOUND','IDENTITY_UNAVAILABLE','SESSION_INVALID','REFRESH_REPLAY','AUTHORIZATION_CODE_INVALID','AUTHORIZATION_TIMEOUT','AUTHORIZATION_DENIED','PORTAL_OPEN_FAILED','BROWSER_UNAVAILABLE','BROWSER_OPEN_FAILED','BROWSER_LOAD_FAILED','BROWSER_PROXY_FAILED','BROWSER_URL_NOT_ALLOWED','SAFE_ENV_GEO_INVALID','SAFE_ENV_LOCALE_INVALID','SAFE_ENV_TIMEZONE_INVALID','SAFE_ENV_PROFILE_DIR_INVALID','SAFE_ENV_SCOPE_INVALID','SAFE_ENV_INSTANCE_INVALID','SAFE_ENV_MODE_INVALID','SAFE_ENV_RELAY_INVALID','SAFE_ENV_AUGMENTATION_INVALID','RELAY_NOT_AVAILABLE','PERSONAL_MULTI_LOGIN_FORBIDDEN','PERSONAL_SINGLE_OPEN_LIMIT','LOCAL_INSTANCE_LIMIT_REACHED','AGENT_ACTIVE','ACCOUNT_NOT_FOUND','LOCAL_ACCOUNT_NOT_FOUND','ACCOUNT_LIMIT_REACHED','ACCOUNT_SWITCH_FAILED','ACCOUNT_APP_UNSUPPORTED','ACCOUNT_ALIAS_INVALID','OAUTH_FLOW_UNSUPPORTED','OAUTH_FLOW_NOT_FOUND','OAUTH_TOKEN_EXCHANGE_FAILED','TOKEN_INVALID','JSON_IMPORT_INVALID','SENSITIVE_EXPORT_UNCONFIRMED','EXPORT_MODE_INVALID','CREDENTIAL_WRITE_FAILED','ANTIGRAVITY_CREDENTIAL_TOO_LARGE','TOTP_SECRET_INVALID','PROXY_CONNECT_FAILED','QUOTA_FETCH_FAILED','AUTH_FAILED','CALLBACK_LISTEN_FAILED','TELEMETRY_PRIVACY_VIOLATION','TICKET_NOT_FOUND','TICKET_STATE_CONFLICT','REQUEST_FAILED','FORBIDDEN','INSUFFICIENT_SCOPE','RATE_LIMITED','INTERNAL_ERROR','VALIDATION_ERROR','AUTH_UNAVAILABLE','UPSTREAM_UNAVAILABLE','CONTRACT_MISMATCH','PRODUCTION_MAPPING_NOT_READY','BRIDGE_UNAVAILABLE','CONFIG_AUTHORIZATION_INVALID','SUBSCRIPTION_DISABLED','PRODUCTION_LEASE_UNAVAILABLE','THIRD_PARTY_TUN_CONFLICT','PROXY_DNS_ERROR','PROXY_ACCESS_DENIED','PROXY_ROUTE_ERROR','PROXY_SPAWN_ERROR','PROXY_LISTEN_TIMEOUT','PROXY_FRONTEND_EXITED','PROXY_START_PENDING','LAUNCH_FAILED','AGENT_START_FAILED','MSIX_PROXY_PASSTHROUGH_UNAVAILABLE','APP_LAUNCH_PATH_INVALID','APP_LAUNCH_PATH_UNSUPPORTED_APP','APP_NOT_INSTALLED','PRIMARY_EXIT_UNAVAILABLE','EXIT_DENSITY_CAP_REACHED','EXIT_BINDING_INVALID','EXIT_BINDING_UNAVAILABLE','EPERM','EACCES','ENOENT','TEMPLATE_INVALID'].includes(error?.code);
       const code = exposedCode ? error.code : error?.status === 401 ? 'AUTH_REQUIRED' : ['AUTH_REQUIRED', 'AUTH_IN_PROGRESS', 'AUTH_BROWSER_OPEN_FAILED', 'AUTHORIZATION_CANCELLED', 'SECURE_STORE_UNAVAILABLE', 'SECURE_STORE_OPERATION_FAILED', 'READ_NOT_ALLOWED', 'INVALID_RESPONSE', 'REQUEST_TIMEOUT', 'NETWORK_ERROR', 'PROXY_CONTROL_UNAVAILABLE', 'PROXY_CONTROL_FAILED', 'PROXY_CONFIG_UNAVAILABLE', 'PROXY_CONFIG_INVALID', 'PROXY_CONFIG_WRITE_FAILED', 'PROXY_BINARY_UNAVAILABLE', 'PROXY_PORT_IN_USE', 'PROXY_START_CANCELLED', 'PROXY_START_FAILED', 'PROXY_ALREADY_RUNNING', 'AGENT_CONTROL_FAILED', 'AGENT_ALREADY_RUNNING', 'AGENT_INSTANCE_NOT_FOUND', 'AGENT_STOP_FAILED', 'AGENT_STOP_UNAVAILABLE', 'LOCAL_PROXY_NOT_READY', 'PROFILE_ALIAS_CONFLICT', 'PROFILE_INPUT_NOT_ALLOWED'].includes(error?.code) ? error.code : 'DESKTOP_OPERATION_FAILED';
       let auditCode = null;
       if (code === 'DESKTOP_OPERATION_FAILED') {
@@ -1707,7 +1806,7 @@ export function registerDesktopIpc({ ipcMain, getWindow, portalUrl, portalBaseUr
           } catch {}
         }
       }
-      const messages = { PORTAL_OPEN_FAILED:'无法在系统浏览器中打开官网页面，请检查默认浏览器设置。', DEVICE_REVOKED:'当前设备授权已被撤销，请重新登录。', DEVICE_MISMATCH:'设备身份校验失败，请重新登录。', TRAFFIC_QUOTA_EXHAUSTED:'当前周期流量额度已耗尽，请充值或购买加量包后重试。', NOT_FOUND:'目标资源不存在或无权访问。', LAUNCH_FAILED:'应用进程未能启动，请确认客户端已正确安装。', AGENT_START_FAILED:'应用实例未能启动，请检查客户端安装状态后重试。', MSIX_PROXY_PASSTHROUGH_UNAVAILABLE:'商店版桌面应用代理透传通道暂不可用，请手动指定传统桌面安装包、切换「自有网络」，或前往官网下载完整版。', APP_LAUNCH_PATH_INVALID:'所选文件不是有效的应用可执行文件，请重新选择。', APP_LAUNCH_PATH_UNSUPPORTED_APP:'该应用暂不支持手动指定本机路径。', APP_NOT_INSTALLED:'本机尚未检测到该客户端安装，请手动指定可执行路径或安装官方客户端。', AGENT_STOP_FAILED:'应用旧进程停止未完成，请稍后重试。', AGENT_STOP_UNAVAILABLE:'应用旧进程句柄已失效，请稍后重试。', EPERM:'系统权限阻止了直接启动该应用（如商店版受保护目录），请重新检测后通过受控方式启动。', EACCES:'当前权限不足，无法访问目标应用可执行文件。', ENOENT:'未在本机找到目标应用可执行文件，请检查安装路径。', TEMPLATE_INVALID:'应用启动模板无效，请刷新应用目录后重试。', THIRD_PARTY_TUN_CONFLICT:'检测到宿主机存在第三方 TUN 代理冲突，请检查系统网络或切换接入方式。', PROXY_DNS_ERROR:'sing-box DNS 初始化失败，请检查网络设置后重试。', PROXY_ACCESS_DENIED:'本地代理启动权限不足，请检查系统权限后重试。', PROXY_ROUTE_ERROR:'本地代理路由初始化失败，请检查本机网络后重试。', PROXY_SPAWN_ERROR:'无法拉起内置 sing-box 内核进程，请检查安全软件拦截或重新下载安装。', PROXY_LISTEN_TIMEOUT:'sing-box 启动超时，未能监听 127.0.0.1:17899，请重试。', PROXY_FRONTEND_EXITED:'本机代理内核意外退出，请重新连接或查看连接诊断。', PROXY_START_PENDING:'本机代理正在初始化，请稍候。', INTERNAL_ERROR:'运营端服务暂遇内部错误，请稍后重试。', VALIDATION_ERROR:'请求参数不符合服务契约，请刷新后重试。', AUTH_UNAVAILABLE:'主站认证服务暂时不可用，请稍后重试。', TELEMETRY_PRIVACY_VIOLATION:'遥测上报包含敏感字段，已被拒绝。', TICKET_NOT_FOUND:'工单不存在或无权查看。', TICKET_STATE_CONFLICT:'当前工单状态不允许执行该操作。', CONFIG_AUTHORIZATION_INVALID:'本次连接授权已失效，请重新连接。', SUBSCRIPTION_DISABLED:'当前权益暂不可用，请联系运营。', PRODUCTION_LEASE_UNAVAILABLE:'生产连接暂未就绪，请稍后重试。', PROXY_START_CANCELLED:'已取消本地连接。', REQUEST_FAILED:'主站暂时无法完成请求，请检查运营端接口和 request_id。', FORBIDDEN:'当前设备没有执行此操作的权限。', INSUFFICIENT_SCOPE:'当前设备授权范围不足，请重新授权。', RATE_LIMITED:'请求过于频繁，请稍后重试。', UPSTREAM_UNAVAILABLE:'生产端服务暂时不可用，请稍后重试。', CONTRACT_MISMATCH:'生产端返回格式与契约不一致。', PRODUCTION_MAPPING_NOT_READY:'生产绑定尚未准备完成，请联系运营确认。', BRIDGE_UNAVAILABLE:'生产端连接桥暂时不可用，请稍后重试。', ACCOUNT_DISABLED:'账号尚未开通、已到期或已停用，请联系运营确认权益。', DEVICE_LIMIT_REACHED:'已达到套餐设备上限，请先管理已有设备。', DEVICE_LIMIT_NOT_CONFIGURED:'账号设备额度尚未配置，请联系运营确认。', IDENTITY_UNAVAILABLE:'当前没有可用连接身份，请联系运营确认。', SESSION_INVALID:'设备会话已失效，请重新授权。', REFRESH_REPLAY:'设备会话已撤销，请重新授权。', AUTHORIZATION_CODE_INVALID:'授权码无效或已过期，请重新发起授权。', AUTHORIZATION_TIMEOUT:'等待浏览器授权超时，请重新发起。', AUTHORIZATION_DENIED:'已取消浏览器授权。', BROWSER_UNAVAILABLE:'隔离浏览器暂不可用。', BROWSER_OPEN_FAILED:'隔离浏览器打开失败，请检查连接。', BROWSER_LOAD_FAILED:'容器加载失败，请检查网络环境或目标站点。', BROWSER_PROXY_FAILED:'容器代理准备失败，请先重新连接定途。', RELAY_NOT_AVAILABLE:'所选定途自有中转站暂不可用，请先同步运营端中转站目录。', PERSONAL_MULTI_LOGIN_FORBIDDEN:'个人版限制为单终端唯一连接，本机已开放多账号分区。', PERSONAL_SINGLE_OPEN_LIMIT:'个人版限制为单终端唯一连接，本机已开放多应用并行。', LOCAL_INSTANCE_LIMIT_REACHED:'本机同时运行的应用与容器已达上限（16 个），请先关闭部分实例后重试。', AGENT_ACTIVE:'应用实例仍在运行，请先停止后再移除。', ACCOUNT_NOT_FOUND:'目标应用账号不存在。', LOCAL_ACCOUNT_NOT_FOUND:'未在本机检测到该应用的已登录配置，可先打开应用登录或添加账号槽位。', ACCOUNT_LIMIT_REACHED:'单个应用最多支持 64 个托管账号。', ACCOUNT_SWITCH_FAILED:'切换本机应用凭据失败，请确认目标应用已关闭且该账号凭据与目标邮箱一致（如异常请重新导入或重新授权）。', ACCOUNT_APP_UNSUPPORTED:'暂不支持该应用标识。', ACCOUNT_ALIAS_INVALID:'账号标识只能使用小写字母、数字、下划线或短横线。', OAUTH_FLOW_UNSUPPORTED:'该应用暂不支持网页 OAuth，请使用 Token 或本机导入。', OAUTH_FLOW_NOT_FOUND:'授权会话不存在或已结束。', OAUTH_TOKEN_EXCHANGE_FAILED:'OAuth 授权兑换或 Refresh Token 刷新失败，请检查网络与令牌有效性。', TOKEN_INVALID:'请输入有效的账号 Token 或 Refresh Token。', JSON_IMPORT_INVALID:'JSON 导入数据无效或格式不受支持。', SENSITIVE_EXPORT_UNCONFIRMED:'导出敏感凭据前需明确确认风险。', EXPORT_MODE_INVALID:'不支持的账号导出模式。', CREDENTIAL_WRITE_FAILED:'写入系统凭据管理器失败，请确认权限后重试。', ANTIGRAVITY_CREDENTIAL_TOO_LARGE:'Antigravity 凭据体积超出 Windows 凭据管理器上限（2560 字节）。', TOTP_SECRET_INVALID:'2FA 秘钥无效，请输入 Base32 秘钥或 otpauth:// 链接。', PROXY_CONNECT_FAILED:'安全通道上游握手未完成，请确认连接已开启。', QUOTA_FETCH_FAILED:'上游配额查询未成功，请稍后刷新重试。', AUTH_FAILED:'桌面登录未完成，请重新点击浏览器登录。', CALLBACK_LISTEN_FAILED:'本机授权接收器无法启动，请关闭重复运行的定途后重试。', BROWSER_URL_NOT_ALLOWED:'该浏览器地址不被允许。', AUTH_REQUIRED: '请先完成桌面登录。', AUTH_IN_PROGRESS: '登录已经在进行中。', AUTH_BROWSER_OPEN_FAILED: '无法打开定途隔离授权浏览器，请确认本机已安装 Chrome 或 Edge 后重试。', AUTHORIZATION_CANCELLED: '已取消登录。', SECURE_STORE_UNAVAILABLE: '本机安全存储不可用。', SECURE_STORE_OPERATION_FAILED: '本机安全存储读写失败，请检查系统密钥库状态后重试。', READ_NOT_ALLOWED: '读取类型不在允许范围内。', INVALID_RESPONSE: '服务返回的数据格式无效。', REQUEST_TIMEOUT: '服务响应超时。', NETWORK_ERROR: '暂时无法连接主站。', PROXY_CONTROL_UNAVAILABLE: '本地代理控制暂不可用。', PROXY_CONTROL_FAILED: '本地代理状态无效。', PROXY_CONFIG_UNAVAILABLE: '服务端隧道配置暂不可用。', PROXY_CONFIG_INVALID: '服务端隧道配置无效。', PROXY_CONFIG_WRITE_FAILED: '本地隧道配置无法安全写入。', PROXY_BINARY_UNAVAILABLE: '缺少定途内置的 sing-box 内核，请重新检查运行环境。', PROXY_PORT_IN_USE: '本机 17899 端口已被占用，请关闭占用端口的应用后重试。', PROXY_START_FAILED: '本机代理启动失败。', PROXY_ALREADY_RUNNING: '本机代理已经在运行。', AGENT_CONTROL_FAILED: '应用实例状态无效。', AGENT_ALREADY_RUNNING: '应用实例已经在运行。', AGENT_INSTANCE_NOT_FOUND: '应用实例不存在。', LOCAL_PROXY_NOT_READY: '本机 17899 代理尚未就绪。', PROFILE_ALIAS_CONFLICT: '应用实例名称已经存在，请更换其他名称或直接启动已有实例。', PROFILE_INPUT_NOT_ALLOWED: '应用实例参数无效。', DESKTOP_OPERATION_FAILED: '桌面操作未完成。' };
+      const messages = { PRIMARY_EXIT_UNAVAILABLE:'该账号绑定的主出口节点暂不可用，且当前没有可用的健康备选兜底出口（standby），已按隔离红线拒绝回落至其他主出口。', EXIT_DENSITY_CAP_REACHED:'当前同平台所有主出口均已达到 3 个账号上限（已开启严格上限限制），请先调整绑定的账号或关闭限制后重试。', EXIT_BINDING_INVALID:'所选出口绑定目标无效（仅支持绑定主出口 primary 节点）。', EXIT_BINDING_UNAVAILABLE:'当前为单出口模式，暂不支持绑定多出口节点。', PORTAL_OPEN_FAILED:'无法在系统浏览器中打开官网页面，请检查默认浏览器设置。', DEVICE_REVOKED:'当前设备授权已被撤销，请重新登录。', DEVICE_MISMATCH:'设备身份校验失败，请重新登录。', TRAFFIC_QUOTA_EXHAUSTED:'当前周期流量额度已耗尽，请充值或购买加量包后重试。', NOT_FOUND:'目标资源不存在或无权访问。', LAUNCH_FAILED:'应用进程未能启动，请确认客户端已正确安装。', AGENT_START_FAILED:'应用实例未能启动，请检查客户端安装状态后重试。', MSIX_PROXY_PASSTHROUGH_UNAVAILABLE:'商店版桌面应用代理透传通道暂不可用，请手动指定传统桌面安装包、切换「自有网络」，或前往官网下载完整版。', APP_LAUNCH_PATH_INVALID:'所选文件不是有效的应用可执行文件，请重新选择。', APP_LAUNCH_PATH_UNSUPPORTED_APP:'该应用暂不支持手动指定本机路径。', APP_NOT_INSTALLED:'本机尚未检测到该客户端安装，请手动指定可执行路径或安装官方客户端。', AGENT_STOP_FAILED:'应用旧进程停止未完成，请稍后重试。', AGENT_STOP_UNAVAILABLE:'应用旧进程句柄已失效，请稍后重试。', EPERM:'系统权限阻止了直接启动该应用（如商店版受保护目录），请重新检测后通过受控方式启动。', EACCES:'当前权限不足，无法访问目标应用可执行文件。', ENOENT:'未在本机找到目标应用可执行文件，请检查安装路径。', TEMPLATE_INVALID:'应用启动模板无效，请刷新应用目录后重试。', SAFE_ENV_AUGMENTATION_INVALID:'安全沙箱启动环境变量校验未通过，请重试或升级客户端。', SAFE_ENV_GEO_INVALID:'出口地理环境参数无效。', SAFE_ENV_LOCALE_INVALID:'出口语言区域标识不受支持或格式无效。', SAFE_ENV_TIMEZONE_INVALID:'出口时区标识无效，已拒绝注入非标准时区。', SAFE_ENV_PROFILE_DIR_INVALID:'应用隔离配置目录路径无效，请检查目录设置。', SAFE_ENV_SCOPE_INVALID:'安全沙箱账号作用域参数无效，请重新选择账号后重试。', SAFE_ENV_INSTANCE_INVALID:'应用实例参数无效，请刷新应用工作台后重试。', SAFE_ENV_MODE_INVALID:'网络隔离模式参数无效，请重新切换网络模式后重试。', SAFE_ENV_RELAY_INVALID:'中转站地址或协议配置无效，请检查中转站设置后重试。', THIRD_PARTY_TUN_CONFLICT:'检测到宿主机存在第三方 TUN 代理冲突，请检查系统网络或切换接入方式。', PROXY_DNS_ERROR:'sing-box DNS 初始化失败，请检查网络设置后重试。', PROXY_ACCESS_DENIED:'本地代理启动权限不足，请检查系统权限后重试。', PROXY_ROUTE_ERROR:'本地代理路由初始化失败，请检查本机网络后重试。', PROXY_SPAWN_ERROR:'无法拉起内置 sing-box.exe 代理内核，请检查安全软件拦截（安全中心保护历史记录还原允许）后直接点击连接重试。', PROXY_LISTEN_TIMEOUT:'sing-box 启动超时，未能监听 127.0.0.1:17899，请重试。', PROXY_FRONTEND_EXITED:'本机代理内核意外退出，请重新连接或查看连接诊断。', PROXY_START_PENDING:'本机代理正在初始化，请稍候。', INTERNAL_ERROR:'运营端服务暂遇内部错误，请稍后重试。', VALIDATION_ERROR:'请求参数不符合服务契约，请刷新后重试。', AUTH_UNAVAILABLE:'主站认证服务暂时不可用，请稍后重试。', TELEMETRY_PRIVACY_VIOLATION:'遥测上报包含敏感字段，已被拒绝。', TICKET_NOT_FOUND:'工单不存在或无权查看。', TICKET_STATE_CONFLICT:'当前工单状态不允许执行该操作。', CONFIG_AUTHORIZATION_INVALID:'本次连接授权已失效，请重新连接。', SUBSCRIPTION_DISABLED:'当前权益暂不可用，请联系运营。', PRODUCTION_LEASE_UNAVAILABLE:'生产连接暂未就绪，请稍后重试。', PROXY_START_CANCELLED:'已取消本地连接。', REQUEST_FAILED:'主站暂时无法完成请求，请检查运营端接口和 request_id。', FORBIDDEN:'当前设备没有执行此操作的权限。', INSUFFICIENT_SCOPE:'当前设备授权范围不足，请重新授权。', RATE_LIMITED:'请求过于频繁，请稍后重试。', UPSTREAM_UNAVAILABLE:'生产端服务暂时不可用，请稍后重试。', CONTRACT_MISMATCH:'生产端返回格式与契约不一致。', PRODUCTION_MAPPING_NOT_READY:'生产绑定尚未准备完成，请联系运营确认。', BRIDGE_UNAVAILABLE:'生产端连接桥暂时不可用，请稍后重试。', ACCOUNT_DISABLED:'账号尚未开通、已到期或已停用，请联系运营确认权益。', DEVICE_LIMIT_REACHED:'已达到套餐设备上限，请先管理已有设备。', DEVICE_LIMIT_NOT_CONFIGURED:'账号设备额度尚未配置，请联系运营确认。', IDENTITY_UNAVAILABLE:'当前没有可用连接身份，请联系运营确认。', SESSION_INVALID:'设备会话已失效，请重新授权。', REFRESH_REPLAY:'设备会话已撤销，请重新授权。', AUTHORIZATION_CODE_INVALID:'授权码无效或已过期，请重新发起授权。', AUTHORIZATION_TIMEOUT:'等待浏览器授权超时，请重新发起。', AUTHORIZATION_DENIED:'已取消浏览器授权。', BROWSER_UNAVAILABLE:'隔离浏览器暂不可用。', BROWSER_OPEN_FAILED:'隔离浏览器打开失败，请检查连接。', BROWSER_LOAD_FAILED:'容器加载失败，请检查网络环境或目标站点。', BROWSER_PROXY_FAILED:'容器代理准备失败，请先重新连接定途。', RELAY_NOT_AVAILABLE:'所选定途自有中转站暂不可用，请先同步运营端中转站目录。', PERSONAL_MULTI_LOGIN_FORBIDDEN:'个人版限制为单终端唯一连接，本机已开放多账号分区。', PERSONAL_SINGLE_OPEN_LIMIT:'个人版限制为单终端唯一连接，本机已开放多应用并行。', LOCAL_INSTANCE_LIMIT_REACHED:'本机同时运行的应用与容器已达上限（16 个），请先关闭部分实例后重试。', AGENT_ACTIVE:'应用实例仍在运行，请先停止后再移除。', ACCOUNT_NOT_FOUND:'目标应用账号不存在。', LOCAL_ACCOUNT_NOT_FOUND:'未在本机检测到该应用的已登录配置，可先打开应用登录或添加账号槽位。', ACCOUNT_LIMIT_REACHED:'单个应用最多支持 64 个托管账号。', ACCOUNT_SWITCH_FAILED:'切换本机应用凭据失败，请确认目标应用已关闭且该账号凭据与目标邮箱一致（如异常请重新导入或重新授权）。', ACCOUNT_APP_UNSUPPORTED:'暂不支持该应用标识。', ACCOUNT_ALIAS_INVALID:'账号标识只能使用小写字母、数字、下划线或短横线。', OAUTH_FLOW_UNSUPPORTED:'该应用暂不支持网页 OAuth，请使用 Token 或本机导入。', OAUTH_FLOW_NOT_FOUND:'授权会话不存在或已结束。', OAUTH_TOKEN_EXCHANGE_FAILED:'OAuth 授权兑换或 Refresh Token 刷新失败，请检查网络与令牌有效性。', TOKEN_INVALID:'请输入有效的账号 Token 或 Refresh Token。', JSON_IMPORT_INVALID:'JSON 导入数据无效或格式不受支持。', SENSITIVE_EXPORT_UNCONFIRMED:'导出敏感凭据前需明确确认风险。', EXPORT_MODE_INVALID:'不支持的账号导出模式。', CREDENTIAL_WRITE_FAILED:'写入系统凭据管理器失败，请确认权限后重试。', ANTIGRAVITY_CREDENTIAL_TOO_LARGE:'Antigravity 凭据体积超出 Windows 凭据管理器上限（2560 字节）。', TOTP_SECRET_INVALID:'2FA 秘钥无效，请输入 Base32 秘钥或 otpauth:// 链接。', PROXY_CONNECT_FAILED:'安全通道上游握手未完成，请确认连接已开启。', QUOTA_FETCH_FAILED:'上游配额查询未成功，请稍后刷新重试。', AUTH_FAILED:'桌面登录未完成，请重新点击浏览器登录。', CALLBACK_LISTEN_FAILED:'本机授权接收器无法启动，请关闭重复运行的定途后重试。', BROWSER_URL_NOT_ALLOWED:'该浏览器地址不被允许。', AUTH_REQUIRED: '请先完成桌面登录。', AUTH_IN_PROGRESS: '登录已经在进行中。', AUTH_BROWSER_OPEN_FAILED: '无法打开定途隔离授权浏览器，请确认本机已安装 Chrome 或 Edge 后重试。', AUTHORIZATION_CANCELLED: '已取消登录。', SECURE_STORE_UNAVAILABLE: '本机安全存储不可用。', SECURE_STORE_OPERATION_FAILED: '本机安全存储读写失败，请检查系统密钥库状态后重试。', READ_NOT_ALLOWED: '读取类型不在允许范围内。', INVALID_RESPONSE: '服务返回的数据格式无效。', REQUEST_TIMEOUT: '服务响应超时。', NETWORK_ERROR: '暂时无法连接主站。', PROXY_CONTROL_UNAVAILABLE: '本地代理控制暂不可用。', PROXY_CONTROL_FAILED: '本地代理状态无效。', PROXY_CONFIG_UNAVAILABLE: '服务端隧道配置暂不可用。', PROXY_CONFIG_INVALID: '服务端隧道配置无效。', PROXY_CONFIG_WRITE_FAILED: '本地隧道配置无法安全写入。', PROXY_BINARY_UNAVAILABLE: '缺少定途内置的 sing-box 内核，请重新检查运行环境。', PROXY_PORT_IN_USE: '本机 17899 端口已被占用，请关闭占用端口的应用后重试。', PROXY_START_FAILED: '本机代理启动失败。', PROXY_ALREADY_RUNNING: '本机代理已经在运行。', AGENT_CONTROL_FAILED: '应用实例状态无效。', AGENT_ALREADY_RUNNING: '应用实例已经在运行。', AGENT_INSTANCE_NOT_FOUND: '应用实例不存在。', LOCAL_PROXY_NOT_READY: '本机 17899 代理尚未就绪。', PROFILE_ALIAS_CONFLICT: '应用实例名称已经存在，请更换其他名称或直接启动已有实例。', PROFILE_INPUT_NOT_ALLOWED: '应用实例参数无效。', DESKTOP_OPERATION_FAILED: '桌面操作未完成。' };
       const safeDetails = sanitizeRevokeDetails(error?.details);
       const subscriptionReasonMessage = ['ACCOUNT_DISABLED', 'SUBSCRIPTION_DISABLED', 'DEVICE_LIMIT_NOT_CONFIGURED'].includes(code)
         ? (safeDetails?.subscriptionReason === 'unsubscribed'

@@ -1515,7 +1515,7 @@ try {
   // Check Antigravity account-grid & version pill
   await page.locator('#pinned-app-rail [data-open-workspace="antigravity"]').click();
   await page.waitForSelector('.account-grid .account-card', { timeout: 5000 });
-  assert.match(await page.locator('.cockpit-version-pill').innerText(), /v0\.2\.6/);
+  assert.match(await page.locator('.cockpit-version-pill').innerText(), /v0\.2\.7/);
   assertionsPassed += 1;
 
   for (const tier of responsiveTiers) {
@@ -1579,7 +1579,7 @@ try {
     return {
       mainWidth: mainEl ? Math.round(mainEl.getBoundingClientRect().width) : 0,
       noOverflow: document.documentElement.scrollWidth <= window.innerWidth,
-      aboutVersion: document.body.innerText.includes('v0.2.6'),
+      aboutVersion: document.body.innerText.includes('v0.2.7'),
       hasTwoColumnsSideBySide: Boolean(leftRect && rightRect && rightRect.left > leftRect.left + 100 && Math.abs(leftRect.top - rightRect.top) < 40),
       metricCards,
       copyBtns,
@@ -1753,8 +1753,8 @@ try {
             platform: 'windows',
             name: 'Windows',
             available: true,
-            status: 'v0.2.7',
-            release: { href: '/downloads/dingtu-desktop-0.2.7-abcd1234-win-x64-portable.exe', version: '0.2.7', sizeLabel: '115.0 MB', sha256: 'a'.repeat(64), buttonLabel: '下载便携测试版' },
+            status: 'v0.2.8',
+            release: { href: '/downloads/dingtu-desktop-0.2.8-abcd1234-win-x64-portable.exe', version: '0.2.8', sizeLabel: '115.0 MB', sha256: 'a'.repeat(64), buttonLabel: '下载便携测试版' },
           }],
         },
       },
@@ -1946,7 +1946,7 @@ try {
     return loadPublicSiteConfig({ silent: false });
   });
   await v134Page.locator('#force-upgrade-overlay').waitFor({ state: 'visible', timeout: 4000 });
-  assert.match(await v134Page.locator('#force-upgrade-overlay').innerText(), /v0\.2\.6.*v0\.3\.0/);
+  assert.match(await v134Page.locator('#force-upgrade-overlay').innerText(), /v0\.2\.7.*v0\.3\.0/);
   await v134Page.locator('#force-upgrade-overlay [data-action="open-release-download"]').click();
   await v134Page.waitForFunction(() => window.v134Control.downloadOpenCalls === 1, { timeout: 3000 });
   // Restore minimumVersion so overlay closes before testing structured revocation card
@@ -2752,6 +2752,390 @@ try {
   assert.deepEqual(v146Errors, []);
   assertionsPassed += 12;
   await v146Ctx.close();
+
+  // 9. v1.56 §45.4 Multi-Exit UI + Coordinator Pagination / Floating-Dock Clearance / Auto-Locate New Account
+  const allocP1 = '11111111-1111-4111-8111-111111111111';
+  const allocP2 = '22222222-2222-4222-8222-222222222222';
+  const allocS1 = '33333333-3333-4333-8333-333333333333';
+  const baseAccounts = Array.from({ length: 25 }, (_, i) => {
+    const idx = i + 1;
+    const isFirst = idx === 1;
+    const isSecond = idx === 2;
+    return {
+      id: `ag-${idx}`,
+      appId: 'antigravity',
+      email: `ag${idx}@dingtu.test`,
+      label: `ag${idx}@dingtu.test`,
+      status: 'ready',
+      isActive: isFirst,
+      quotas: [{ id: 'gemini-5h', label: 'Gemini · 5h', remainingPct: 100 }],
+      boundAllocationId: isSecond ? allocP2 : allocP1,
+      exitBinding: isSecond ? {
+        mode: 'multi_exit',
+        boundAllocationId: allocP2,
+        activeAllocationId: allocS1,
+        role: 'standby',
+        health: 'healthy',
+        countryCode: 'US',
+        regionLabel: 'US-East',
+        egressIpMasked: '192.0.2.*',
+        failoverActive: true,
+        familyCount: 1,
+        densityThreshold: 3,
+        densityWarning: false,
+      } : {
+        mode: 'multi_exit',
+        boundAllocationId: allocP1,
+        activeAllocationId: allocP1,
+        role: 'primary',
+        health: 'healthy',
+        countryCode: 'US',
+        regionLabel: 'US-West',
+        egressIpMasked: '203.0.113.*',
+        failoverActive: false,
+        familyCount: 4,
+        densityThreshold: 3,
+        densityWarning: true,
+      },
+      createdAt: new Date(Date.parse('2026-12-01T00:00:00.000Z') + idx * 1000).toISOString(),
+      updatedAt: new Date(Date.parse('2026-12-01T00:00:00.000Z') + idx * 1000).toISOString(),
+    };
+  });
+
+  const v156Ctx = await browser.newContext({ viewport: { width: 1360, height: 900 } });
+  await v156Ctx.addInitScript(init => {
+    window.sessionStorage.setItem('dingtu-assistant-launch-seen-v3', '1');
+    window.v156Store = {
+      accounts: init.baseAccounts.map(x => ({ ...x })),
+      activeByApp: { antigravity: 'ag-1' },
+      strictExitDensityCap: false,
+      setBindingCalls: [],
+      settingsUpdates: [],
+    };
+    window.NoyaDesktop = {
+      isDesktop: true,
+      platform: 'windows',
+      apiBase: 'https://dingtu.noyapi.cn/api/v1',
+      localProxy: { host: '127.0.0.1', port: 17899, http: 'http://127.0.0.1:17899', socks5: 'socks5://127.0.0.1:17899' },
+      auth: {
+        mode: 'browser-pkce',
+        invoke: async op => ({ ok: true, value: { status: 'authenticated' } }),
+        onSessionInvalid: () => () => {},
+      },
+      read: async kind => {
+        if (kind === 'me') return { ok: true, value: { user: { id: 'u156', email: 'v156@dingtu.test', displayName: '多出口测试', customerType: 'enterprise', memberRole: 'owner', role: 'customer', emailVerified: true, status: 'active' } } };
+        if (kind === 'overview') return { ok: true, value: { data_source: 'real', generatedAt: new Date().toISOString(), customer: { id: 'c156', type: 'enterprise', role: 'owner' }, subscription: { status: 'known', primaryIpQuota: 2, standbyIpQuota: 1, expiresAt: '2027-01-01T00:00:00Z' }, devices: { status: 'known', authorized: 1, online: 1, limit: 5 }, egress: { status: 'known', binding: 'server', primaryAllocated: 2, standbyAllocated: 1 }, identities: [], identitiesTotal: 0, identitiesTruncated: false } };
+        return { ok: true, value: {} };
+      },
+      proxy: {
+        invoke: async op => {
+          if (op === 'proxy.environment') return { ok: true, value: { mode: 'safe_tunnel' } };
+          return { ok: true, value: { state: 'running', pid: 4321, port: 17899 } };
+        },
+        onBindingChanged: () => () => {},
+      },
+      accounts: {
+        onUpdated: () => () => {},
+        invoke: async (op, args = {}) => {
+          if (op === 'accounts.list') {
+            return { ok: true, value: { accounts: window.v156Store.accounts, activeByApp: window.v156Store.activeByApp } };
+          }
+          if (op === 'accounts.detectAll') return { ok: true, value: { apps: {} } };
+          if (op === 'accounts.groupsList') return { ok: true, value: { groups: [] } };
+          if (op === 'accounts.wakeupList') return { ok: true, value: { tasks: [], history: [] } };
+          if (op === 'accounts.settingsGet') {
+            return { ok: true, value: { autoRefreshMinutes: 0, strictExitDensityCap: window.v156Store.strictExitDensityCap } };
+          }
+          if (op === 'accounts.settingsUpdate') {
+            window.v156Store.settingsUpdates.push(args);
+            if (args.strictExitDensityCap !== undefined) window.v156Store.strictExitDensityCap = Boolean(args.strictExitDensityCap);
+            return { ok: true, value: { autoRefreshMinutes: 0, strictExitDensityCap: window.v156Store.strictExitDensityCap } };
+          }
+          if (op === 'accounts.exitPoolStatus') {
+            return {
+              ok: true,
+              value: {
+                mode: 'multi_exit',
+                standbyActive: true,
+                strictExitDensityCap: window.v156Store.strictExitDensityCap,
+                densityThreshold: 3,
+                exits: [
+                  { allocationId: init.allocP1, lineId: 'line-p1', role: 'primary', priority: 1, isDefault: true, health: 'healthy', countryCode: 'US', regionLabel: 'US-West', timezone: 'America/Los_Angeles', locale: 'en-US', egressIpMasked: '203.0.113.*', outboundTag: 'noya-exit-1', localPort: 17901 },
+                  { allocationId: init.allocP2, lineId: 'line-p2', role: 'primary', priority: 2, isDefault: false, health: 'unhealthy', countryCode: 'JP', regionLabel: 'JP-Tokyo', timezone: 'Asia/Tokyo', locale: 'ja-JP', egressIpMasked: '198.51.100.*', outboundTag: 'noya-exit-2', localPort: 17902 },
+                  { allocationId: init.allocS1, lineId: 'line-s1', role: 'standby', priority: 3, isDefault: false, health: 'healthy', countryCode: 'US', regionLabel: 'US-East', timezone: 'America/New_York', locale: 'en-US', egressIpMasked: '192.0.2.*', outboundTag: 'noya-exit-3', localPort: 17903 },
+                ],
+              },
+            };
+          }
+          if (op === 'accounts.setExitBinding') {
+            window.v156Store.setBindingCalls.push(args);
+            const rec = window.v156Store.accounts.find(a => a.id === args.accountId);
+            if (rec) rec.boundAllocationId = args.allocationId;
+            return { ok: true, value: { account: rec, poolStatus: null } };
+          }
+          if (op === 'accounts.add') {
+            const added = {
+              id: args.alias,
+              appId: args.appId,
+              email: args.email || `${args.alias}@dingtu.test`,
+              label: args.email || args.alias,
+              status: 'ready',
+              isActive: false,
+              quotas: [{ id: 'gemini-5h', label: 'Gemini · 5h', remainingPct: 100 }],
+              boundAllocationId: init.allocP1,
+              createdAt: '2026-12-04T08:00:00.000Z',
+              updatedAt: '2026-12-04T08:00:00.000Z',
+            };
+            window.v156Store.accounts.push(added);
+            return { ok: true, value: added };
+          }
+          return { ok: true, value: {} };
+        },
+      },
+      agent: {
+        invoke: async op => (op === 'agent.list' ? { ok: true, value: { profiles: [] } } : { ok: true, value: {} }),
+        onExit: () => () => {},
+      },
+      browser: { list: async () => ({ ok: true, value: { instances: [] } }) },
+      telemetry: { invoke: async () => ({ ok: true, value: { lastSyncedAt: null, lastSyncStatus: 'idle', lastAcceptedBuckets: 0, lastAcceptedEvents: 0, pendingEventsCount: 0, lastError: null } }) },
+      portal: { open: async () => ({ ok: true, value: { opened: true } }) },
+      site: { invoke: async () => ({ ok: true, value: { site: {}, releases: { minimumVersion: null, platforms: [] } } }) },
+      notifications: { invoke: async () => ({ ok: true, value: { data_source: 'real', unreadCount: 0, unreadTicketCount: 0, items: [], nextCursor: null } }) },
+      tickets: { invoke: async () => ({ ok: true, value: { data_source: 'real', tickets: [] } }) },
+    };
+  }, { baseAccounts, allocP1, allocP2, allocS1 });
+
+  const v156Page = await v156Ctx.newPage();
+  const v156Errors = [];
+  v156Page.on('pageerror', err => v156Errors.push(`pageerror:${err.message}`));
+  await v156Page.goto(`${base}#connection`, { waitUntil: 'domcontentloaded' });
+  await v156Page.waitForFunction(() => Boolean(window.NoyaDesktop?.accounts) && typeof syncDesktopWorkbench === 'function', { timeout: 5000 });
+  await v156Page.evaluate(async () => {
+    authState.user = { id: 'u156', email: 'v156@dingtu.test', customerType: 'enterprise' };
+    state.status = 'connected';
+    state.page = 'connection';
+    state.activeWorkspaceApp = 'antigravity';
+    state.selectedApp = 'antigravity';
+    state.workspaceTab = 'accounts';
+    await syncDesktopWorkbench();
+  });
+
+  // Check multi-exit standby banner, pills, and primary-only dropdown (standby excluded)
+  await v156Page.locator('.exit-standby-banner').waitFor({ state: 'visible', timeout: 4000 });
+  const multiExitUi = await v156Page.evaluate(s1 => {
+    const warnCount = document.querySelectorAll('.exit-binding-pill.is-density-warn').length;
+    const standbyCount = document.querySelectorAll('.exit-binding-pill.is-standby').length;
+    const select = document.querySelector('[data-action="change-exit-binding"]');
+    const options = select ? [...select.options].map(o => o.value) : [];
+    return {
+      warnCount,
+      standbyCount,
+      hasStandbyInOptions: options.includes(s1),
+      optionsCount: options.length,
+    };
+  }, allocS1);
+  assert.ok(multiExitUi.warnCount >= 1);
+  assert.ok(multiExitUi.standbyCount >= 1);
+  assert.equal(multiExitUi.hasStandbyInOptions, false, 'standby exit must NOT appear in manual primary selector');
+  assert.equal(multiExitUi.optionsCount, 3); // auto + 2 primaries
+
+  await v156Page.locator('[data-action="change-exit-binding"]').first().selectOption(allocP2);
+  await v156Page.waitForFunction(() => window.v156Store.setBindingCalls.length === 1, { timeout: 3000 });
+  assert.equal((await v156Page.evaluate(() => window.v156Store.setBindingCalls[0])).allocationId, allocP2);
+
+  // Switch page size 50 (default) -> 20 -> next page -> prev page -> 0 (全部)
+  assert.equal(await v156Page.locator('.account-card').count(), 25);
+  await v156Page.locator('#account-page-size-select').selectOption('20');
+  assert.equal(await v156Page.locator('.account-card').count(), 20);
+  assert.match(await v156Page.locator('.cockpit-pagination-footer').innerText(), /第 1 \/ 2 页/);
+
+  // Scroll to bottom and verify .cockpit-pagination-footer next button is NOT occluded by .floating-dock
+  await v156Page.locator('[data-account-page="next"]').scrollIntoViewIfNeeded();
+  const dockHitCheck = await v156Page.evaluate(() => {
+    const nextBtn = document.querySelector('[data-account-page="next"]');
+    const rect = nextBtn.getBoundingClientRect();
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const hitEl = document.elementFromPoint(cx, cy);
+    return {
+      sameOrDescendant: nextBtn === hitEl || nextBtn.contains(hitEl),
+      hitTag: hitEl?.tagName || null,
+      hitClass: hitEl?.className || null,
+    };
+  });
+  assert.equal(dockHitCheck.sameOrDescendant, true, `floating-dock must not intercept pagination click (got ${dockHitCheck.hitTag}.${dockHitCheck.hitClass})`);
+
+  await v156Page.locator('[data-account-page="next"]').click();
+  assert.equal(await v156Page.locator('.account-card').count(), 5);
+  assert.match(await v156Page.locator('.cockpit-pagination-footer').innerText(), /第 2 \/ 2 页/);
+  await v156Page.locator('[data-account-page="prev"]').click();
+  assert.equal(await v156Page.locator('.account-card').count(), 20);
+
+  await v156Page.locator('#account-page-size-select').selectOption('0');
+  assert.equal(await v156Page.locator('.account-card').count(), 25);
+
+  // Simulate being on Page 2 under 20/page WITH conflicting active search+filter, then adding a new account
+  await v156Page.locator('#account-page-size-select').selectOption('20');
+  await v156Page.locator('[data-account-page="next"]').click();
+  await v156Page.evaluate(() => {
+    state.accountSearch = 'nonexistent-filter-text';
+    state.accountFilter = 'low';
+    render();
+  });
+  assert.equal(await v156Page.locator('.account-card').count(), 0);
+  await v156Page.evaluate(async () => {
+    await NoyaDesktop.accounts.invoke('accounts.add', { appId: 'antigravity', alias: 'new-oauth-26', email: 'new26@dingtu.test' });
+    await syncDesktopWorkbench();
+    locateAccountInList('new-oauth-26', 'antigravity');
+  });
+  assert.equal(await v156Page.locator('[data-account-card="new-oauth-26"]').isVisible(), true);
+  assert.equal(await v156Page.evaluate(() => state.accountSearch === '' && state.accountFilter === 'all'), true);
+
+  // Settings strictExitDensityCap switch
+  await v156Page.evaluate(() => { state.page = 'settings'; render(); });
+  await v156Page.locator('[data-action="toggle-strict-exit-density-cap"]').click();
+  await v156Page.waitForFunction(() => window.v156Store.settingsUpdates.some(u => u.strictExitDensityCap === true), { timeout: 3000 });
+
+  // P2-1: 1 primary + 1 standby hides manual primary <select> and 主#1 pill when healthy; shows standby pill on failover only
+  await v156Page.evaluate(async () => {
+    const onePrimaryPool = {
+      mode: 'multi_exit',
+      standbyActive: false,
+      strictExitDensityCap: false,
+      densityThreshold: 3,
+      exits: [
+        { allocationId: workbench.exitPoolStatus.exits[0].allocationId, lineId: 'line-p1', role: 'primary', priority: 1, isDefault: true, health: 'healthy', countryCode: 'US', regionLabel: 'US-West', timezone: 'America/Los_Angeles', locale: 'en-US', egressIpMasked: '203.0.113.*', outboundTag: 'noya-exit-1', localPort: 17901 },
+        { allocationId: workbench.exitPoolStatus.exits[2].allocationId, lineId: 'line-s1', role: 'standby', priority: 2, isDefault: false, health: 'healthy', countryCode: 'US', regionLabel: 'US-East', timezone: 'America/New_York', locale: 'en-US', egressIpMasked: '192.0.2.*', outboundTag: 'noya-exit-2', localPort: 17902 },
+      ],
+    };
+    const origInvoke = NoyaDesktop.accounts.invoke;
+    NoyaDesktop.accounts.invoke = async (op, args) => (op === 'accounts.exitPoolStatus' ? { ok: true, value: onePrimaryPool } : origInvoke(op, args));
+    for (const a of window.v156Store.accounts) {
+      a.boundAllocationId = onePrimaryPool.exits[0].allocationId;
+      a.exitBinding = { mode: 'multi_exit', boundAllocationId: onePrimaryPool.exits[0].allocationId, activeAllocationId: onePrimaryPool.exits[0].allocationId, countryCode: 'US', regionLabel: 'US-West', familyCount: 1, densityThreshold: 3, failoverActive: false };
+    }
+    await syncDesktopWorkbench();
+    workbench.envMode = 'safe_tunnel';
+    render();
+  });
+  assert.equal(await v156Page.locator('[data-action="change-exit-binding"]').count(), 0, '1 primary + 1 standby must hide exit selector');
+  assert.equal(await v156Page.locator('.exit-binding-pill').count(), 0, 'healthy 1 primary + 1 standby must hide 主#1 pill');
+
+  // When 1 primary + 1 standby fails over, standby pill shows while primary dropdown remains hidden
+  await v156Page.evaluate(async () => {
+    const standbyId = workbench.exitPoolStatus.exits[1].allocationId;
+    for (const a of window.v156Store.accounts) {
+      a.exitBinding = { mode: 'multi_exit', boundAllocationId: workbench.exitPoolStatus.exits[0].allocationId, activeAllocationId: standbyId, countryCode: 'US', regionLabel: 'US-East', familyCount: 1, densityThreshold: 3, failoverActive: true };
+    }
+    await syncDesktopWorkbench();
+  });
+  assert.ok((await v156Page.locator('.exit-binding-pill.is-standby').count()) >= 1, 'failover standby pill must appear even with 1 primary');
+  assert.equal(await v156Page.locator('[data-action="change-exit-binding"]').count(), 0, '1 primary + 1 standby failover still hides manual primary selector');
+
+  // v0.2.7 regression: US-US prefix dedup + 4-tier quota sorting across desc and asc
+  await v156Page.evaluate(async () => {
+    const twoPrimariesPool = {
+      mode: 'multi_exit',
+      standbyActive: false,
+      strictExitDensityCap: false,
+      densityThreshold: 3,
+      exits: [
+        { allocationId: 'alloc-us-la', lineId: 'line-p1', role: 'primary', priority: 1, isDefault: true, health: 'healthy', countryCode: 'US', regionLabel: 'US · Los Angeles', timezone: 'America/Los_Angeles', locale: 'en-US', egressIpMasked: '203.0.113.*', outboundTag: 'noya-exit-1', localPort: 17901 },
+        { allocationId: 'alloc-us-bare', lineId: 'line-p2', role: 'primary', priority: 2, isDefault: false, health: 'healthy', countryCode: 'US', regionLabel: 'US', timezone: 'America/New_York', locale: 'en-US', egressIpMasked: '198.51.100.*', outboundTag: 'noya-exit-2', localPort: 17902 },
+      ],
+    };
+    const origInvoke = NoyaDesktop.accounts.invoke;
+    NoyaDesktop.accounts.invoke = async (op, args) => (op === 'accounts.exitPoolStatus' ? { ok: true, value: twoPrimariesPool } : origInvoke(op, args));
+    const mkQ = vals => vals.map((pct, idx) => ({ id: `m${idx}`, label: `M${idx}`, remainingPct: pct }));
+    const ts = '2026-12-05T10:00:00.000Z';
+    const testAccounts = [
+      { id: 'sort-banned', appId: 'antigravity', label: 'banned@dingtu.test', email: 'banned@dingtu.test', plan: 'ULTRA', status: 'banned', isActive: false, quotas: mkQ([100, 100]), updatedAt: ts, boundAllocationId: 'alloc-us-la', exitBinding: { mode: 'multi_exit', boundAllocationId: 'alloc-us-la', activeAllocationId: 'alloc-us-la', countryCode: 'US', regionLabel: 'US · Los Angeles', familyCount: 1, densityThreshold: 3, failoverActive: false } },
+      { id: 'sort-verify', appId: 'antigravity', label: 'verify@dingtu.test', email: 'verify@dingtu.test', plan: 'ULTRA', status: 'verification_required', isActive: false, quotas: mkQ([100, 100]), updatedAt: ts },
+      { id: 'sort-zero', appId: 'antigravity', label: 'zero@dingtu.test', email: 'zero@dingtu.test', plan: 'PRO', status: 'ready', isActive: false, quotas: mkQ([0, 0]), updatedAt: ts },
+      { id: 'sort-partial', appId: 'antigravity', label: 'partial@dingtu.test', email: 'partial@dingtu.test', plan: 'ULTRA', status: 'ready', isActive: false, quotas: mkQ([100, 0]), updatedAt: ts },
+      { id: 'sort-pro-low', appId: 'antigravity', label: 'pro-low@dingtu.test', email: 'pro-low@dingtu.test', plan: 'PRO', status: 'ready', isActive: false, quotas: mkQ([40, 40]), updatedAt: ts },
+      { id: 'sort-pro-high', appId: 'antigravity', label: 'pro-high@dingtu.test', email: 'pro-high@dingtu.test', plan: 'PRO', status: 'ready', isActive: false, quotas: mkQ([95, 95]), updatedAt: ts },
+      { id: 'sort-ultra', appId: 'antigravity', label: 'ultra@dingtu.test', email: 'ultra@dingtu.test', plan: 'ULTRA', status: 'ready', isActive: false, quotas: mkQ([80, 80]), updatedAt: ts },
+      { id: 'sort-active', appId: 'antigravity', label: 'active@dingtu.test', email: 'active@dingtu.test', plan: 'FREE', status: 'ready', isActive: true, quotas: mkQ([15, 15]), updatedAt: ts, boundAllocationId: 'alloc-us-bare', exitBinding: { mode: 'multi_exit', boundAllocationId: 'alloc-us-bare', activeAllocationId: 'alloc-us-bare', countryCode: 'US', regionLabel: 'US', familyCount: 1, densityThreshold: 3, failoverActive: false } },
+    ];
+    window.v156Store.accounts = testAccounts;
+    window.v156Store.activeByApp.antigravity = 'sort-active';
+    state.accountSort = 'quota';
+    state.accountSortDir = 'desc';
+    state.accountFilter = 'all';
+    state.accountSearch = '';
+    await syncDesktopWorkbench();
+  });
+
+  const pillTexts = await v156Page.locator('.exit-binding-pill').allInnerTexts();
+  assert.equal(pillTexts.some(t => t.includes('US · Los Angeles') && !t.includes('US-US')), true, `expected US · Los Angeles without US-US in ${JSON.stringify(pillTexts)}`);
+  assert.equal(pillTexts.some(t => t.includes('US 主#2') && !t.includes('US-US')), true, `expected US 主#2 without US-US in ${JSON.stringify(pillTexts)}`);
+  const optTexts = await v156Page.locator('.exit-binding-select').first().locator('option').allInnerTexts();
+  assert.equal(optTexts.every(t => !t.includes('US-US')), true, `dropdown options must not contain US-US: ${JSON.stringify(optTexts)}`);
+
+  const descOrder = await v156Page.locator('.account-card').evaluateAll(els => els.map(el => el.getAttribute('data-account-card')));
+  assert.deepEqual(
+    descOrder.slice(0, 6),
+    ['sort-active', 'sort-ultra', 'sort-pro-high', 'sort-pro-low', 'sort-partial', 'sort-verify'],
+  );
+  assert.equal(new Set(descOrder.slice(6)).has('sort-zero'), true);
+  assert.equal(new Set(descOrder.slice(6)).has('sort-banned'), true);
+
+  await v156Page.locator('[data-action="toggle-sort-dir"]').click();
+  const ascOrder = await v156Page.locator('.account-card').evaluateAll(els => els.map(el => el.getAttribute('data-account-card')));
+  assert.deepEqual(
+    ascOrder.slice(0, 6),
+    ['sort-active', 'sort-pro-low', 'sort-pro-high', 'sort-ultra', 'sort-partial', 'sort-verify'],
+  );
+  assert.equal(ascOrder.indexOf('sort-verify') < ascOrder.indexOf('sort-zero'), true);
+  assert.equal(ascOrder.indexOf('sort-verify') < ascOrder.indexOf('sort-banned'), true);
+
+  // v1.60 §48 browser regressions: compact .exit-binding-select height (<=28px), Tier 2 sibling primary pill,
+  // and nextSlotByApp skipping retired slots when adding new web container account
+  const selectBox = await v156Page.locator('.exit-binding-select').first().boundingBox();
+  assert.ok(selectBox && selectBox.height >= 20 && selectBox.height <= 28, `expected compact .exit-binding-select height <= 28px, got ${selectBox?.height}`);
+
+  await v156Page.evaluate(async () => {
+    const tier2Target = workbench.exitPoolStatus.exits[1].allocationId;
+    const p1Target = workbench.exitPoolStatus.exits[0].allocationId;
+    window.v156Store.accounts[0].boundAllocationId = p1Target;
+    window.v156Store.accounts[0].exitBinding = {
+      mode: 'multi_exit',
+      boundAllocationId: p1Target,
+      activeAllocationId: tier2Target,
+      countryCode: 'US',
+      regionLabel: 'US',
+      familyCount: 1,
+      densityThreshold: 3,
+      failoverActive: true,
+      failoverRole: 'primary',
+      failoverReason: 'server_unhealthy',
+    };
+    const prevInvoke = NoyaDesktop.accounts.invoke;
+    NoyaDesktop.accounts.invoke = async (op, args) => {
+      const r = await prevInvoke(op, args);
+      if (op === 'accounts.list' && r?.ok && r.value) {
+        return { ...r, value: { ...r.value, nextSlotByApp: { ...(r.value.nextSlotByApp || {}), claude: 'claude-4' } } };
+      }
+      return r;
+    };
+    await syncDesktopWorkbench();
+    state.page = 'connection';
+    state.activeWorkspaceApp = 'antigravity';
+    render();
+  });
+  const standbyPills = await v156Page.locator('.exit-binding-pill.is-standby').allInnerTexts();
+  assert.equal(standbyPills.some(t => t.includes('应急切换') && t.includes('主#2')), true, `expected Tier 2 pill in ${JSON.stringify(standbyPills)}`);
+
+  await v156Page.evaluate(() => {
+    openWorkbenchModal(availableApps().find(a => a.id === 'claude'), 'add-account');
+  });
+  const prefilledAlias = await v156Page.locator('#workbench-instance-alias').inputValue();
+  assert.equal(prefilledAlias, 'claude-4', 'add-account modal must use nextSlotByApp instead of reusing retired slots');
+
+  assert.deepEqual(v156Errors, []);
+  assertionsPassed += 24;
+  await v156Ctx.close();
 
   console.log(JSON.stringify({ assertionsPassed, fixture: 'dingtu-v2-cockpit-e2e', ok: true }));
 } finally {

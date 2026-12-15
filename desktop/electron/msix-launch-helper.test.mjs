@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn as defaultSpawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,6 +15,7 @@ import {
   runMsixLaunchHelperFromArgv,
   writeMsixLaunchJob,
 } from './msix-launch-helper.mjs';
+import { SAFE_LAUNCH_GEO_ENV_KEYS, buildSafeLaunchAugmentation } from './safe-environment.mjs';
 
 test('msix launch helper strips secrets from job files, spawns detached GUI, deletes job, and writes atomic PID receipt', () => {
   const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-msix-helper-'));
@@ -212,5 +214,109 @@ test('msix launch helper rejects arbitrary jobPath, non-UUID filenames, non-MSIX
   } finally {
     rmSync(tmp, { recursive: true, force: true });
     rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test('msix launch helper forwards real buildSafeLaunchAugmentation geo/proxy env and anti-leak CLI args while stripping unauthorized secrets', () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-msix-ssot-'));
+  try {
+    const aug = buildSafeLaunchAugmentation({
+      mode: 'safe_tunnel',
+      adapter: 'electron-launch',
+      appId: 'codex-desktop',
+      exitGeo: { countryCode: 'US', timezone: 'America/Los_Angeles', locale: 'en-US' },
+    });
+    const exe = 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1111_x64__2p2nqsd0c76g0\\app\\Codex.exe';
+    const job = writeMsixLaunchJob({
+      jobDir: tmp,
+      executable: exe,
+      args: [
+        '--proxy-server=http://127.0.0.1:17899',
+        '--proxy-bypass-list=localhost;127.0.0.1;[::1]',
+        ...aug.extraArgs,
+      ],
+      env: {
+        ...aug.envPatch,
+        OPENAI_API_KEY: 'sk-secret-must-strip',
+      },
+    });
+    let spawned = null;
+    const res = runMsixLaunchHelperFromArgv(['electron.exe', `${MSIX_LAUNCH_JOB_ARG_PREFIX}${job.jobPath}`], {
+      allowedJobDir: tmp,
+      baseEnv: { SystemRoot: 'C:\\Windows' },
+      spawn: (targetExe, targetArgs, targetOpts) => {
+        spawned = { targetExe, targetArgs, targetOpts };
+        return { pid: 65432, unref() {} };
+      },
+    });
+    assert.equal(res.handled, true);
+    assert.equal(res.ok, true);
+    for (const geoKey of SAFE_LAUNCH_GEO_ENV_KEYS) {
+      assert.equal(spawned.targetOpts.env[geoKey], aug.envPatch[geoKey], `expected ${geoKey} forwarded through MSIX helper`);
+    }
+    assert.equal(spawned.targetOpts.env.HTTP_PROXY, 'http://127.0.0.1:17899');
+    assert.equal(spawned.targetOpts.env.OPENAI_API_KEY, undefined);
+    for (const arg of aug.extraArgs) {
+      assert.ok(spawned.targetArgs.includes(arg), `expected CLI arg ${arg} forwarded through MSIX helper`);
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('msix launch helper handles 8.3 short paths, family subdir aliases, missing ENOENT executable, and spawn without PID', () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-msix-short-'));
+  try {
+    // 1. Package-family subdirectory execution aliases are permitted alongside top-level aliases
+    assert.equal(isAllowedMsixExecutable('C:\\Users\\Demo\\AppData\\Local\\Microsoft\\WindowsApps\\codex-desktop.exe'), true);
+    assert.equal(isAllowedMsixExecutable('C:\\Users\\Demo\\AppData\\Local\\Microsoft\\WindowsApps\\OpenAI.Codex_2p2nqsd0c76g0\\codex-desktop.exe'), true);
+    assert.equal(isAllowedMsixExecutable('C:\\Users\\Demo\\AppData\\Local\\Microsoft\\WindowsApps\\Claude_pzs8sxrjxfjjc\\claude-desktop.exe'), true);
+
+    // 2. 8.3 short-path alias in DesktopPackage env matches canonical allowedJobDir and writes receipt cleanly
+    const exe = 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1123_x64__2p2nqsd0c76g0\\app\\Codex.exe';
+    const longBaseDir = path.join(tmp, 'Administrator', 'dingtu-msix-jobs');
+    const shortAliasDir = path.join(tmp, 'ADMINI~1', 'dingtu-msix-jobs');
+    const job = writeMsixLaunchJob({ jobDir: longBaseDir, executable: exe, args: ['--proxy-server=http://127.0.0.1:17899'] });
+    const shortArgPath = path.join(shortAliasDir, path.basename(job.jobPath));
+    const mockRealpath = p => (String(p).includes('ADMINI~1') ? longBaseDir : String(p));
+    mockRealpath.native = mockRealpath;
+
+    const shortRes = runMsixLaunchHelperFromArgv(['electron.exe', `${MSIX_LAUNCH_JOB_ARG_PREFIX}${shortArgPath}`], {
+      allowedJobDir: longBaseDir,
+      realpathSync: mockRealpath,
+      spawn: () => ({ pid: 9012, unref() {}, on() {} }),
+    });
+    assert.equal(shortRes.handled, true);
+    assert.equal(shortRes.ok, true);
+    assert.equal(shortRes.pid, 9012);
+    assert.equal(existsSync(job.receiptPath), true);
+
+    // 3. Missing executable under production defaultSpawn fails with ENOENT (does not write ok: true)
+    const missingExeJob = writeMsixLaunchJob({
+      jobDir: longBaseDir,
+      executable: 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.9999_x64__2p2nqsd0c76g0\\app\\Codex.exe',
+    });
+    const missingRes = runMsixLaunchHelperFromArgv(['electron.exe', `${MSIX_LAUNCH_JOB_ARG_PREFIX}${missingExeJob.jobPath}`], {
+      allowedJobDir: longBaseDir,
+      spawn: defaultSpawn,
+      exists: p => path.basename(String(p)) === path.basename(missingExeJob.jobPath),
+    });
+    assert.equal(missingRes.handled, true);
+    assert.equal(missingRes.ok, false);
+    assert.equal(missingRes.errorCode, 'ENOENT');
+    assert.equal(JSON.parse(readFileSync(missingExeJob.receiptPath, 'utf8')).errorCode, 'ENOENT');
+
+    // 4. Spawn without valid positive PID reports MSIX_SPAWN_NO_PID instead of ok: true
+    const noPidJob = writeMsixLaunchJob({ jobDir: longBaseDir, executable: exe });
+    const noPidRes = runMsixLaunchHelperFromArgv(['electron.exe', `${MSIX_LAUNCH_JOB_ARG_PREFIX}${noPidJob.jobPath}`], {
+      allowedJobDir: longBaseDir,
+      spawn: () => ({ on() {}, unref() {} }),
+    });
+    assert.equal(noPidRes.handled, true);
+    assert.equal(noPidRes.ok, false);
+    assert.equal(noPidRes.errorCode, 'MSIX_SPAWN_NO_PID');
+    assert.equal(JSON.parse(readFileSync(noPidJob.receiptPath, 'utf8')).errorCode, 'MSIX_SPAWN_NO_PID');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
   }
 });

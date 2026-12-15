@@ -112,7 +112,9 @@ test('packaged preload executes in the restricted sandbox and exposes only immut
   assert.throws(()=>api.browser.open('https://evil.test','browser-1'));
   assert.throws(()=>api.browser.open('claude','../escape'));
   assert.doesNotThrow(() => api.browser.open('claude', 'main', { appShell: true, engine: 'chrome_app' }));
+  assert.doesNotThrow(() => api.browser.open('claude', 'main', { appShell: true, accountSlot: 'claude-2' }));
   assert.doesNotThrow(() => api.browser.open('claude', 'main', { engine: 'electron' }));
+  assert.throws(() => api.browser.open('claude', 'main', { accountSlot: '../bad' }));
   assert.throws(() => api.browser.open('claude', 'main', {}));
   assert.throws(() => api.browser.open('claude', 'main', { engine: 'safari' }));
   assert.throws(() => api.browser.open('claude', 'main', { appShell: true, evil: 1 }));

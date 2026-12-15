@@ -3,12 +3,17 @@ import { spawn as defaultSpawn } from 'node:child_process';
 import { createServer, createConnection } from 'node:net';
 import { setTimeout as wait } from 'node:timers/promises';
 import { writeFile, unlink } from 'node:fs/promises';
-import { LOCAL_PROXY } from './runtime-contract.mjs';
+import {
+  EXIT_POOL_LOCAL_PORT_START,
+  LOCAL_PROXY,
+  MAX_EXIT_POOL_SIZE,
+} from './runtime-contract.mjs';
 
 const fail = (code, message) => { const error = new Error(message); error.code = code; throw error; };
 
 const MAX_STDERR_CHARS = 4096;
 const MAX_STDERR_LINE_CHARS = 2048;
+const VALID_SLOT_TAG_RE = /^(?:noya-device|noya-exit-(?:[1-9]|1[0-6]))$/;
 
 function canonicalJson(value) {
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
@@ -18,17 +23,18 @@ function canonicalJson(value) {
 }
 
 /**
- * Computes an opaque SHA-256 fingerprint of the backend upstream (`outbounds[0]` +
+ * Computes an opaque SHA-256 fingerprint of the backend upstreams (`outbounds` +
  * bootstrap host IP pins). Never persists or exposes plaintext UUIDs or credentials.
  */
 export function computeUpstreamFingerprint(backendConfig) {
-  const outbound = Array.isArray(backendConfig?.outbounds) ? backendConfig.outbounds[0] : null;
-  if (!outbound || typeof outbound !== 'object') return null;
+  const outbounds = Array.isArray(backendConfig?.outbounds) ? backendConfig.outbounds : null;
+  if (!outbounds || outbounds.length === 0 || !outbounds[0] || typeof outbounds[0] !== 'object') return null;
   const bootstrapServer = Array.isArray(backendConfig?.dns?.servers)
     ? backendConfig.dns.servers.find(s => s && typeof s === 'object' && s.tag === 'noya-bootstrap-hosts')
     : null;
   const material = {
-    outbound,
+    outbound: outbounds[0],
+    ...(outbounds.length > 1 ? { outbounds } : {}),
     bootstrapHosts: bootstrapServer?.predefined ?? null,
     defaultInterface: typeof backendConfig?.route?.default_interface === 'string'
       ? backendConfig.route.default_interface
@@ -127,7 +133,30 @@ function validateTunnelConfig(config) {
   if (config.inbounds.some(item => item?.type === 'tun' || item?.type === 'redirect' || item?.type === 'tproxy')) {
     fail('PROXY_CONFIG_INVALID', '服务端配置包含未允许的系统入口。');
   }
-  if (!config.inbounds.every(item => item && typeof item === 'object' && item.listen === LOCAL_PROXY.host && item.listen_port === LOCAL_PROXY.port)) fail('PROXY_PORT_LOCKED', '服务端配置必须只监听 127.0.0.1:17899。');
+  if (config.inbounds.length === 1) {
+    const item = config.inbounds[0];
+    if (!item || typeof item !== 'object' || item.listen !== LOCAL_PROXY.host || item.listen_port !== LOCAL_PROXY.port) {
+      fail('PROXY_PORT_LOCKED', '服务端配置必须只监听 127.0.0.1:17899。');
+    }
+    return JSON.parse(serialized);
+  }
+  const primaryIn = config.inbounds[0];
+  if (!primaryIn || typeof primaryIn !== 'object' || primaryIn.listen !== LOCAL_PROXY.host || primaryIn.listen_port !== LOCAL_PROXY.port) {
+    fail('PROXY_PORT_LOCKED', '服务端配置必须保留 127.0.0.1:17899 主监听入站。');
+  }
+  const extraCount = config.inbounds.length - 1;
+  if (extraCount > MAX_EXIT_POOL_SIZE) {
+    fail('PROXY_PORT_LOCKED', '多出口本地监听端口超出允许上限。');
+  }
+  for (let i = 1; i <= extraCount; i += 1) {
+    const item = config.inbounds[i];
+    if (!item || typeof item !== 'object' || item.type !== 'mixed'
+        || item.tag !== `mixed-exit-${i}`
+        || item.listen !== LOCAL_PROXY.host
+        || item.listen_port !== EXIT_POOL_LOCAL_PORT_START + i - 1) {
+      fail('PROXY_PORT_LOCKED', '服务端多出口配置仅允许监听 127.0.0.1:17901..17916。');
+    }
+  }
   return JSON.parse(serialized);
 }
 
@@ -168,6 +197,7 @@ export function createLocalProxySupervisor({
   let configEpoch = 0;
   let configPending = false;
   let reloading = false;
+  let slotFailoverOverrides = new Map();
   const exitWaiters = new Set();
   const readyWaiters = new Set();
   const notifyExitWaiters = () => {
@@ -379,6 +409,29 @@ export function createLocalProxySupervisor({
     throw lastError;
   }
 
+  function sanitizeFailoverOverrides(overrides) {
+    const next = new Map();
+    if (!overrides) return next;
+    const entries = overrides instanceof Map
+      ? [...overrides.entries()]
+      : (typeof overrides === 'object' ? Object.entries(overrides) : []);
+    for (const [rawKey, rawTarget] of entries) {
+      const key = typeof rawKey === 'string' ? rawKey.trim() : '';
+      const target = typeof rawTarget === 'string' ? rawTarget.trim() : '';
+      if (!VALID_SLOT_TAG_RE.test(key) || !VALID_SLOT_TAG_RE.test(target) || key === target) continue;
+      next.set(key, target);
+    }
+    return next;
+  }
+
+  function setSlotFailoverOverrides(overrides) {
+    slotFailoverOverrides = sanitizeFailoverOverrides(overrides);
+    return Object.freeze({
+      count: slotFailoverOverrides.size,
+      overrides: Object.freeze(Object.fromEntries(slotFailoverOverrides.entries())),
+    });
+  }
+
   async function reloadConfig({ binary, config, configPath, expiresAt, listenTimeoutMs, forceRestart = false } = {}) {
     if (child && state === 'starting' && !configPending && !reloading) {
       fail('PROXY_START_PENDING', '本地代理正在初始化，稍后自动续期。');
@@ -552,6 +605,7 @@ export function createLocalProxySupervisor({
     start,
     startConfig,
     reloadConfig,
+    setSlotFailoverOverrides,
     stop,
     stopAndWait,
     status: snapshot,

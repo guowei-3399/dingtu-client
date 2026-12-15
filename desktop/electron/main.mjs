@@ -3,7 +3,12 @@ import net from 'node:net';
 import path from 'node:path';
 import { existsSync, openSync, writeFileSync, readFileSync, closeSync, unlinkSync, mkdirSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { buildPreloadArguments, resolvePortalUrl, resolveSingBoxBinary } from './runtime-contract.mjs';
+import {
+  buildPreloadArguments,
+  ensureVerifiedWindowsSingBoxRuntime,
+  resolvePortalUrl,
+  resolveSingBoxBinary,
+} from './runtime-contract.mjs';
 import { createControlClient, getServerAlignedNow, sanitizeRevokeDetails } from './control-client.mjs';
 import { loadProductionTrust } from './production-trust.mjs';
 import { createProductionTunnelClient } from './production-tunnel.mjs';
@@ -36,6 +41,7 @@ import { createAppLaunchPathStore } from './app-launch-paths.mjs';
 import { listWorkbenchAgentAdapters } from './builtin-agent-adapters.mjs';
 import { runMsixLaunchHelperFromArgv, getDefaultMsixJobDir } from './msix-launch-helper.mjs';
 import { buildFloatingQuotaSnapshot, createFloatingQuotaCardController } from './floating-quota-card.mjs';
+import { createExitPoolScheduler, createMultiExitFailoverCoordinator } from './exit-pool-scheduler.mjs';
 
 const msixHelperResult = runMsixLaunchHelperFromArgv(process.argv);
 if (msixHelperResult.handled) {
@@ -73,8 +79,13 @@ let hostNetworkTopology = null;
 let composerCapsule = null;
 let appLaunchPaths = null;
 let floatingQuotaCard = null;
+let exitPoolScheduler = null;
+let multiExitCoordinator = null;
 let autoRefreshWatchdogTimer = null;
 let authAudit;
+function stopExitRecoveryLoop() {
+  try { multiExitCoordinator?.stopRecoveryLoop?.(); } catch {}
+}
 
 const userDataDir = app.getPath('userData');
 const instanceLockPath = path.join(userDataDir, 'dingtu-instance.lock');
@@ -111,7 +122,7 @@ function publishActivationPort(port) {
 }
 async function startActivationServer() {
   await new Promise((resolve, reject) => {
-    activationServer = net.createServer(socket => { socket.on('data', () => focusMainWindow()); socket.end('ok'); });
+    activationServer = net.createServer(socket => { socket.on('error', () => {}); socket.on('data', () => focusMainWindow()); socket.end('ok'); });
     activationServer.once('error', reject);
     activationServer.listen(0, '127.0.0.1', () => { activationServer.removeListener('error', reject); publishActivationPort(activationServer.address().port); resolve(); });
   });
@@ -120,7 +131,7 @@ async function activateExistingInstance() {
   for (let attempt = 0; attempt < 12; attempt += 1) {
     const record = readInstanceRecord();
     if (record?.port > 0) {
-      const sent = await new Promise(resolve => { const socket = net.createConnection({ host: '127.0.0.1', port: record.port }, () => { socket.end('activate'); resolve(true); }); socket.once('error', () => resolve(false)); });
+      const sent = await new Promise(resolve => { const socket = net.createConnection({ host: '127.0.0.1', port: record.port }, () => { socket.end('activate'); resolve(true); }); socket.on('error', () => resolve(false)); });
       if (sent) return true;
     }
     await new Promise(resolve => setTimeout(resolve, 100));
@@ -183,6 +194,27 @@ async function createWindow() {
       try { await Promise.resolve(externalOAuthBrowser?.closeAll?.({ force: false })); } catch {}
     };
     const alignedNow = () => getServerAlignedNow();
+    const formatExitProxyLabel = route => {
+      if (!route || typeof route !== 'object') return null;
+      const cc = typeof route.countryCode === 'string' ? route.countryCode.trim().toUpperCase() : '';
+      const region = typeof route.regionLabel === 'string' ? route.regionLabel.trim() : '';
+      if (cc && region) {
+        const upperRegion = region.toUpperCase();
+        const nextCh = upperRegion.slice(cc.length, cc.length + 1);
+        if (upperRegion === cc || (upperRegion.startsWith(cc) && /^[\s\-·_:/|]/.test(nextCh))) return region;
+        return `${cc}-${region}`;
+      }
+      return region || cc || null;
+    };
+    multiExitCoordinator = createMultiExitFailoverCoordinator({
+      exitPoolScheduler: () => exitPoolScheduler,
+      localProxy: () => localProxy,
+      now: alignedNow,
+    });
+    const syncRelayFailoverOverrides = () => multiExitCoordinator.syncRelayFailoverOverrides();
+    const handleMultiExitDataPlaneError = info => multiExitCoordinator.handleDataPlaneError(info);
+    const startExitRecoveryLoop = () => multiExitCoordinator.startRecoveryLoop();
+    const stopExitRecoveryLoop = () => multiExitCoordinator.stopRecoveryLoop();
     environmentController = createEnvironmentModeController({
       initialMode: 'safe_tunnel',
       stopTunnel: () => (proxyController?.stopAndWait ? proxyController.stopAndWait() : proxyController?.stop?.()),
@@ -194,12 +226,19 @@ async function createWindow() {
       onStateChange: value => {
         try { proxyController?.notifyProxyStateChange?.(value); } catch {}
         try { telemetrySyncer?.notifyProxyStateChange?.(value); } catch {}
-        if (value.state !== 'running' && isTunnelEnvironmentMode(environmentController?.getMode())) {
-          void closeAllManagedBrowsers();
+        if (value.state === 'running') {
+          syncRelayFailoverOverrides();
+          startExitRecoveryLoop();
+        } else {
+          stopExitRecoveryLoop();
+          if (isTunnelEnvironmentMode(environmentController?.getMode())) {
+            void closeAllManagedBrowsers();
+          }
         }
       },
       onDataPlaneError: info => {
         try { proxyController?.notifyDataPlaneError?.(info); } catch {}
+        void handleMultiExitDataPlaneError(info);
       },
     });
     inAppAuthBrowser = createInAppAuthBrowser({
@@ -261,11 +300,45 @@ async function createWindow() {
     const runtimeDir = app.isPackaged
       ? path.join(process.resourcesPath, 'sing-box')
       : path.join(here, '..', 'runtime', 'sing-box');
-    const runtimeBinary = resolveSingBoxBinary({ runtimeDir, platform: process.platform, arch: process.arch });
+    const persistentRuntimeDir = path.join(userDataDir, 'runtime', 'sing-box');
+    const resolveEffectiveRuntimeBinary = () => {
+      if (process.platform === 'win32' && process.arch === 'x64' && app.isPackaged) {
+        try {
+          const ensured = ensureVerifiedWindowsSingBoxRuntime({
+            bundledRuntimeDir: runtimeDir,
+            persistentRuntimeDir,
+            platform: process.platform,
+            arch: process.arch,
+          });
+          if (ensured.binaryPath) return ensured.binaryPath;
+        } catch {}
+      }
+      return resolveSingBoxBinary({ runtimeDir, platform: process.platform, arch: process.arch });
+    };
+    const runtimeBinary = resolveEffectiveRuntimeBinary();
     const runtimeConfig = path.join(app.getPath('userData'), 'noya-sing-box-runtime.json');
+    const releaseTrust = loadProductionTrust(path.join(here, 'assets/production-trust.json'));
+    exitPoolScheduler = createExitPoolScheduler({
+      now: alignedNow,
+      onStateChange: () => {
+        syncRelayFailoverOverrides();
+        try { proxyController?.refreshHeartbeatCadence?.(); } catch {}
+        try {
+          if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
+            mainWindow.webContents.send('noya:accounts-updated', { appId: '', accountId: '' });
+          }
+        } catch {}
+      },
+      onAllExitsUnavailable: info => {
+        try {
+          void proxyController?.requestEmergencyFailover?.(info);
+        } catch {}
+      },
+    });
     proxyController = createProductionProxyController({
-      auth: authHost, proxy: localProxy, binary: runtimeBinary, configPath: runtimeConfig,
+      auth: authHost, proxy: localProxy, binary: runtimeBinary, resolveBinary: resolveEffectiveRuntimeBinary, configPath: runtimeConfig,
       serverNow: alignedNow,
+      hasDegradedExitProvider: () => Boolean(exitPoolScheduler?.hasDegradedOrFailoverExit?.()),
       hasBinary: candidate => Boolean(candidate) && existsSync(candidate),
       probeNetworkTopology: opts => hostNetworkTopology.probe(opts),
       extraProcessNamesProvider: () => {
@@ -290,6 +363,12 @@ async function createWindow() {
             });
           }
         } catch {}
+      },
+      onExitPoolUpdated: (pool, meta) => {
+        try { exitPoolScheduler?.updateExitPool?.(pool, meta); } catch {}
+        try { workbenchAccounts?.onExitPoolUpdated?.(); } catch {}
+        syncRelayFailoverOverrides();
+        try { proxyController?.refreshHeartbeatCadence?.(); } catch {}
       },
       onOriginResolved: info => {
         try {
@@ -335,6 +414,17 @@ async function createWindow() {
       isAuthenticated: () => authHost.snapshot().status === 'authenticated',
       isProxyReady: () => localProxy.status().state === 'running',
       environmentModeProvider: () => environmentController.getMode(),
+      exitRouteResolver: opts => {
+        const route = workbenchAccounts?.resolveAccountExitRoute?.({
+          appId: opts?.appId,
+          accountId: opts?.accountId || opts?.instanceId,
+          assignIfMissing: true,
+          strictDensity: false,
+        }) || null;
+        if (!route) return null;
+        const proxyLabel = formatExitProxyLabel(route);
+        return proxyLabel ? { ...route, proxyLabel } : route;
+      },
       relayResolver: relayId => relayDirectoryCache.resolveActiveRelay(relayId),
       scopeProvider: () => accountScopeStore.resolveScope(),
       onInstanceExit: info => {
@@ -354,6 +444,14 @@ async function createWindow() {
       profileRootDir: app.getPath('userData'),
       defaultEngineProvider: () => workbenchAccounts?.settingsGet?.()?.webContainerEngine || 'electron',
       environmentModeProvider: () => environmentController.getMode(),
+      exitRouteResolver: opts => workbenchAccounts?.resolveAccountExitRoute?.({
+        appId: opts?.appId,
+        accountId: opts?.alias || opts?.instanceId,
+        assignIfMissing: true,
+        strictDensity: false,
+      }) || null,
+      onTelemetryEvent: payload => { try { telemetrySyncer?.recordEvent?.(payload); } catch {} },
+      onLatencySample: sample => { try { telemetrySyncer?.recordLatencySample?.(sample); } catch {} },
       onAuthorizedSession: async payload => {
         if (!workbenchAccounts || typeof workbenchAccounts.upsertAuthorizedAccount !== 'function') return;
         const targetAppId = payload.appId === 'gemini' ? 'gemini-web' : payload.appId;
@@ -402,10 +500,12 @@ async function createWindow() {
       safeStorage,
       launcher,
       environmentModeProvider: () => environmentController.getMode(),
+      exitPoolScheduler,
       proxyUrlProvider: () => localProxy.status().state === 'running' ? 'http://127.0.0.1:17899' : null,
       webSessionProber: opts => isolatedBrowser.probeAccountSession(opts),
       openVerificationBrowser: opts => externalOAuthBrowser.openOAuthWindow(opts),
       verifyProfileRootDir,
+      onPurgeAccountContainer: opts => isolatedBrowser?.purgeSlot?.(opts),
       onAudit: authAudit.write,
     });
     const buildCodexCapsuleSnapshot = () => {
@@ -438,6 +538,7 @@ async function createWindow() {
         if (appId === 'codex-desktop') return Boolean(st?.codexComposerCapsule);
         return false;
       },
+      environmentModeProvider: () => environmentController.getMode(),
       codexQuotaProvider: buildCodexCapsuleSnapshot,
       onAudit: authAudit.write,
     });
@@ -483,6 +584,16 @@ async function createWindow() {
       openWebLoginWindow: opts => inAppAuthBrowser.openWebLoginWindow(opts),
       environmentModeProvider: () => environmentController.getMode(),
       proxyUrlProvider: () => localProxy.status().state === 'running' ? 'http://127.0.0.1:17899' : null,
+      exitRouteResolver: opts => workbenchAccounts?.resolveAccountExitRoute?.({
+        appId: opts?.appId,
+        accountId: opts?.accountId || opts?.alias,
+        allocationId: opts?.allocationId || null,
+        assignIfMissing: false,
+        strictDensity: 'auto',
+      }) || null,
+      recordExitTransport: (allocationId, result) => {
+        try { exitPoolScheduler?.recordTransportResult?.(allocationId, result); } catch {}
+      },
       resolveOAuthProfile: opts => workbenchAccounts?.resolveOAuthProfile?.(opts) || null,
       verifyProfileRootDir,
       onAccountAuthorized: payload => workbenchAccounts.upsertAuthorizedAccount(payload),
@@ -622,6 +733,7 @@ async function createWindow() {
       openExternalUrl: url => shell.openExternal(url),
       writeClipboardText: text => clipboard.writeText(String(text || '')),
       onAudit: authAudit.write,
+      onSyncUnhealthyPool: reason => proxyController?.triggerFastRenew?.(reason),
     });
     const mappedPlat = { win32: 'windows', darwin: 'macos', linux: 'linux' }[process.platform] || 'windows';
     appLaunchPaths?.scheduleBackgroundScan?.(
@@ -716,8 +828,9 @@ app.on('before-quit', event => {
     return;
   }
   const finishQuitCleanup = () => {
-    releaseInstanceFileLock();
-    if (autoRefreshWatchdogTimer) { clearInterval(autoRefreshWatchdogTimer); autoRefreshWatchdogTimer = null; }
+    try { releaseInstanceFileLock(); } catch {}
+    try { if (autoRefreshWatchdogTimer) { clearInterval(autoRefreshWatchdogTimer); autoRefreshWatchdogTimer = null; } } catch {}
+    stopExitRecoveryLoop();
     try { appLaunchPaths?.dispose?.(); } catch {}
     try { floatingQuotaCard?.dispose?.(); } catch {}
     try { telemetrySyncer?.dispose?.(); } catch {}
@@ -731,11 +844,17 @@ app.on('before-quit', event => {
     try { localProxy?.stop(); } catch {}
     try { unregisterDesktopIpc?.(); } catch {}
     try { authHost?.close?.(); } catch {}
+    multiExitCoordinator = null;
   };
-  const shouldAwaitShutdown = Boolean(
-    (proxyController?.shutdownAndReport && (authHost?.snapshot?.().status === 'authenticated' || localProxy?.isRunning?.()))
-    || localProxy?.isRunning?.(),
-  );
+  let shouldAwaitShutdown = false;
+  try {
+    shouldAwaitShutdown = Boolean(
+      (proxyController?.shutdownAndReport && (authHost?.snapshot?.().status === 'authenticated' || localProxy?.isRunning?.()))
+      || localProxy?.isRunning?.(),
+    );
+  } catch {
+    shouldAwaitShutdown = false;
+  }
   if (!shouldAwaitShutdown) {
     quitCleanupCompleted = true;
     finishQuitCleanup();
@@ -745,7 +864,8 @@ app.on('before-quit', event => {
   quitCleanupInProgress = true;
   // Stop background timers/browsers immediately and await bounded sing-box TUN stop + <=800ms stopped heartbeat
   // without revoking the persisted device login session.
-  if (autoRefreshWatchdogTimer) { clearInterval(autoRefreshWatchdogTimer); autoRefreshWatchdogTimer = null; }
+  try { if (autoRefreshWatchdogTimer) { clearInterval(autoRefreshWatchdogTimer); autoRefreshWatchdogTimer = null; } } catch {}
+  stopExitRecoveryLoop();
   try { appLaunchPaths?.dispose?.(); } catch {}
   try { floatingQuotaCard?.dispose?.(); } catch {}
   try { telemetrySyncer?.dispose?.(); } catch {}
@@ -755,21 +875,34 @@ app.on('before-quit', event => {
   try { inAppAuthBrowser?.closeAll?.(); } catch {}
   try { externalOAuthBrowser?.dispose?.(); } catch {}
   try { isolatedBrowser?.closeAll(); } catch {}
-  const shutdownWork = proxyController?.shutdownAndReport
-    ? Promise.resolve(proxyController.shutdownAndReport({ timeoutMs: 800, stopTimeoutMs: 1200 }))
-    : Promise.resolve();
+  const shutdownWork = (() => {
+    try {
+      return proxyController?.shutdownAndReport
+        ? Promise.resolve(proxyController.shutdownAndReport({ timeoutMs: 800, stopTimeoutMs: 1200 }))
+        : Promise.resolve();
+    } catch {
+      return Promise.resolve();
+    }
+  })();
   void shutdownWork
     .catch(() => {})
-    .then(() => (localProxy?.isRunning?.() && typeof localProxy.stopAndWait === 'function'
-      ? localProxy.stopAndWait(1200).catch(() => {})
-      : undefined))
+    .then(() => {
+      try {
+        return localProxy?.isRunning?.() && typeof localProxy.stopAndWait === 'function'
+          ? localProxy.stopAndWait(1200).catch(() => {})
+          : undefined;
+      } catch {
+        return undefined;
+      }
+    })
     .finally(() => {
       quitCleanupCompleted = true;
       quitCleanupInProgress = false;
-      releaseInstanceFileLock();
+      try { releaseInstanceFileLock(); } catch {}
       try { localProxy?.stop(); } catch {}
       try { unregisterDesktopIpc?.(); } catch {}
       try { authHost?.close?.(); } catch {}
+      multiExitCoordinator = null;
       app.quit();
     });
 });

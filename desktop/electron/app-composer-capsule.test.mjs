@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {
+  CODEX_COMPOSER_CAPSULE_GLOBAL_KEY,
   COMPOSER_CAPSULE_GLOBAL_KEY,
   allocateLoopbackPort,
   buildCodexComposerDisposeScript,
@@ -13,6 +14,7 @@ import {
   isAntigravityChatTarget,
   isCodexChatTarget,
   isLoopbackCdpWebSocketUrl,
+  resolveCodexCapsulePlacement,
 } from './app-composer-capsule.mjs';
 
 test('composer capsule defaults off with zero debugging args and allocates loopback-only port when enabled', async () => {
@@ -871,4 +873,185 @@ test('Antigravity capsule host throttles WS re-injection within 15s without Emul
   assert.equal(rafSeq, rafBefore, 'own capsule mutations must not schedule render');
 
   agRoot.dispose();
+});
+
+test('Codex composer capsule uses inline toolbar gap in wide/fullscreen layouts and degrades cleanly above outer shell in narrow windows with zero overlap', () => {
+  const overlaps = (a, b) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+
+  // 1. Wide / fullscreen pure geometry check
+  const wideShell = { left: 20, top: 680, right: 1080, bottom: 784, width: 1060, height: 104 };
+  const wideEditor = { left: 32, top: 690, right: 1068, bottom: 734, width: 1036, height: 44 };
+  const wideControls = [
+    { left: 32, top: 744, right: 60, bottom: 772, width: 28, height: 28 }, // +
+    { left: 820, top: 744, right: 940, bottom: 772, width: 120, height: 28 }, // GPT-5.2 Sol Light
+    { left: 948, top: 744, right: 976, bottom: 772, width: 28, height: 28 }, // mic
+    { left: 984, top: 744, right: 1016, bottom: 772, width: 32, height: 28 }, // blue send button
+  ];
+  const widePlaced = resolveCodexCapsulePlacement({
+    shellRect: wideShell,
+    toolbarControls: wideControls,
+    obstacles: [wideEditor],
+    capsuleWidth: 164,
+    capsuleHeight: 24,
+    viewportWidth: 1280,
+    viewportHeight: 800,
+  });
+  assert.equal(widePlaced.strategy, 'toolbar_inline');
+  assert.equal(widePlaced.left, 820 - 164 - 10);
+  assert.equal(widePlaced.top, 758 - 12);
+  const wideCapsuleBox = { left: widePlaced.left, top: widePlaced.top, right: widePlaced.left + 164, bottom: widePlaced.top + 24 };
+  for (const r of [...wideControls, wideEditor]) {
+    assert.equal(overlaps(wideCapsuleBox, r), false, `wide inline capsule must never overlap ${JSON.stringify(r)}`);
+  }
+
+  // 2. Narrow window fallback above outer shellRect
+  const narrowShell = { left: 16, top: 610, right: 344, bottom: 760, width: 328, height: 150 };
+  const narrowEditor = { left: 24, top: 618, right: 336, bottom: 700, width: 312, height: 82 };
+  const narrowControls = [
+    { left: 24, top: 716, right: 52, bottom: 744, width: 28, height: 28 },
+    { left: 170, top: 716, right: 270, bottom: 744, width: 100, height: 28 },
+    { left: 276, top: 716, right: 304, bottom: 744, width: 28, height: 28 },
+    { left: 310, top: 716, right: 336, bottom: 744, width: 26, height: 28 },
+  ];
+  const narrowPlaced = resolveCodexCapsulePlacement({
+    shellRect: narrowShell,
+    toolbarControls: narrowControls,
+    obstacles: [narrowEditor],
+    capsuleWidth: 164,
+    capsuleHeight: 24,
+    viewportWidth: 360,
+    viewportHeight: 780,
+  });
+  assert.equal(narrowPlaced.strategy, 'above_composer');
+  assert.equal(narrowPlaced.top, narrowShell.top - 24 - 6);
+  const narrowCapsuleBox = { left: narrowPlaced.left, top: narrowPlaced.top, right: narrowPlaced.left + 164, bottom: narrowPlaced.top + 24 };
+  for (const r of [...narrowControls, narrowEditor]) {
+    assert.equal(overlaps(narrowCapsuleBox, r), false, `narrow above_composer capsule must never overlap ${JSON.stringify(r)}`);
+  }
+
+  // 3. End-to-end injected DOM script locates outer shell (ignoring inner wrapper), places inline on wide screen, and repositions above on resize/fullscreenchange
+  let viewportW = 1280;
+  let viewportH = 800;
+  let shellRect = { left: 20, top: 670, right: 1080, bottom: 780, width: 1060, height: 110 };
+  let innerWrapRect = { left: 32, top: 678, right: 1068, bottom: 730, width: 1036, height: 52 };
+  let editorRect = { left: 36, top: 682, right: 1064, bottom: 726, width: 1028, height: 44 };
+  let ctlLeftRect = { left: 32, top: 740, right: 60, bottom: 768, width: 28, height: 28 };
+  let ctlModelRect = { left: 820, top: 740, right: 940, bottom: 768, width: 120, height: 28 };
+  let ctlMicRect = { left: 948, top: 740, right: 976, bottom: 768, width: 28, height: 28 };
+  let ctlSendRect = { left: 984, top: 740, right: 1016, bottom: 768, width: 32, height: 28 };
+
+  const makeDomNode = (tag, rectGetter, selectorMap = {}) => {
+    const attrs = new Map();
+    const node = {
+      tagName: tag.toUpperCase(),
+      hidden: false,
+      children: [],
+      parentElement: null,
+      textContent: '',
+      offsetWidth: 164,
+      offsetHeight: 24,
+      style: { left: '', top: '' },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      addEventListener() {},
+      contains(target) { return target === node || node.children.some(c => c.contains?.(target)); },
+      append(...items) { for (const x of items) { if (x && typeof x === 'object') { x.parentElement = node; node.children.push(x); } } },
+      replaceChildren(...items) { node.children = []; node.append(...items); },
+      remove() {},
+      getBoundingClientRect: () => rectGetter(),
+      querySelectorAll: sel => selectorMap[sel] || [],
+    };
+    return node;
+  };
+
+  const editorEl = makeDomNode('textarea', () => editorRect);
+  const innerWrapEl = makeDomNode('div', () => innerWrapRect);
+  innerWrapEl.append(editorEl);
+  const plusBtn = makeDomNode('button', () => ctlLeftRect);
+  const modelBtn = makeDomNode('button', () => ctlModelRect);
+  const micBtn = makeDomNode('button', () => ctlMicRect);
+  const sendBtn = makeDomNode('button', () => ctlSendRect);
+  const shellEl = makeDomNode('div', () => shellRect, {
+    'button, [role="button"], [role="combobox"]': [plusBtn, modelBtn, micBtn, sendBtn],
+    'textarea, [contenteditable="true"], [role="textbox"], input': [editorEl],
+  });
+  shellEl.append(innerWrapEl, plusBtn, modelBtn, micBtn, sendBtn);
+  const mainEl = makeDomNode('main', () => ({ left: 0, top: 0, right: viewportW, bottom: viewportH, width: viewportW, height: viewportH }));
+  mainEl.append(shellEl);
+  const bodyEl = makeDomNode('body', () => ({ left: 0, top: 0, right: viewportW, bottom: viewportH, width: viewportW, height: viewportH }));
+  bodyEl.append(mainEl);
+  const headEl = makeDomNode('head', () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }));
+
+  const winListeners = new Map();
+  const docListeners = new Map();
+  let nextRaf = 1;
+  const winObj = {
+    get innerWidth() { return viewportW; },
+    get innerHeight() { return viewportH; },
+    addEventListener(ev, fn) { winListeners.set(ev, fn); },
+    requestAnimationFrame(fn) { fn(); return nextRaf++; },
+    cancelAnimationFrame() {},
+  };
+  winObj.top = winObj;
+  winObj.window = winObj;
+
+  const sandbox = {
+    window: winObj,
+    document: {
+      head: headEl,
+      body: bodyEl,
+      documentElement: makeDomNode('html', () => ({ left: 0, top: 0, right: viewportW, bottom: viewportH, width: viewportW, height: viewportH })),
+      createElement: tag => makeDomNode(tag, () => ({
+        left: parseFloat(sandbox.__capNode?.style?.left || '0') || 0,
+        top: parseFloat(sandbox.__capNode?.style?.top || '0') || 0,
+        right: (parseFloat(sandbox.__capNode?.style?.left || '0') || 0) + 164,
+        bottom: (parseFloat(sandbox.__capNode?.style?.top || '0') || 0) + 24,
+        width: 164,
+        height: 24,
+      })),
+      addEventListener(ev, fn) { docListeners.set(ev, fn); },
+      querySelectorAll: sel => (sel.includes('textarea') ? [editorEl] : []),
+    },
+    AbortController,
+    ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
+    MutationObserver: class { observe() {} disconnect() {} },
+    Date,
+    setTimeout: fn => { fn(); return 1; },
+    clearTimeout() {},
+    requestAnimationFrame: winObj.requestAnimationFrame,
+    cancelAnimationFrame: winObj.cancelAnimationFrame,
+  };
+  const origCreate = sandbox.document.createElement;
+  sandbox.document.createElement = tag => {
+    const el = origCreate(tag);
+    if (tag === 'button') sandbox.__capNode = el;
+    return el;
+  };
+
+  assert.equal(
+    vm.runInNewContext(buildCodexComposerInjectionScript({ pct5h: 92, pctWeekly: 80 }), sandbox),
+    true,
+  );
+  const cxCapsule = bodyEl.children.find(n => n.getAttribute('data-dingtu-cx-capsule') !== null);
+  assert.ok(cxCapsule);
+  const wideCssLeft = parseFloat(cxCapsule.style.left);
+  const wideCssTop = parseFloat(cxCapsule.style.top);
+  assert.equal(wideCssLeft, 820 - 164 - 10);
+  assert.equal(wideCssTop, 754 - 12);
+
+  // Switch to narrow window -> fire fullscreenchange/resize -> must climb to shellEl and move above outer shell
+  viewportW = 360;
+  viewportH = 780;
+  shellRect = { left: 16, top: 610, right: 344, bottom: 760, width: 328, height: 150 };
+  innerWrapRect = { left: 24, top: 618, right: 336, bottom: 700, width: 312, height: 82 };
+  editorRect = { left: 28, top: 622, right: 332, bottom: 696, width: 304, height: 74 };
+  ctlLeftRect = { left: 24, top: 716, right: 52, bottom: 744, width: 28, height: 28 };
+  ctlModelRect = { left: 170, top: 716, right: 270, bottom: 744, width: 100, height: 28 };
+  ctlMicRect = { left: 276, top: 716, right: 304, bottom: 744, width: 28, height: 28 };
+  ctlSendRect = { left: 310, top: 716, right: 336, bottom: 744, width: 26, height: 28 };
+
+  docListeners.get('fullscreenchange')?.();
+  const narrowCssTop = parseFloat(cxCapsule.style.top);
+  assert.equal(narrowCssTop, 610 - 24 - 6);
+  winObj[CODEX_COMPOSER_CAPSULE_GLOBAL_KEY].dispose();
 });

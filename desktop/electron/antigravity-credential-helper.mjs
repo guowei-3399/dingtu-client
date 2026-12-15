@@ -938,6 +938,7 @@ export async function writeAntigravityCredential({
   appDataDir = null,
   execWindowsCred = defaultExecWindowsCredential,
   now = Date.now,
+  retryDelayMs = 200,
 } = {}) {
   let payloadJson = buildAntigravityCredentialJson({ accessToken, refreshToken, idToken, expiry, email });
   const byteLength = Buffer.byteLength(payloadJson, 'utf8');
@@ -955,7 +956,8 @@ export async function writeAntigravityCredential({
 
   const writtenTargets = [];
   if (isWindowsPlatform(platform)) {
-    const attemptWindowsWrite = async candidateJson => {
+    const boundedRetryDelayMs = Math.max(0, Math.min(2000, Number(retryDelayMs) || 0));
+    const attemptWindowsWriteOnce = async candidateJson => {
       const res = await execWindowsCred({
         operation: 'write',
         target: ANTIGRAVITY_WINDOWS_TARGET,
@@ -971,6 +973,24 @@ export async function writeAntigravityCredential({
         const credErr = fail('CREDENTIAL_WRITE_FAILED', '写入 Antigravity 系统凭据失败，请重试。');
         if (res?.details) credErr.details = res.details;
         throw credErr;
+      }
+    };
+    const attemptWindowsWrite = async candidateJson => {
+      try {
+        await attemptWindowsWriteOnce(candidateJson);
+      } catch (err) {
+        if (isCompactRetryableWinErr(err)) throw err;
+        if (boundedRetryDelayMs > 0) {
+          await new Promise(resolve => setTimeout(resolve, boundedRetryDelayMs));
+        }
+        try {
+          await attemptWindowsWriteOnce(candidateJson);
+        } catch (retryErr) {
+          if (isCompactRetryableWinErr(retryErr) || retryErr?.code === 'CREDENTIAL_WRITE_FAILED') throw retryErr;
+          const credErr = fail('CREDENTIAL_WRITE_FAILED', '写入 Antigravity 系统凭据失败，请重试。');
+          if (retryErr?.details) credErr.details = retryErr.details;
+          throw credErr;
+        }
       }
     };
 

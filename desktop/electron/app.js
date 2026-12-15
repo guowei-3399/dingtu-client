@@ -35,7 +35,26 @@ function savePinnedApps(list){
   state.pinnedApps=[...new Set(list.filter(x=>!DROPPED_APP_IDS.has(x)))].slice(0,26);
   try{localStorageHandle?.setItem(PINNED_STORAGE_KEY,JSON.stringify(state.pinnedApps));}catch{}
 }
-let state={page:'connection',platform:'windows',permissionGranted:false,selectedApp:'codex',scenario:'normal',status:'disconnected',hasConnectionAction:false,step:0,adopted:false,connectedAt:null,settings:{startup:false,autoConnect:true,notify:true},theme:'light',appCategory:'全部',appSearch:'',libraryExpanded:false,activeWorkspaceApp:null,workspaceTab:'accounts',accountViewMode:'cards',accountSearch:'',accountFilter:'all',accountTierFilter:'all',accountTagFilter:'all',accountGroupFilter:'all',accountSort:'quota',accountSortDir:'desc',selectedAccountIds:[],accountPage:1,accountPageSize:20,infoCalloutCollapsed:false,fingerprintCollapsed:false,privacyMask:false,platformDropdownOpen:false,expandedSwitchHistory:{},overviewSpareIndexByApp:{},usageRange:'30d',usageGranularity:'day',usageType:'all',usageModel:'all',usageWorkspace:'all',usageTrendMetric:'totalTokens',usageSearch:'',autoRefreshMinutes:0,ticketStatusFilter:'all',selectedTicketId:null,totpTab:'saved',totpSearch:'',totpInputDraft:'',totpNameDraft:'',totpSelectedIds:[],oauthFlow:null,addModalAppId:null,addModalTab:'oauth',pinnedApps:loadPinnedApps()};
+const ACCOUNT_PAGE_SIZE_KEY='dingtu.accountPageSize';
+const ALLOWED_ACCOUNT_PAGE_SIZES=[20,50,100,0];
+function loadAccountPageSize(){
+  try{
+    const raw=localStorageHandle?.getItem(ACCOUNT_PAGE_SIZE_KEY);
+    if(raw!==null&&raw!==undefined&&raw!==''){
+      const n=Number(raw);
+      if(Number.isInteger(n)&&ALLOWED_ACCOUNT_PAGE_SIZES.includes(n))return n;
+    }
+  }catch{}
+  return 50;
+}
+function saveAccountPageSize(size){
+  const n=Number(size);
+  const valid=Number.isInteger(n)&&ALLOWED_ACCOUNT_PAGE_SIZES.includes(n)?n:50;
+  state.accountPageSize=valid;
+  try{localStorageHandle?.setItem(ACCOUNT_PAGE_SIZE_KEY,String(valid));}catch{}
+  return valid;
+}
+let state={page:'connection',platform:'windows',permissionGranted:false,selectedApp:'codex',scenario:'normal',status:'disconnected',hasConnectionAction:false,step:0,adopted:false,connectedAt:null,settings:{startup:false,autoConnect:true,notify:true},theme:'light',appCategory:'全部',appSearch:'',libraryExpanded:false,activeWorkspaceApp:null,workspaceTab:'accounts',accountViewMode:'cards',accountSearch:'',accountFilter:'all',accountTierFilter:'all',accountTagFilter:'all',accountGroupFilter:'all',accountSort:'quota',accountSortDir:'desc',selectedAccountIds:[],accountPage:1,accountPageSize:loadAccountPageSize(),infoCalloutCollapsed:false,fingerprintCollapsed:false,privacyMask:false,platformDropdownOpen:false,expandedSwitchHistory:{},overviewSpareIndexByApp:{},usageRange:'30d',usageGranularity:'day',usageType:'all',usageModel:'all',usageWorkspace:'all',usageTrendMetric:'totalTokens',usageSearch:'',autoRefreshMinutes:0,ticketStatusFilter:'all',selectedTicketId:null,totpTab:'saved',totpSearch:'',totpInputDraft:'',totpNameDraft:'',totpSelectedIds:[],oauthFlow:null,addModalAppId:null,addModalTab:'oauth',pinnedApps:loadPinnedApps()};
 let connectionToken=0,toastTimer;
 if(!data.mainSite&&catalogApi?.previewApps)localTools.configureAppDirectory(catalogApi.previewApps());
 const preferenceStore=localTools.createPreferences(localStorageHandle);
@@ -143,14 +162,14 @@ async function copyDiagnostic(){const generation=authGeneration;const json=diagn
 function downloadDiagnostic(){const blob=new Blob([diagnosticJSON()],{type:'application/json;charset=utf-8'});const url=URL.createObjectURL(blob);const anchor=document.createElement('a');anchor.href=url;anchor.download='dingtu-assistant-diagnostic.json';document.body.append(anchor);anchor.click();anchor.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);notify('已生成本地诊断文件，未上传数据。')}
 
 const interactions=globalThis.DingtuInteractions||{};
-const DESKTOP_CLIENT_VERSION='0.2.6';
+const DESKTOP_CLIENT_VERSION='0.2.7';
 const DISMISSED_ANN_KEY='dingtu-dismissed-announcement-v1';
 const DISMISSED_UPD_KEY='dingtu-dismissed-update-v1';
 let desktopAuthBusy=false;
 const isMainSite=data.mainSite;const allowSettingsAuthPrompt=isMainSite&&(['','4174'].includes(location.port));
 const authState={phase:isMainSite?'loading':'preview',user:null,csrfToken:null,expiresAt:null,error:'',syncError:'',logoutBusy:false};
 const accountOverview={phase:'idle',data:null,error:'',entitlement:null,entitlementError:'',identityDirectory:null,identityDirectoryError:'',identityDirectoryLoading:false};
-const workbench={envMode:'safe_tunnel',webContainerEngine:'electron',switchingWebEngine:false,antigravityComposerCapsule:false,togglingComposerCapsule:false,codexComposerCapsule:false,togglingCodexCapsule:false,floatingQuotaCard:false,togglingFloatingCard:false,launchPaths:{},recycleItems:[],exitGeo:null,localConflictHint:null,dismissedConflictHintKey:'',hostConflict:null,dismissedHostConflictKey:'',switchingMode:false,launchingApp:null,switchingAndLaunching:null,agentProfiles:[],browserInstances:[],relays:[],relaysPhase:'idle',relaysError:'',accounts:[],activeByApp:{},detectedApps:{},groups:[],refreshingQuota:false,refreshingAccountKey:null,verifyingAccountKey:null,manualVerifyExpanded:{},manualVerifyInputs:{},importingApp:null,switchingAccount:null,useManagedAcceleration:true,usageByApp:{},usageLoading:false,wakeupTasks:[],wakeupHistory:[],telemetryStatus:null,telemetrySyncing:false,tickets:[],ticketsLoading:false,activeTicketDetail:null,totpSaved:[],totpHistory:[],totpLiveResult:null};
+const workbench={envMode:'safe_tunnel',webContainerEngine:'electron',switchingWebEngine:false,antigravityComposerCapsule:false,togglingComposerCapsule:false,codexComposerCapsule:false,togglingCodexCapsule:false,floatingQuotaCard:false,togglingFloatingCard:false,strictExitDensityCap:false,togglingExitDensityCap:false,exitPoolStatus:null,launchPaths:{},recycleItems:[],exitGeo:null,localConflictHint:null,dismissedConflictHintKey:'',hostConflict:null,dismissedHostConflictKey:'',switchingMode:false,launchingApp:null,switchingAndLaunching:null,agentProfiles:[],browserInstances:[],relays:[],relaysPhase:'idle',relaysError:'',accounts:[],activeByApp:{},nextSlotByApp:{},detectedApps:{},groups:[],refreshingQuota:false,refreshingAccountKey:null,verifyingAccountKey:null,manualVerifyExpanded:{},manualVerifyInputs:{},importingApp:null,switchingAccount:null,useManagedAcceleration:true,usageByApp:{},usageLoading:false,wakeupTasks:[],wakeupHistory:[],telemetryStatus:null,telemetrySyncing:false,tickets:[],ticketsLoading:false,activeTicketDetail:null,totpSaved:[],totpHistory:[],totpLiveResult:null};
 let pendingNotInstalledContext=null;
 let pendingMsixRetryContext=null;
 const inboxState={open:false,loading:false,items:[],unreadCount:0,unreadTicketCount:0,nextCursor:null,filterTab:'all',unreadOnly:false,error:'',loaded:false};
@@ -173,7 +192,7 @@ function resetInboxAndPrefs(){
   Object.assign(notificationPrefsState,{loading:false,savingKey:null,preferences:{emailTicketUpdates:true,emailSubscriptionNotices:true,emailQuotaWarnings:true,emailEnterpriseNotices:true},lockedCategories:['device_security','exit_ip','account_security','subscription_expired'],loaded:false,error:''});
   bindingChangeNotice=null;
 }
-function resetAccountOverview(){++accountBoundary;++overviewRequest;Object.assign(accountOverview,{phase:'idle',data:null,error:'',entitlement:null,entitlementError:'',identityDirectory:null,identityDirectoryError:'',identityDirectoryLoading:false});Object.assign(workbench,{exitGeo:null,launchingApp:null,switchingAndLaunching:null,agentProfiles:[],browserInstances:[],relays:[],relaysPhase:'idle',relaysError:'',accounts:[],activeByApp:{},groups:[],refreshingQuota:false,refreshingAccountKey:null,verifyingAccountKey:null,manualVerifyExpanded:{},manualVerifyInputs:{},importingApp:null,switchingAccount:null,usageByApp:{},usageLoading:false,wakeupTasks:[],wakeupHistory:[],telemetryStatus:null,telemetrySyncing:false,tickets:[],ticketsLoading:false,activeTicketDetail:null});resetInboxAndPrefs();credentialPool.bindScope(null);credentialPoolAvailable=false;}
+function resetAccountOverview(){++accountBoundary;++overviewRequest;Object.assign(accountOverview,{phase:'idle',data:null,error:'',entitlement:null,entitlementError:'',identityDirectory:null,identityDirectoryError:'',identityDirectoryLoading:false});Object.assign(workbench,{exitGeo:null,exitPoolStatus:null,launchingApp:null,switchingAndLaunching:null,agentProfiles:[],browserInstances:[],relays:[],relaysPhase:'idle',relaysError:'',accounts:[],activeByApp:{},nextSlotByApp:{},groups:[],refreshingQuota:false,refreshingAccountKey:null,verifyingAccountKey:null,manualVerifyExpanded:{},manualVerifyInputs:{},importingApp:null,switchingAccount:null,usageByApp:{},usageLoading:false,wakeupTasks:[],wakeupHistory:[],telemetryStatus:null,telemetrySyncing:false,tickets:[],ticketsLoading:false,activeTicketDetail:null});resetInboxAndPrefs();credentialPool.bindScope(null);credentialPoolAvailable=false;}
 let pendingSubscriptionPrompt=null;
 const sessionShownSubPrompts=new Set();
 let subscriptionGuidanceContext={mode:null,classified:null,busy:false};
@@ -1857,6 +1876,119 @@ function renderWakeupTab(app){
   </section>`;
 }
 
+function getEffectiveAccountPageSize(totalCount=0){
+  if(state.accountPageSize===0)return Math.max(1,totalCount);
+  const parsed=Number(state.accountPageSize);
+  return Number.isInteger(parsed)&&parsed>0?parsed:50;
+}
+
+function accountHealthTier(acct){
+  const st=String(acct?.status||'').trim().toLowerCase();
+  if(st==='banned'||st==='invalid'||st==='disabled'||st==='expired')return 3;
+  if(st==='verification_required')return 2;
+  const vals=(acct?.quotas||[]).map(q=>q?.remainingPct).filter(Number.isFinite);
+  if(!vals.length)return 0;
+  if(Math.max(...vals)<=0)return 3;
+  if(Math.min(...vals)<=0)return 1;
+  return 0;
+}
+function accountPlanWeight(acct){
+  const raw=String(acct?.plan||'').trim().toUpperCase();
+  if(raw.includes('ULTRA'))return 4;
+  if(raw.includes('ENTERPRISE')||raw.includes('TEAM')||raw.includes('MAX'))return 3;
+  const info=normalizeTierInfo(raw);
+  if(info.cls==='tier-pro'||info.cls==='tier-plus')return 2;
+  return 1;
+}
+function accountQuotaStats(acct){
+  const vals=(acct?.quotas||[]).map(q=>q?.remainingPct).filter(Number.isFinite);
+  if(!vals.length)return {avg:-1,max:-1};
+  const avg=Math.round((vals.reduce((sum,v)=>sum+v,0)/vals.length)*100)/100;
+  return {avg,max:Math.max(...vals)};
+}
+function formatExitLocationTag(countryCode,regionLabel){
+  const cc=String(countryCode||'').trim();
+  const reg=String(regionLabel||'').trim();
+  if(!cc&&!reg)return '';
+  if(!reg)return cc;
+  if(!cc)return reg;
+  const upperCc=cc.toUpperCase();
+  const upperReg=reg.toUpperCase();
+  if(upperReg===upperCc)return reg;
+  const nextCh=upperReg.slice(upperCc.length,upperCc.length+1);
+  if(upperReg.startsWith(upperCc)&&/^[\s\-·_:/|]/.test(nextCh))return reg;
+  return `${cc}-${reg}`;
+}
+function getFilteredSortedAccounts(appId){
+  const accounts=accountsForApp(appId);
+  const kw=(state.accountSearch||'').trim().toLowerCase();
+  return accounts.filter(item=>{
+    if(state.accountFilter==='active'&&!item.isActive)return false;
+    if(state.accountFilter==='low'&&!(item.quotas||[]).some(q=>Number.isFinite(q.remainingPct)&&q.remainingPct<50))return false;
+    if(state.accountGroupFilter!=='all'&&!(Array.isArray(item.groups||item.groupIds)&&(item.groups||item.groupIds).includes(state.accountGroupFilter)))return false;
+    if(state.accountTierFilter!=='all'&&normalizeTierInfo(item.plan).label!==state.accountTierFilter)return false;
+    if(state.accountTagFilter!=='all'&&!(Array.isArray(item.tags)&&item.tags.includes(state.accountTagFilter)))return false;
+    if(kw&&!`${item.label} ${item.email||''} ${item.id} ${item.plan||''} ${(item.tags||[]).join(' ')} ${item.note||''}`.toLowerCase().includes(kw))return false;
+    return true;
+  }).sort((a,b)=>{
+    if(state.accountSort==='quota'){
+      if(a.isActive!==b.isActive)return a.isActive?-1:1;
+      const tierDiff=accountHealthTier(a)-accountHealthTier(b);
+      if(tierDiff!==0)return tierDiff;
+      const qa=accountQuotaStats(a);
+      const qb=accountQuotaStats(b);
+      const cmp=(accountPlanWeight(a)-accountPlanWeight(b))
+        ||(qa.avg-qb.avg)
+        ||(qa.max-qb.max);
+      const ordered=state.accountSortDir==='asc'?cmp:-cmp;
+      if(ordered!==0)return ordered;
+      const recencyDiff=(Date.parse(b.updatedAt||b.createdAt||0)||0)-(Date.parse(a.updatedAt||a.createdAt||0)||0);
+      if(recencyDiff!==0)return recencyDiff;
+      return String(a.id||'').localeCompare(String(b.id||''));
+    }
+    let cmp=0;
+    if(state.accountSort==='email'){
+      cmp=String(a.email||a.label||a.id).localeCompare(String(b.email||b.label||b.id));
+    }else if(state.accountSort==='switched'){
+      cmp=(Date.parse(a.lastSwitchedAt||a.updatedAt||0)||0)-(Date.parse(b.lastSwitchedAt||b.updatedAt||0)||0);
+    }
+    const ordered=state.accountSortDir==='asc'?cmp:-cmp;
+    if(ordered!==0)return ordered;
+    return String(a.id||'').localeCompare(String(b.id||''));
+  });
+}
+
+function locateAccountInList(accountId,appId=null){
+  state.accountSearch='';
+  state.accountFilter='all';
+  state.accountGroupFilter='all';
+  state.accountTierFilter='all';
+  state.accountTagFilter='all';
+  const targetAppId=appId||state.activeWorkspaceApp||state.selectedApp;
+  if(targetAppId&&state.activeWorkspaceApp===targetAppId&&state.workspaceTab!=='accounts'){
+    state.workspaceTab='accounts';
+  }
+  const list=targetAppId?getFilteredSortedAccounts(targetAppId):[];
+  const idx=accountId?list.findIndex(item=>item.id===accountId):-1;
+  if(idx>=0&&state.accountPageSize!==0){
+    const pageSize=getEffectiveAccountPageSize(list.length);
+    state.accountPage=Math.floor(idx/pageSize)+1;
+  }else{
+    state.accountPage=1;
+  }
+  render();
+  if(accountId&&typeof document!=='undefined'){
+    const safeEscaped=typeof CSS!=='undefined'&&typeof CSS.escape==='function'
+      ? CSS.escape(String(accountId))
+      : String(accountId).replace(/["\\]/g,'\\$&');
+    const targetEl=document.querySelector(`[data-account-card="${safeEscaped}"],[data-account-select="${safeEscaped}"]`)
+      ||document.querySelector('.account-grid,.account-table-wrap,.cockpit-toolbar-card');
+    if(targetEl&&typeof targetEl.scrollIntoView==='function'){
+      targetEl.scrollIntoView({block:'nearest',behavior:'instant'});
+    }
+  }
+}
+
 function appWorkspacePage(app){
   const canOperate=globalThis.NoyaDesktop?Boolean(authState.user)&&isSafeEnvReady():!isMainSite&&(workbench.envMode==='own_network'||isConnected());
   const meta=appInstallMeta(app);
@@ -1873,36 +2005,13 @@ function appWorkspacePage(app){
   const distinctTiers=[...new Set(accounts.map(a=>normalizeTierInfo(a.plan).label).filter(Boolean))];
   const distinctTags=[...new Set(accounts.flatMap(a=>Array.isArray(a.tags)?a.tags:[]))].slice(0,8);
 
-  const kw=(state.accountSearch||'').trim().toLowerCase();
-  const minQuotaPct=acct=>{
-    const vals=(acct.quotas||[]).map(q=>q.remainingPct).filter(Number.isFinite);
-    return vals.length?Math.max(...vals):-1;
-  };
-  const filteredAccounts=accounts.filter(item=>{
-    if(state.accountFilter==='active'&&!item.isActive)return false;
-    if(state.accountFilter==='low'&&!(item.quotas||[]).some(q=>Number.isFinite(q.remainingPct)&&q.remainingPct<50))return false;
-    if(state.accountGroupFilter!=='all'&&!(Array.isArray(item.groups||item.groupIds)&&(item.groups||item.groupIds).includes(state.accountGroupFilter)))return false;
-    if(state.accountTierFilter!=='all'&&normalizeTierInfo(item.plan).label!==state.accountTierFilter)return false;
-    if(state.accountTagFilter!=='all'&&!(Array.isArray(item.tags)&&item.tags.includes(state.accountTagFilter)))return false;
-    if(kw&&!`${item.label} ${item.email||''} ${item.id} ${item.plan||''} ${(item.tags||[]).join(' ')} ${item.note||''}`.toLowerCase().includes(kw))return false;
-    return true;
-  }).sort((a,b)=>{
-    if(a.isActive!==b.isActive&&state.accountSort==='quota')return a.isActive?-1:1;
-    let cmp=0;
-    if(state.accountSort==='email'){
-      cmp=String(a.email||a.label||a.id).localeCompare(String(b.email||b.label||b.id));
-    }else if(state.accountSort==='switched'){
-      cmp=(Date.parse(a.lastSwitchedAt||a.updatedAt||0)||0)-(Date.parse(b.lastSwitchedAt||b.updatedAt||0)||0);
-    }else{
-      cmp=minQuotaPct(a)-minQuotaPct(b);
-    }
-    return state.accountSortDir==='asc'?cmp:-cmp;
-  });
-
-  const totalPages=Math.max(1,Math.ceil(filteredAccounts.length/(state.accountPageSize||20)));
+  const filteredAccounts=getFilteredSortedAccounts(app.id);
+  const effectivePageSize=getEffectiveAccountPageSize(filteredAccounts.length);
+  const totalPages=Math.max(1,Math.ceil(filteredAccounts.length/effectivePageSize));
   if(state.accountPage>totalPages)state.accountPage=totalPages;
-  const pageStart=(state.accountPage-1)*(state.accountPageSize||20);
-  const pagedAccounts=filteredAccounts.slice(pageStart,pageStart+(state.accountPageSize||20));
+  if(state.accountPage<1)state.accountPage=1;
+  const pageStart=state.accountPageSize===0?0:(state.accountPage-1)*effectivePageSize;
+  const pagedAccounts=filteredAccounts.slice(pageStart,pageStart+effectivePageSize);
   const validSelectedIds=getValidSelectedAccountIds(app.id);
   const selectedIdsSet=new Set(validSelectedIds);
   const allPagedSelected=pagedAccounts.length>0&&pagedAccounts.every(a=>selectedIdsSet.has(a.id));
@@ -1929,12 +2038,56 @@ function appWorkspacePage(app){
     const detected=workbench.detectedApps[app.id];
     tabBody=`<section class="settings-section" aria-label="账户与安装检测"><div class="members-heading">${groupHeading('账户与客户端状态检测','shield-check','blue')}<span class="badge ${meta.tone}">${escapeHTML(meta.label)}</span></div><dl class="overview-grid"><div><dt>安装 / 容器探测</dt><dd>${escapeHTML(meta.label)}<small>${escapeHTML(detected?.path||(hasContainer?'内置 Chromium 隔离容器':'标准系统安装目录'))}</small></dd></div><div><dt>凭据同步源</dt><dd>${escapeHTML(appCredentialSourceDesc(app.id))}</dd></div><div><dt>已托管账号数</dt><dd>${accounts.length} 个<small>${active?`当前活跃：${escapeHTML(accountDisplayName(active))}`:'尚未绑定活跃账号'}</small></dd></div><div><dt>配额同步状态</dt><dd>${active?.quotaState==='synced'?'已同步实时配额':active?.quotaState==='refresh_failed'?(active.lastError||'配额查询失败'):active?.quotaState==='proxy_required'?'需连接安全通道后查询':'待查询或容器就绪'}</dd></div></dl><div class="application-links" style="margin-top:14px;"><button type="button" class="button secondary" data-action="refresh-workbench">${svg('refresh')}重新检测本机客户端</button><button type="button" class="button secondary" data-action="import-local-account" data-app-id="${escapeHTML(app.id)}">扫描导入本机账号</button><button type="button" class="button gradient-cta${workbench.refreshingQuota?' is-spinning':''}" data-action="refresh-app-quotas" data-app-id="${escapeHTML(app.id)}" ${workbench.refreshingQuota?'disabled':''}>${svg('refresh')}立即核验配额</button></div></section>`;
   }else{
+    const multiExitStatus=workbench.exitPoolStatus;
+    const isMultiExit=multiExitStatus?.mode==='multi_exit'&&Array.isArray(multiExitStatus.exits)&&multiExitStatus.exits.length>=2;
+    const primaryExits=isMultiExit
+      ? multiExitStatus.exits.filter(ex=>ex.role==='primary').sort((a,b)=>(a.priority-b.priority)||(a.localPort-b.localPort))
+      : [];
+    const hasMultiPrimary=isMultiExit&&primaryExits.length>=2;
+    const primaryIndexMap=new Map(primaryExits.map((ex,idx)=>[ex.allocationId,idx+1]));
+    const standbyBannerHtml=isMultiExit&&multiExitStatus.standbyActive
+      ? `<div class="exit-standby-banner" role="status">${svg('shield')}<span>主出口异常或维护期间已由健康备选出口（standby）自动兜底，10 分钟防抖且连续 2 次探活成功后平滑切回。</span></div>`
+      : '';
+    const renderAccountExitBindingHtml=(acct,{withSelector=true}={})=>{
+      const b=acct?.exitBinding;
+      if(!isMultiExit&&b?.mode!=='multi_exit')return '';
+      if(!b?.failoverActive&&!hasMultiPrimary)return '';
+      const threshold=Number(b?.densityThreshold||multiExitStatus?.densityThreshold||3);
+      let badgeHtml='';
+      if(b?.failoverActive){
+        const failoverLoc=formatExitLocationTag(b.countryCode,b.regionLabel);
+        if(!b.activeAllocationId){
+          badgeHtml=`<span class="exit-binding-pill is-danger" title="${escapeHTML(b.unavailableError||'主出口不可用')}">主出口不可用</span>`;
+        }else if(b.failoverRole==='primary'){
+          const pIdx=primaryIndexMap.get(b.activeAllocationId)||1;
+          badgeHtml=`<span class="exit-binding-pill is-standby" title="${escapeHTML(b.egressIpMasked||'应急切换')}">应急切换 · ${failoverLoc?`${escapeHTML(failoverLoc)} `:''}主#${pIdx}</span>`;
+        }else{
+          badgeHtml=`<span class="exit-binding-pill is-standby" title="${escapeHTML(b.egressIpMasked||'备选兜底')}">备选接管${failoverLoc?` · ${escapeHTML(failoverLoc)}`:''}</span>`;
+        }
+      }else{
+        const targetId=b?.activeAllocationId||b?.boundAllocationId||acct?.boundAllocationId||'';
+        const pIdx=primaryIndexMap.get(targetId)||1;
+        const tagText=formatExitLocationTag(b?.countryCode||'',b?.regionLabel||'')||'主出口';
+        const cnt=Number(b?.familyCount||1);
+        const warn=Boolean(b?.densityWarning||cnt>=threshold);
+        badgeHtml=`<span class="exit-binding-pill${warn?' is-density-warn':''}" title="${escapeHTML(b?.egressIpMasked||'')}">${escapeHTML(tagText)} 主#${pIdx} · ${cnt}/${threshold}${warn?' 拥挤':''}</span>`;
+      }
+      if(!withSelector||!hasMultiPrimary)return badgeHtml;
+      const curBound=acct?.boundAllocationId||b?.boundAllocationId||'';
+      const selectHtml=`<select class="exit-binding-select" data-action="change-exit-binding" data-app-id="${escapeHTML(app.id)}" data-account-id="${escapeHTML(acct.id)}" aria-label="绑定主出口"><option value=""${!curBound?' selected':''}>自动均衡主出口</option>${primaryExits.map(ex=>{
+        const idx=primaryIndexMap.get(ex.allocationId)||1;
+        const locLbl=formatExitLocationTag(ex.countryCode,ex.regionLabel);
+        const lbl=`${locLbl?locLbl+' ':''}主#${idx}${ex.health!=='healthy'?' ('+ex.health+')':''}`;
+        return `<option value="${escapeHTML(ex.allocationId)}"${curBound===ex.allocationId?' selected':''}>${escapeHTML(lbl)}</option>`;
+      }).join('')}</select>`;
+      return `<div class="exit-binding-row">${badgeHtml}${selectHtml}</div>`;
+    };
     const cardsHtml=pagedAccounts.length
       ?(state.accountViewMode==='list'
         ?`<div class="account-table-wrap"><table class="account-table"><thead><tr><th style="width:32px;"></th><th>账号标识</th><th>等级 / 标签</th><th>额度状态</th><th>最近操作</th><th>操作</th></tr></thead><tbody>${pagedAccounts.map(acct=>{
           const display=accountDisplayName(acct);
           const timeText=formatShortTime(acct.lastSwitchedAt||acct.lastCheckedAt||acct.updatedAt);
-          return `<tr><td><input type="checkbox" data-account-select="${escapeHTML(acct.id)}" ${selectedIdsSet.has(acct.id)?'checked':''} aria-label="选择 ${escapeHTML(display)}"></td><td><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;"><strong>${escapeHTML(display)}</strong>${acct.isActive?'<span class="badge-current">当前</span>':''}${accountStatusBadgeHtml(acct)}</div><div style="font-size:11px;color:var(--muted);">槽位 ${escapeHTML(acct.id)}${acct.note?` · ${escapeHTML(acct.note)}`:''}</div></td><td><div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">${tierBadgeHtml(acct.plan)}${(acct.tags||[]).map(t=>`<span class="account-tag-pill">${escapeHTML(t)}</span>`).join('')}</div></td><td style="min-width:210px;">${renderQuotaBars(acct,2,app.id)}</td><td style="font-size:11.5px;color:var(--muted);">${escapeHTML(timeText||'—')}</td><td><div style="display:flex;gap:6px;flex-wrap:wrap;">${acct.isActive?`<button type="button" class="button primary compact ${canOperate?'':'is-disabled'} ${workbench.launchingApp===app.id?'is-loading':''}" data-action="${app.id==='antigravity'?'open-ag-launch-dialog':'launch-workspace-app'}" data-app-id="${escapeHTML(app.id)}" data-account-id="${escapeHTML(acct.id)}" ${canOperate?'':'aria-disabled="true"'}>${workbench.launchingApp===app.id?'启动中…':'启动'}</button>`:`<button type="button" class="button primary compact ${canOperate?'':'is-disabled'} ${workbench.switchingAndLaunching===`${app.id}:${acct.id}`?'is-loading':''}" data-action="${app.id==='antigravity'?'open-ag-launch-dialog':'switch-and-launch-account'}" data-app-id="${escapeHTML(app.id)}" data-account-id="${escapeHTML(acct.id)}" ${canOperate?'':'aria-disabled="true"'}>${workbench.switchingAndLaunching===`${app.id}:${acct.id}`?'切换启动中…':'切换并启动'}</button><button type="button" class="button secondary compact" data-action="switch-app-account" data-app-id="${escapeHTML(app.id)}" data-account-id="${escapeHTML(acct.id)}">切号</button>`}<button type="button" class="text-button" data-action="open-account-meta" data-app-id="${escapeHTML(app.id)}" data-account-id="${escapeHTML(acct.id)}">备注</button><button type="button" class="text-button" data-action="remove-app-account" data-app-id="${escapeHTML(app.id)}" data-account-id="${escapeHTML(acct.id)}">移除</button></div></td></tr>`;
+          return `<tr><td><input type="checkbox" data-account-select="${escapeHTML(acct.id)}" ${selectedIdsSet.has(acct.id)?'checked':''} aria-label="选择 ${escapeHTML(display)}"></td><td><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;"><strong>${escapeHTML(display)}</strong>${acct.isActive?'<span class="badge-current">当前</span>':''}${accountStatusBadgeHtml(acct)}</div><div style="font-size:11px;color:var(--muted);">槽位 ${escapeHTML(acct.id)}${acct.note?` · ${escapeHTML(acct.note)}`:''}</div>${renderAccountExitBindingHtml(acct)}</td><td><div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">${tierBadgeHtml(acct.plan)}${(acct.tags||[]).map(t=>`<span class="account-tag-pill">${escapeHTML(t)}</span>`).join('')}</div></td><td style="min-width:210px;">${renderQuotaBars(acct,2,app.id)}</td><td style="font-size:11.5px;color:var(--muted);">${escapeHTML(timeText||'—')}</td><td><div style="display:flex;gap:6px;flex-wrap:wrap;">${acct.isActive?`<button type="button" class="button primary compact ${canOperate?'':'is-disabled'} ${workbench.launchingApp===app.id?'is-loading':''}" data-action="${app.id==='antigravity'?'open-ag-launch-dialog':'launch-workspace-app'}" data-app-id="${escapeHTML(app.id)}" data-account-id="${escapeHTML(acct.id)}" ${canOperate?'':'aria-disabled="true"'}>${workbench.launchingApp===app.id?'启动中…':'启动'}</button>`:`<button type="button" class="button primary compact ${canOperate?'':'is-disabled'} ${workbench.switchingAndLaunching===`${app.id}:${acct.id}`?'is-loading':''}" data-action="${app.id==='antigravity'?'open-ag-launch-dialog':'switch-and-launch-account'}" data-app-id="${escapeHTML(app.id)}" data-account-id="${escapeHTML(acct.id)}" ${canOperate?'':'aria-disabled="true"'}>${workbench.switchingAndLaunching===`${app.id}:${acct.id}`?'切换启动中…':'切换并启动'}</button><button type="button" class="button secondary compact" data-action="switch-app-account" data-app-id="${escapeHTML(app.id)}" data-account-id="${escapeHTML(acct.id)}">切号</button>`}<button type="button" class="text-button" data-action="open-account-meta" data-app-id="${escapeHTML(app.id)}" data-account-id="${escapeHTML(acct.id)}">备注</button><button type="button" class="text-button" data-action="remove-app-account" data-app-id="${escapeHTML(app.id)}" data-account-id="${escapeHTML(acct.id)}">移除</button></div></td></tr>`;
         }).join('')}</tbody></table></div>`
         :`<div class="account-grid">${pagedAccounts.map(acct=>{
           const display=accountDisplayName(acct);
@@ -1955,6 +2108,7 @@ function appWorkspacePage(app){
               <button type="button" class="note-chip-btn" data-action="open-account-meta" data-app-id="${escapeHTML(app.id)}" data-account-id="${escapeHTML(acct.id)}">${svg('note')}${acct.note?escapeHTML(acct.note.slice(0,22)):'加备注'}</button>
               ${groupPillsHtml}${tagsHtml}${accountStatusBadgeHtml(acct)?`<span class="note-row-status-right">${accountStatusBadgeHtml(acct)}</span>`:''}
             </div>
+            ${renderAccountExitBindingHtml(acct)}
             <div class="account-quota-panel">
               ${renderQuotaMiniGrid(acct,app.id)}
               ${(app.id==='antigravity'||app.id==='gemini-cli')&&acct.status!=='verification_required'&&workbench.manualVerifyExpanded?.[acctKey]?renderManualVerifyBoxHtml(app.id,acct):''}
@@ -1984,9 +2138,10 @@ function appWorkspacePage(app){
       ${distinctTags.map(tag=>`<button type="button" class="group-pill ${state.accountTagFilter===tag?'active':''}" data-tag-filter="${escapeHTML(tag)}">#${escapeHTML(tag)}</button>`).join('')}
     </div>`;
 
-    const paginationFooter=`<div class="cockpit-pagination-footer"><span>显示 ${filteredAccounts.length?`${pageStart+1}-${Math.min(pageStart+pagedAccounts.length,filteredAccounts.length)} 条，共 ${filteredAccounts.length} 条`:'0 条'}</span><div class="cockpit-pagination-controls"><span class="badge neutral">${state.accountPageSize} 条/页</span><button type="button" class="button secondary compact" data-account-page="prev" ${state.accountPage<=1?'disabled':''}>上一页</button><span>第 ${state.accountPage} / ${totalPages} 页</span><button type="button" class="button secondary compact" data-account-page="next" ${state.accountPage>=totalPages?'disabled':''}>下一页</button></div></div>`;
+    const paginationFooter=`<div class="cockpit-pagination-footer"><span>显示 ${filteredAccounts.length?`${pageStart+1}-${Math.min(pageStart+pagedAccounts.length,filteredAccounts.length)} 条，共 ${filteredAccounts.length} 条`:'0 条'}</span><div class="cockpit-pagination-controls"><select id="account-page-size-select" class="cockpit-toolbar-select" aria-label="每页显示数量"><option value="20"${state.accountPageSize===20?' selected':''}>20 条/页</option><option value="50"${state.accountPageSize===50?' selected':''}>50 条/页</option><option value="100"${state.accountPageSize===100?' selected':''}>100 条/页</option><option value="0"${state.accountPageSize===0?' selected':''}>全部</option></select><button type="button" class="button secondary compact" data-account-page="prev" ${state.accountPage<=1?'disabled':''}>上一页</button><span>第 ${state.accountPage} / ${totalPages} 页</span><button type="button" class="button secondary compact" data-account-page="next" ${state.accountPage>=totalPages?'disabled':''}>下一页</button></div></div>`;
 
     tabBody=`${renderLocalTokenBar(app)}
+    ${standbyBannerHtml}
     <div class="tier-notice-bar"><span>${svg('shield')}支持本机多账号独立分区与一键「切换并启动」；${isEnterpriseUser()?'企业版支持多终端并发连接服务端。':'个人版仅限制同时 1 台终端在线连接服务端，本机应用与容器多开不受限制。'}</span></div>
     <div class="cockpit-toolbar-card">
       <div class="cockpit-toolbar-left">
@@ -2036,7 +2191,7 @@ function appWorkspacePage(app){
       </div>
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
         ${quietChannelStatusPill()}
-        <span class="cockpit-version-pill">桌面版 v0.2.6</span>
+        <span class="cockpit-version-pill">桌面版 v0.2.7</span>
         <button type="button" class="plaza-pin-btn ${isPinned?'pinned':''}" data-toggle-pin="${escapeHTML(app.id)}">${isPinned?'✓ 已在常用':'+ 加入常用'}</button>
       </div>
     </div>
@@ -2261,7 +2416,7 @@ async function loadOverview(){
     evaluateAndMaybePromptSubscription({trigger:'overview'});
   }
 }
-function settingsInventory(){const row=(title,copy,value)=>'<div class="setting-row"><div><strong>'+title+'</strong><p>'+copy+'</p></div><span class="setting-value">'+value+'</span></div>';const summary=accountOverview.data;const ent=accountOverview.entitlement?.entitlement;const tv=resolveTrafficView(ent,summary);const traffic=tv.remaining!==null?`剩余 ${tv.primary}`:(tv.limit!==null?tv.primary:'未开通');const quota=summary?`${traffic} · ${summary.subscription.primaryIpQuota??'未提供'} 主出口 · ${summary.subscription.standbyIpQuota??'未提供'} 备用`:'点击上方刷新';const devices=escapeHTML(formatDevicesSummary(summary));const egress=summary?.egress?.binding==='server'?'服务端管理':'待接入';return '<section class="settings-section">'+groupHeading('套餐与设备','user','blue')+row('流量与到期','额度摘要、周期用量、重置日期与套餐到期时间',quota)+row('设备与客户端','已授权设备、在线客户端、套餐上限与撤销授权',devices)+'</section><section class="settings-section">'+groupHeading('网络与保护','shield','purple')+row('入口与重连','自动优选入口；网络恢复后重连，保持已绑定出口','已内置')+'<div class="setting-row"><div><strong>出口与备用策略</strong><p>独立 IP、备用池、故障切换与粘性由服务端统一控制</p></div><span class="setting-value">'+egress+'</span></div></section><section class="settings-section">'+groupHeading('应用与维护','grid','green')+row('应用接入','常用应用工作台与独立配置目录','连接页管理')+row('客户端版本','离线便携版本 · MIT 开源许可','v0.2.6')+row('日志与隐私','当前可导出本机脱敏诊断；不会上传账号凭据','本机诊断可用')+'</section>'}
+function settingsInventory(){const row=(title,copy,value)=>'<div class="setting-row"><div><strong>'+title+'</strong><p>'+copy+'</p></div><span class="setting-value">'+value+'</span></div>';const summary=accountOverview.data;const ent=accountOverview.entitlement?.entitlement;const tv=resolveTrafficView(ent,summary);const traffic=tv.remaining!==null?`剩余 ${tv.primary}`:(tv.limit!==null?tv.primary:'未开通');const quota=summary?`${traffic} · ${summary.subscription.primaryIpQuota??'未提供'} 主出口 · ${summary.subscription.standbyIpQuota??'未提供'} 备用`:'点击上方刷新';const devices=escapeHTML(formatDevicesSummary(summary));const egress=summary?.egress?.binding==='server'?'服务端管理':'待接入';return '<section class="settings-section">'+groupHeading('套餐与设备','user','blue')+row('流量与到期','额度摘要、周期用量、重置日期与套餐到期时间',quota)+row('设备与客户端','已授权设备、在线客户端、套餐上限与撤销授权',devices)+'</section><section class="settings-section">'+groupHeading('网络与保护','shield','purple')+row('入口与重连','自动优选入口；网络恢复后重连，保持已绑定出口','已内置')+'<div class="setting-row"><div><strong>出口与备用策略</strong><p>独立 IP、备用池、故障切换与粘性由服务端统一控制</p></div><span class="setting-value">'+egress+'</span></div></section><section class="settings-section">'+groupHeading('应用与维护','grid','green')+row('应用接入','常用应用工作台与独立配置目录','连接页管理')+row('客户端版本','离线便携版本 · MIT 开源许可','v0.2.7')+row('日志与隐私','当前可导出本机脱敏诊断；不会上传账号凭据','本机诊断可用')+'</section>'}
 function settingsPage(){
   if(!authState.user)return heading('我的','账号与设备设置。')+accountPanel();
   const isDesktop=Boolean(globalThis.NoyaDesktop);
@@ -2289,10 +2444,15 @@ function settingsPage(){
     ?'已开启：独立置顶小窗实时展示全部已绑定应用活跃账号的 5h/周配额，零侵入任何客户端（可切换紧凑条模式）。'
     :'开启后打开独立的始终置顶桌面悬浮额度卡片，随时一眼查看 Claude / Codex / Antigravity 等多应用活跃额度。';
   const floatingCardRowHtml=platform().mobile||!isDesktop?'':`<div class="setting-row floating-card-setting-row"><div><strong>跨应用桌面悬浮额度卡片（始终置顶）</strong><p>${escapeHTML(floatingCardHint)}</p></div><button class="switch" role="switch" aria-checked="${floatingCardChecked}" aria-label="跨应用桌面悬浮额度卡片" data-action="toggle-floating-card" ${workbench.togglingFloatingCard?'disabled':''}></button></div>`;
+  const strictDensityChecked=Boolean(workbench.strictExitDensityCap);
+  const strictDensityHint=strictDensityChecked
+    ?'已开启：当同平台（Google / OpenAI / Anthropic）在全部主出口上均已绑定 3 个及以上账号时，阻止继续添加或手动挤入。'
+    :'默认仅展示拥挤预警标签；开启后将在所有主出口均已绑定 ≥ 3 个同平台账号时拦截新账号接入或挤入同一出口。';
+  const strictDensityRowHtml=platform().mobile||!isDesktop?'':`<div class="setting-row exit-density-setting-row"><div><strong>严格限制同平台同出口 ≤ 3 账号</strong><p>${escapeHTML(strictDensityHint)}</p></div><button class="switch" role="switch" aria-checked="${strictDensityChecked}" aria-label="严格限制同平台同出口 ≤ 3 账号" data-action="toggle-strict-exit-density-cap" ${workbench.togglingExitDensityCap?'disabled':''}></button></div>`;
   const startupCopy=isDesktop?'偏好将保存在本机配置中（开机自启将在后续版本开放）。':'偏好可保存，原生客户端接入前不执行开机启动。';
   const autoConnectCopy=platform().mobile?'偏好可保存；原生权限与后台能力待接入。':(isDesktop?'偏好将保存在本机配置中（自动连接将在后续版本开放）。':'偏好可保存；当前不会自动建立真实连接。');
   const saveNoteCopy=storageAvailable?(isDesktop?'本机偏好已保存至客户端本地配置。':'偏好保存在此浏览器，刷新后保留。不会执行系统开机启动或自动连接。'):(isDesktop?'本地存储不可用，偏好仅临时生效。':'浏览器存储不可用，偏好仅临时生效。');
-  return heading('我的','定途账号、网络接入方式与本机偏好设置。')+accountPanel()+renderTelemetrySyncBar()+`<section class="settings-section" aria-label="连接与通道">${groupHeading('通道与出口','shield','purple')}${envRowHtml}${webEngineRowHtml}${composerCapsuleRowHtml}${codexCapsuleRowHtml}${floatingCardRowHtml}<div class="setting-row"><div><strong>优先使用后台托管加速通道</strong><p>启用后，启动支持的 AI 工具时自动选择更稳定的连接路径，无需手动配置。</p></div><button class="switch" role="switch" aria-checked="${accelChecked}" aria-label="优先使用后台托管加速通道" data-toggle-acceleration></button></div><button class="setting-help-row" data-page="egress"><span><strong>出口与备用节点详情</strong><small>查看当前分配的专属出口、身份绑定与备用池状态</small></span>${svg('arrow')}</button></section>`+overviewSection()+credentialPoolSection()+settingsInventory()+renderNotificationPreferencesSection()+`<section class="settings-section">${groupHeading('连接偏好','network','blue')}${platform().mobile?'':switchRow('startup','登录系统后启动',startupCopy)}${switchRow('autoConnect',platform().mobile?'打开助手后自动连接':'启动后自动连接',autoConnectCopy)}${switchRow('notify','连接异常时通知','暂停时仍记本机事件，但不新增未读提醒。')}</section><section class="settings-section">${groupHeading('外观','sun','purple')}<div class="setting-row"><div><strong>界面主题</strong><p>手机默认深色，Windows / Mac 默认浅色。</p></div><div class="theme-options" aria-label="界面主题"><button class="theme-option ${state.theme==='light'?'selected':''}" data-theme-choice="light" aria-pressed="${state.theme==='light'}">${svg('sun')}浅色</button><button class="theme-option ${state.theme==='dark'?'selected':''}" data-theme-choice="dark" aria-pressed="${state.theme==='dark'}">${svg('moon')}深色</button></div></div></section><section class="settings-section">${groupHeading('帮助与说明','help','green')}<button class="setting-help-row" data-page="tickets"><span><strong>工单支持</strong><small>提交故障工单（附带本机脱敏诊断）与查看运营回复</small></span>${svg('arrow')}</button><button class="setting-help-row" data-page="notifications"><span><strong>本机通知</strong><small>${localEvents.unreadCount()} 条未读，仅本页面的本地事件</small></span>${svg('arrow')}</button><button class="setting-help-row" data-page="help"><span><strong>帮助与故障排查</strong><small>开始使用、官方入口与常见问题</small></span>${svg('arrow')}</button><button class="setting-help-row" data-page="diagnostics"><span><strong>本机诊断</strong><small>脱敏 JSON 下载与复制，不上传</small></span>${svg('arrow')}</button><button class="setting-help-row" data-action="permission-help"><span><strong>系统网络权限</strong><small>${platform().label} 授权流程说明</small></span>${svg('arrow')}</button><button class="setting-help-row" data-action="replay-launch"><span><strong>重播开屏</strong><small>查看品牌字稿与开屏动画</small></span>${svg('arrow')}</button><div class="setting-row"><div><strong>关于定途客户端</strong><p>${isDesktop?'定途 AI 应用工作台 · MIT 开源底座（本机入口 127.0.0.1:17899）':'UI 交互原型，无真实网络客户端功能。'}</p></div><span class="setting-value">${isDesktop?'v0.2.6':'UI 原型'}</span></div></section><button class="text-button restore-preferences" data-action="reset-preferences">恢复本助手默认偏好</button><p class="settings-save-note" role="status">${saveNoteCopy}</p>`;
+  return heading('我的','定途账号、网络接入方式与本机偏好设置。')+accountPanel()+renderTelemetrySyncBar()+`<section class="settings-section" aria-label="连接与通道">${groupHeading('通道与出口','shield','purple')}${envRowHtml}${webEngineRowHtml}${composerCapsuleRowHtml}${codexCapsuleRowHtml}${floatingCardRowHtml}${strictDensityRowHtml}<div class="setting-row"><div><strong>优先使用后台托管加速通道</strong><p>启用后，启动支持的 AI 工具时自动选择更稳定的连接路径，无需手动配置。</p></div><button class="switch" role="switch" aria-checked="${accelChecked}" aria-label="优先使用后台托管加速通道" data-toggle-acceleration></button></div><button class="setting-help-row" data-page="egress"><span><strong>出口与备用节点详情</strong><small>查看当前分配的专属出口、身份绑定与备用池状态</small></span>${svg('arrow')}</button></section>`+overviewSection()+credentialPoolSection()+settingsInventory()+renderNotificationPreferencesSection()+`<section class="settings-section">${groupHeading('连接偏好','network','blue')}${platform().mobile?'':switchRow('startup','登录系统后启动',startupCopy)}${switchRow('autoConnect',platform().mobile?'打开助手后自动连接':'启动后自动连接',autoConnectCopy)}${switchRow('notify','连接异常时通知','暂停时仍记本机事件，但不新增未读提醒。')}</section><section class="settings-section">${groupHeading('外观','sun','purple')}<div class="setting-row"><div><strong>界面主题</strong><p>手机默认深色，Windows / Mac 默认浅色。</p></div><div class="theme-options" aria-label="界面主题"><button class="theme-option ${state.theme==='light'?'selected':''}" data-theme-choice="light" aria-pressed="${state.theme==='light'}">${svg('sun')}浅色</button><button class="theme-option ${state.theme==='dark'?'selected':''}" data-theme-choice="dark" aria-pressed="${state.theme==='dark'}">${svg('moon')}深色</button></div></div></section><section class="settings-section">${groupHeading('帮助与说明','help','green')}<button class="setting-help-row" data-page="tickets"><span><strong>工单支持</strong><small>提交故障工单（附带本机脱敏诊断）与查看运营回复</small></span>${svg('arrow')}</button><button class="setting-help-row" data-page="notifications"><span><strong>本机通知</strong><small>${localEvents.unreadCount()} 条未读，仅本页面的本地事件</small></span>${svg('arrow')}</button><button class="setting-help-row" data-page="help"><span><strong>帮助与故障排查</strong><small>开始使用、官方入口与常见问题</small></span>${svg('arrow')}</button><button class="setting-help-row" data-page="diagnostics"><span><strong>本机诊断</strong><small>脱敏 JSON 下载与复制，不上传</small></span>${svg('arrow')}</button><button class="setting-help-row" data-action="permission-help"><span><strong>系统网络权限</strong><small>${platform().label} 授权流程说明</small></span>${svg('arrow')}</button><button class="setting-help-row" data-action="replay-launch"><span><strong>重播开屏</strong><small>查看品牌字稿与开屏动画</small></span>${svg('arrow')}</button><div class="setting-row"><div><strong>关于定途客户端</strong><p>${isDesktop?'定途 AI 应用工作台 · MIT 开源底座（本机入口 127.0.0.1:17899）':'UI 交互原型，无真实网络客户端功能。'}</p></div><span class="setting-value">${isDesktop?'v0.2.7':'UI 原型'}</span></div></section><button class="text-button restore-preferences" data-action="reset-preferences">恢复本助手默认偏好</button><p class="settings-save-note" role="status">${saveNoteCopy}</p>`;
 }
 
 const TICKET_STATUS_META={
@@ -2572,7 +2732,7 @@ function describeProxyExitFailure(runtime, fallback='本机代理未就绪，请
   if(cat==='PROXY_DNS_ERROR')return 'sing-box DNS 初始化失败（请确认无网卡 DNS 冲突），请重试或切换专属线路。';
   if(cat==='PROXY_PORT_IN_USE')return '本机 17899 端口已被占用，请关闭占用端口的应用后重试。';
   if(cat==='PROXY_CONFIG_INVALID')return '隧道运行配置校验未通过，请重新连接。';
-  if(cat==='PROXY_SPAWN_ERROR')return '无法拉起内置 sing-box 内核进程，请检查安全软件拦截或重新打开完整免安装包。';
+  if(cat==='PROXY_SPAWN_ERROR')return '无法拉起内置 sing-box.exe 代理内核，请检查安全软件拦截（安全中心保护历史记录还原允许）后直接点击连接重试。';
   if(cat==='PROXY_LISTEN_TIMEOUT'||runtime?.lastExit==='listen_timeout')return 'sing-box 启动超时，未能监听 127.0.0.1:17899，请重试。';
   if(cat==='PROXY_FRONTEND_EXITED')return '本机代理前置内核意外退出，请重新连接或查看连接诊断。';
   return fallback;
@@ -2773,6 +2933,11 @@ async function syncDesktopWorkbench(){
         workbench.antigravityComposerCapsule=Boolean(settingsRes.value?.antigravityComposerCapsule);
         workbench.codexComposerCapsule=Boolean(settingsRes.value?.codexComposerCapsule);
         workbench.floatingQuotaCard=Boolean(settingsRes.value?.floatingQuotaCard);
+        workbench.strictExitDensityCap=Boolean(settingsRes.value?.strictExitDensityCap);
+      }
+      const exitPoolRes=await globalThis.NoyaDesktop.accounts.invoke('accounts.exitPoolStatus').catch(()=>null);
+      if(exitPoolRes?.ok&&exitPoolRes.value){
+        workbench.exitPoolStatus=exitPoolRes.value;
       }
       if(globalThis.NoyaDesktop.agent?.invoke){
         const pathRes=await globalThis.NoyaDesktop.agent.invoke('agent.pathsList').catch(()=>null);
@@ -2792,6 +2957,7 @@ async function syncDesktopWorkbench(){
         if(acctRes?.ok){
           workbench.accounts=Array.isArray(acctRes.value?.accounts)?acctRes.value.accounts:[];
           workbench.activeByApp=acctRes.value?.activeByApp||{};
+          workbench.nextSlotByApp=acctRes.value?.nextSlotByApp||{};
         }
         const recRes=await globalThis.NoyaDesktop.accounts.invoke('accounts.recycleList').catch(()=>null);
         if(recRes?.ok&&Array.isArray(recRes.value?.items)){
@@ -3003,6 +3169,29 @@ async function toggleFloatingQuotaCard(){
   }
 }
 
+async function toggleStrictExitDensityCap(){
+  if(workbench.togglingExitDensityCap)return;
+  const next=!Boolean(workbench.strictExitDensityCap);
+  if(!globalThis.NoyaDesktop?.accounts?.invoke){
+    workbench.strictExitDensityCap=next;
+    render();
+    notify(next?'已开启多出口同平台 ≤ 3 账号严格上限。':'已关闭多出口同平台 ≤ 3 账号严格上限（保留拥挤预警）。');
+    return;
+  }
+  workbench.togglingExitDensityCap=true;render();
+  try{
+    const res=await globalThis.NoyaDesktop.accounts.invoke('accounts.settingsUpdate',{strictExitDensityCap:next});
+    if(!res?.ok)throw new Error(res?.error?.message||'多出口密度限制设置失败。');
+    workbench.strictExitDensityCap=Boolean(res.value?.strictExitDensityCap);
+    notify(workbench.strictExitDensityCap?'已开启多出口同平台 ≤ 3 账号严格上限。':'已关闭多出口同平台 ≤ 3 账号严格上限（保留拥挤预警）。');
+  }catch(error){
+    notify(error?.message||'多出口密度限制更新失败。');
+  }finally{
+    workbench.togglingExitDensityCap=false;
+    render();
+  }
+}
+
 const LOCAL_CREDENTIAL_ACCOUNT_POOL={
   antigravity:'antigravity',
   'antigravity-cli':'antigravity',
@@ -3080,7 +3269,7 @@ async function quickLaunchApp(appId,overrideAlias=null,options={}){
   try{
     if(preferShell){
       const containerAlias=overrideAlias||activeAccountId||'main';
-      const openOpts={appShell:true,...(requestedEngine?{engine:requestedEngine}:{})};
+      const openOpts={appShell:true,accountSlot:containerAlias,...(requestedEngine?{engine:requestedEngine}:{})};
       const res=await globalThis.NoyaDesktop.browser.open(browserShellAppMap[app.id],containerAlias,openOpts);
       if(!res?.ok)throw new Error(res?.error?.message||'应用安全容器未能打开。');
       recordLocalEvent('browser_started',{appId:app.id,simulated:false});
@@ -3114,11 +3303,11 @@ async function quickLaunchApp(appId,overrideAlias=null,options={}){
     if(silentRelay)createPayload.relayId=silentRelay;
     const ensured=await bridge.invoke('agent.ensure',createPayload);
     if(!ensured?.ok)throw new Error(ensured?.error?.message||'实例配置准备失败。');
-    let started=await bridge.invoke('agent.start',{instanceId:instanceAlias});
+    let started=await bridge.invoke('agent.start',{instanceId:instanceAlias,...(activeAccountId?{accountId:activeAccountId}:{})});
     if(!started?.ok&&started?.error?.code==='AGENT_ALREADY_RUNNING'){
       if(options?.restartIfRunning){
         await bridge.invoke('agent.closeApp',{appId:adapterId}).catch(()=>null);
-        started=await bridge.invoke('agent.start',{instanceId:instanceAlias});
+        started=await bridge.invoke('agent.start',{instanceId:instanceAlias,...(activeAccountId?{accountId:activeAccountId}:{})});
       }else{
         await syncDesktopWorkbench();
         notify(`${app.name} 已在运行中。`);
@@ -3657,6 +3846,7 @@ async function startOAuthFlowFromModal(appId){
         document.getElementById('add-account-dialog')?.close();
         state.oauthFlow=null;
         await syncDesktopWorkbench();
+        locateAccountInList(poll.value.account?.id||poll.value.accountId||null,appId);
         notify('浏览器 OAuth 授权完成，账号已加入安全槽位。');
       }else if(['failed','cancelled','expired'].includes(poll.value.status)){
         stopOAuthPolling();
@@ -3742,8 +3932,11 @@ async function captureOAuthNowFromModal(buttonEl){
     if(res.value?.captured){
       stopOAuthPolling();
       document.getElementById('add-account-dialog')?.close();
+      const targetAppId=flow?.appId||state.addModalAppId||state.activeWorkspaceApp||null;
+      const targetAccountId=res.value?.status?.account?.id||res.value?.account?.id||null;
       state.oauthFlow=null;
       await syncDesktopWorkbench();
+      locateAccountInList(targetAccountId,targetAppId);
       notify('已捕获内置登录窗口凭据，账号已加入安全槽位。');
       return;
     }
@@ -4066,7 +4259,8 @@ function openWorkbenchModal(app=selectedApplication(),modalMode='launch'){
   if(modalMode==='add-account'){
     if(aliasInput){
       aliasInput.readOnly=false;
-      aliasInput.value=existingCount===0?'main':`${safePrefix}-${existingCount+1}`;
+      const suggested=workbench.nextSlotByApp?.[app.id];
+      aliasInput.value=suggested||(existingCount===0?'main':`${safePrefix}-${existingCount+1}`);
     }
     if(tierHintEl)tierHintEl.textContent='可填写账号槽位标识（如 acct-2），保存后可一键切换或「切换并启动」；本机支持多开实例与多账号独立分区。';
   }else{
@@ -4101,14 +4295,15 @@ async function submitWorkbenchInstance(event){
       if(!res?.ok)throw new Error(res?.error?.message||'账号添加未完成。');
       document.getElementById('workbench-instance-dialog').close();
       await syncDesktopWorkbench();
+      locateAccountInList(res.value?.id||res.value?.account?.id||alias,rawAppId);
       notify(`已保存账号槽位 · ${email||alias}`);
       return;
     }
     const safeAlias=alias;
-    const activeAccountId=safeAlias||activeAccountForApp(rawAppId)?.id||'main';
+    const activeAccountId=activeAccountForApp(rawAppId)?.id||safeAlias||'main';
     if(launchKind==='app-shell'){
       const targetBrowserApp=browserShellAppMap[rawAppId];
-      const res=await globalThis.NoyaDesktop.browser.open(targetBrowserApp,safeAlias,{appShell:true});
+      const res=await globalThis.NoyaDesktop.browser.open(targetBrowserApp,safeAlias,{appShell:true,accountSlot:activeAccountId});
       if(!res?.ok)throw new Error(res?.error?.message||'安全容器未能打开。');
       recordLocalEvent('browser_started',{appId:rawAppId,simulated:false});
       document.getElementById('workbench-instance-dialog').close();
@@ -4171,6 +4366,7 @@ async function submitAddTokenForm(form){
     if(!res?.ok)throw new Error(res?.error?.message||'Token 导入失败。');
     document.getElementById('add-account-dialog')?.close();
     await syncDesktopWorkbench();
+    locateAccountInList(res.value?.account?.id||res.value?.id||alias,appId);
     notify(`已校验并保存 ${availableApps().find(a=>a.id===appId)?.name||appId} 账号。`);
   }catch(error){
     if(errEl)errEl.textContent=error?.message||'导入未完成。';
@@ -4191,6 +4387,7 @@ async function submitAddJsonForm(form){
     if(!res?.ok)throw new Error(res?.error?.message||'JSON 导入失败。');
     document.getElementById('add-account-dialog')?.close();
     await syncDesktopWorkbench();
+    locateAccountInList(res.value?.importedIds?.[0]||res.value?.account?.id||null,appId);
     notify(`成功导入 ${res.value?.importedCount||1} 条账号。`);
   }catch(error){
     if(errEl)errEl.textContent=error?.message||'JSON 导入失败。';
@@ -4357,8 +4554,13 @@ document.addEventListener('submit',async event=>{
     if(!state.oauthFlow?.flowId||!url)return;
     const res=await globalThis.NoyaDesktop?.accounts?.invoke('accounts.oauthSubmitCallback',{flowId:state.oauthFlow.flowId,callbackUrl:url});
     if(res?.ok&&(res.value?.status==='completed'||res.value?.status==='authorized')){
-      stopOAuthPolling();document.getElementById('add-account-dialog')?.close();state.oauthFlow=null;
-      await syncDesktopWorkbench();notify('浏览器 OAuth 回调已完成绑定。');
+      stopOAuthPolling();document.getElementById('add-account-dialog')?.close();
+      const targetAppId=state.oauthFlow?.appId||state.addModalAppId||state.activeWorkspaceApp||null;
+      const targetAccountId=res.value?.account?.id||res.value?.accountId||null;
+      state.oauthFlow=null;
+      await syncDesktopWorkbench();
+      locateAccountInList(targetAccountId,targetAppId);
+      notify('浏览器 OAuth 回调已完成绑定。');
     }else if(res?.error||res?.value?.error){document.getElementById('add-account-error').textContent=res.error?.message||res.value?.error||'回调验证失败。';}
   }
 });
@@ -4409,8 +4611,26 @@ document.addEventListener('change',async event=>{
     if(res?.ok){await syncDesktopWorkbench();renderGroupManageDialog();}
     return;
   }
+  if(t.dataset?.action==='change-exit-binding'){
+    if(!globalThis.NoyaDesktop?.accounts)return;
+    const appId=t.dataset.appId;
+    const accountId=t.dataset.accountId;
+    const allocationId=t.value||null;
+    const res=await globalThis.NoyaDesktop.accounts.invoke('accounts.setExitBinding',{appId,accountId,allocationId});
+    if(res?.ok){
+      await syncDesktopWorkbench();
+      render();
+      notify(allocationId?'已更新该账号绑定的专属主出口。':'已切换为按同平台最小数量自动均衡分配主出口。');
+    }else{
+      await syncDesktopWorkbench();
+      render();
+      notify(res?.error?.message||'切换绑定主出口失败。');
+    }
+    return;
+  }
   if(t.id==='account-filter-select'){state.accountFilter=t.value;state.accountPage=1;render();return;}
   if(t.id==='account-sort-select'){state.accountSort=t.value;render();return;}
+  if(t.id==='account-page-size-select'){saveAccountPageSize(Number(t.value));state.accountPage=1;render();return;}
   if(t.dataset?.accountSelect){
     const id=t.dataset.accountSelect;
     const next=new Set(state.selectedAccountIds||[]);
@@ -4449,7 +4669,17 @@ if(target.dataset.accountFilter){state.accountFilter=target.dataset.accountFilte
 if(target.dataset.groupFilter){state.accountGroupFilter=state.accountGroupFilter===target.dataset.groupFilter?'all':target.dataset.groupFilter;state.accountTierFilter='all';state.accountTagFilter='all';state.accountPage=1;render();return;}
 if(target.dataset.tierFilter){state.accountTierFilter=target.dataset.tierFilter;state.accountGroupFilter='all';state.accountTagFilter='all';state.accountPage=1;render();return;}
 if(target.dataset.tagFilter){state.accountTagFilter=state.accountTagFilter===target.dataset.tagFilter?'all':target.dataset.tagFilter;state.accountPage=1;render();return;}
-if(target.dataset.accountPage){state.accountPage=Math.max(1,state.accountPage+(target.dataset.accountPage==='next'?1:-1));render();return;}
+if(target.dataset.accountPage){
+  const curAppId=state.activeWorkspaceApp||state.selectedApp;
+  const filteredLen=curAppId?getFilteredSortedAccounts(curAppId).length:0;
+  const effSize=getEffectiveAccountPageSize(filteredLen);
+  const maxPage=Math.max(1,Math.ceil(filteredLen/effSize));
+  state.accountPage=Math.max(1,Math.min(maxPage,state.accountPage+(target.dataset.accountPage==='next'?1:-1)));
+  render();
+  const listTop=document.querySelector('.account-grid,.account-table-wrap,.cockpit-toolbar-card');
+  if(listTop&&typeof listTop.scrollIntoView==='function'){listTop.scrollIntoView({block:'start',behavior:'instant'});}
+  return;
+}
 if(target.dataset.addTab){state.addModalTab=target.dataset.addTab;renderAddAccountDialogBody();return;}
 if(target.dataset.totpTab){state.totpTab=target.dataset.totpTab;state.totpSelectedIds=[];render();return;}
 if(target.hasAttribute('data-toggle-acceleration')){workbench.useManagedAcceleration=!workbench.useManagedAcceleration;render();notify(workbench.useManagedAcceleration?'已启用后台托管加速通道。':'已切换为原应用直连。');return;}
@@ -4487,6 +4717,7 @@ if(action==='export-app-accounts'){
 if(action==='toggle-antigravity-composer-capsule'){void toggleAntigravityComposerCapsule();return;}
 if(action==='toggle-codex-composer-capsule'){void toggleCodexComposerCapsule();return;}
 if(action==='toggle-floating-card'){void toggleFloatingQuotaCard();return;}
+if(action==='toggle-strict-exit-density-cap'){void toggleStrictExitDensityCap();return;}
 if(action==='open-recycle-bin'){void openRecycleBinDialog();return;}
 if(action==='close-recycle-bin-dialog'){document.getElementById('recycle-bin-dialog')?.close();return;}
 if(action==='restore-recycle-account'){

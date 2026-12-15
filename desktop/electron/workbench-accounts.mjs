@@ -52,6 +52,56 @@ import {
 const requireFromHere = createRequire(import.meta.url);
 const fail = (code, message = code, status = 0) => Object.assign(new Error(message), { code, ...(status ? { status } : {}) });
 
+const RAW_RUNTIME_ERROR_CODES = new Set([
+  'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'EPIPE',
+  'ECONNABORTED', 'EHOSTUNREACH', 'ENETUNREACH', 'EPERM', 'EACCES', 'EBUSY',
+  'ENOENT', 'ENOSPC', 'SQLITE_BUSY', 'SQLITE_LOCKED', 'SQLITE_CANTOPEN',
+  'SQLITE_IOERR', 'ERR_INVALID_ARG_TYPE', 'ERR_INVALID_URL',
+]);
+
+function isStructuredAppCode(code) {
+  if (typeof code !== 'string' || !/^[A-Z][A-Z0-9_]{2,63}$/.test(code)) return false;
+  if (RAW_RUNTIME_ERROR_CODES.has(code)) return false;
+  if (/^(ERR|UND_ERR|SQLITE)_/.test(code)) return false;
+  return true;
+}
+
+function normalizeAccountOperationError(err, { stage = 'import' } = {}) {
+  if (isStructuredAppCode(err?.code)) return err;
+  const rawCode = typeof err?.code === 'string' ? err.code.trim().toUpperCase() : '';
+  const msg = String(err?.message || '');
+  const name = String(err?.name || '');
+  if (
+    ['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'EPIPE', 'ECONNABORTED', 'EHOSTUNREACH', 'ENETUNREACH'].includes(rawCode)
+    || /^(ERR_TLS_|ERR_SSL_|UND_ERR_)/.test(rawCode)
+    || name === 'AbortError'
+    || (name === 'TypeError' && /fetch|network|socket|tls|ssl|connect/i.test(msg))
+    || /ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|socket hang up|network|TLS|SSL/i.test(msg)
+  ) {
+    return fail(
+      stage === 'quota' ? 'QUOTA_FETCH_FAILED' : 'NETWORK_ERROR',
+      stage === 'quota' ? '拉取账号配额失败，请检查安全通道或网络后重试。' : '网络连接异常，请检查安全通道或网络后重试。',
+    );
+  }
+  if (name === 'SyntaxError' || name === 'URIError' || /malformed|invalid json|unexpected token|token/i.test(msg)) {
+    return fail(
+      stage === 'switch' ? 'ACCOUNT_SWITCH_FAILED' : 'TOKEN_INVALID',
+      stage === 'switch' ? '账号凭据解析失败，请重新授权或导入该账号。' : '账号 Token 或凭据格式无效，请检查后重试。',
+    );
+  }
+  if (
+    ['EPERM', 'EACCES', 'EBUSY', 'ENOENT', 'ENOSPC'].includes(rawCode)
+    || /^SQLITE_/.test(rawCode)
+    || /database is locked|credential|secure store|vault/i.test(msg)
+  ) {
+    return fail('CREDENTIAL_WRITE_FAILED', '写入或保存本机账号凭据失败，请确认目标应用未占用配置文件后重试。');
+  }
+  return fail(
+    stage === 'switch' ? 'ACCOUNT_SWITCH_FAILED' : 'TOKEN_INVALID',
+    stage === 'switch' ? '切换本机账号失败，请确认目标应用未占用配置文件后重试。' : '导入账号凭据失败，请检查输入格式或网络连接后重试。',
+  );
+}
+
 /**
  * Compute background auto-refresh delay with ±15% random jitter around the configured minute interval.
  */
@@ -100,6 +150,8 @@ const RECYCLE_BIN_RETENTION_MS = 30 * 86_400_000;
 function canonicalAppId(appId) {
   if (appId === 'codex-cli') return 'codex';
   if (appId === 'antigravity-cli') return 'antigravity';
+  if (appId === 'muse-desktop') return 'metamuse';
+  if (appId === 'gemini') return 'gemini-web';
   return appId;
 }
 
@@ -1276,7 +1328,7 @@ function credentialHintForRecord(record) {
   return 'missing_credential';
 }
 
-function projectAccount(record, activeId, groups = []) {
+function projectAccount(record, activeId, groups = [], exitBinding = null) {
   const accountKey = `${record.appId}:${record.id}`;
   const matchedGroups = groups
     .filter(g => Array.isArray(g.accountKeys) && g.accountKeys.includes(accountKey))
@@ -1323,6 +1375,8 @@ function projectAccount(record, activeId, groups = []) {
     switchHistory: Array.isArray(record.switchHistory)
       ? record.switchHistory.map(normalizeSwitchHistoryEntry).filter(Boolean).slice(0, MAX_SWITCH_HISTORY)
       : [],
+    boundAllocationId: typeof record.boundAllocationId === 'string' ? record.boundAllocationId : null,
+    exitBinding: exitBinding || null,
     lastCheckedAt: record.lastCheckedAt || null,
     lastSwitchedAt: record.lastSwitchedAt || null,
     updatedAt: record.updatedAt || null,
@@ -1385,15 +1439,20 @@ export function createWorkbenchAccountManager({
   createProxyAgentImpl = createProxyKeepAliveAgent,
   environmentModeProvider = () => 'safe_tunnel',
   exitGeoProvider = () => null,
+  getDefaultExitGeo = null,
+  exitPoolScheduler = null,
   webSessionProber = null,
   openVerificationBrowser = null,
   verifyProfileRootDir = null,
+  onPurgeAccountContainer = null,
   onAudit = null,
   execWindowsCred = null,
   execMacKeychain = null,
   fetchImpl = globalThis.fetch,
   now = Date.now,
   verificationUrlFreshWindowMs = 45_000,
+  vscdbRetryDelayMs = 200,
+  windowsCredRetryDelayMs = 200,
 } = {}) {
   if (typeof filePath !== 'string' || !filePath) throw fail('ACCOUNTS_CONFIG_INVALID', '账号保险库路径无效。');
   if (!safeStorage || typeof safeStorage.encryptString !== 'function' || typeof safeStorage.decryptString !== 'function') {
@@ -1427,11 +1486,14 @@ export function createWorkbenchAccountManager({
   let loaded = false;
   let lastQuotaRefreshAt = 0;
   let quotaRefreshInFlight = false;
+  const pendingPurgePromises = new Set();
   let state = {
     version: 1,
     accounts: [],
     deletedAccounts: [],
     activeByApp: {},
+    retiredSlotsByApp: {},
+    nextSlotSeqByApp: {},
     totpEntries: [],
     totpHistory: [],
     groups: [],
@@ -1442,8 +1504,121 @@ export function createWorkbenchAccountManager({
     antigravityComposerCapsule: false,
     codexComposerCapsule: false,
     floatingQuotaCard: false,
+    strictExitDensityCap: false,
   };
 
+  function normalizeRetiredSlotsMap(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const out = {};
+    for (const [k, listVal] of Object.entries(raw)) {
+      const normApp = canonicalAppId(k);
+      if (!supportedAppSet.has(normApp) || !Array.isArray(listVal)) continue;
+      const cleanList = [];
+      const seen = new Set();
+      for (const entry of listVal) {
+        if (typeof entry !== 'string' || !aliasPattern.test(entry) || seen.has(entry)) continue;
+        seen.add(entry);
+        cleanList.push(entry);
+      }
+      if (cleanList.length > 0) out[normApp] = cleanList;
+    }
+    return out;
+  }
+
+  function normalizeNextSlotSeqMap(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const out = {};
+    for (const [k, seqVal] of Object.entries(raw)) {
+      const normApp = canonicalAppId(k);
+      if (!supportedAppSet.has(normApp)) continue;
+      if (Number.isInteger(seqVal) && seqVal >= 2 && seqVal < 10_000) {
+        out[normApp] = seqVal;
+      }
+    }
+    return out;
+  }
+
+  function extractWebSlotSuffix(appId, slotAlias) {
+    if (typeof slotAlias !== 'string') return 0;
+    const prefix = `${appId}-`;
+    if (!slotAlias.startsWith(prefix)) return 0;
+    const rawNum = slotAlias.slice(prefix.length);
+    if (!/^\d+$/.test(rawNum)) return 0;
+    const parsed = Number.parseInt(rawNum, 10);
+    return Number.isSafeInteger(parsed) && parsed >= 2 ? parsed : 0;
+  }
+
+  function getNextWebSlotSeq(appId) {
+    const normApp = canonicalAppId(appId);
+    const retired = Array.isArray(state.retiredSlotsByApp?.[normApp]) ? state.retiredSlotsByApp[normApp] : [];
+    const active = state.accounts.filter(item => item && item.appId === normApp).map(item => item.id);
+    let maxSeq = Number.isInteger(state.nextSlotSeqByApp?.[normApp]) ? state.nextSlotSeqByApp[normApp] : 2;
+    for (const alias of [...retired, ...active]) {
+      const seq = extractWebSlotSuffix(normApp, alias);
+      if (seq >= maxSeq) maxSeq = seq + 1;
+    }
+    return Math.max(2, maxSeq);
+  }
+
+  function allocateNextWebContainerSlot(appId) {
+    const normApp = canonicalAppId(appId);
+    const existingIds = new Set(state.accounts.filter(item => item && item.appId === normApp).map(item => item.id));
+    const retiredIds = new Set(Array.isArray(state.retiredSlotsByApp?.[normApp]) ? state.retiredSlotsByApp[normApp] : []);
+    let seq = getNextWebSlotSeq(normApp);
+    while (seq < 10_000) {
+      const candidate = `${normApp}-${seq}`;
+      if (!existingIds.has(candidate) && !retiredIds.has(candidate)) {
+        state.nextSlotSeqByApp = { ...(state.nextSlotSeqByApp || {}), [normApp]: seq + 1 };
+        return candidate;
+      }
+      seq += 1;
+    }
+    return sanitizeAliasCandidate('', normApp);
+  }
+
+  function retireSlotAliases(appId, aliases = []) {
+    const normApp = canonicalAppId(appId);
+    if (!supportedAppSet.has(normApp) || !Array.isArray(aliases) || aliases.length === 0) return;
+    if (!state.retiredSlotsByApp || typeof state.retiredSlotsByApp !== 'object') state.retiredSlotsByApp = {};
+    if (!state.nextSlotSeqByApp || typeof state.nextSlotSeqByApp !== 'object') state.nextSlotSeqByApp = {};
+    const existingList = Array.isArray(state.retiredSlotsByApp[normApp]) ? state.retiredSlotsByApp[normApp] : [];
+    const merged = new Set(existingList);
+    let maxSeq = getNextWebSlotSeq(normApp);
+    for (const alias of aliases) {
+      if (typeof alias !== 'string' || !aliasPattern.test(alias)) continue;
+      merged.add(alias);
+      const suffix = extractWebSlotSuffix(normApp, alias);
+      if (suffix >= maxSeq) maxSeq = suffix + 1;
+    }
+    state.retiredSlotsByApp[normApp] = [...merged];
+    state.nextSlotSeqByApp[normApp] = maxSeq;
+  }
+
+  function enqueueContainerPurge(appId, accountId) {
+    if (typeof onPurgeAccountContainer !== 'function' || !appId || !accountId) return;
+    const cleanApp = canonicalAppId(appId);
+    const cleanSlot = typeof accountId === 'string' && aliasPattern.test(accountId) ? accountId : null;
+    if (!cleanSlot) return;
+    let p;
+    p = Promise.resolve()
+      .then(() => onPurgeAccountContainer({
+        appId: cleanApp,
+        accountSlot: cleanSlot,
+        extraSlots: cleanSlot.startsWith(`${cleanApp}-`) ? [] : [`${cleanApp}-${cleanSlot}`],
+      }))
+      .catch(() => {})
+      .finally(() => {
+        pendingPurgePromises.delete(p);
+      });
+    pendingPurgePromises.add(p);
+  }
+
+  async function flushPendingPurges() {
+    if (pendingPurgePromises.size === 0) return;
+    await Promise.allSettled([...pendingPurgePromises]);
+  }
+
+  const EXIT_ALLOCATION_UUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
   const currentMs = () => (typeof now === 'function' ? now() : Number(now) || Date.now());
   const currentIso = () => new Date(currentMs()).toISOString();
 
@@ -1459,10 +1634,163 @@ export function createWorkbenchAccountManager({
   function effectiveExitGeo() {
     if (effectiveDirectAllowed()) return null;
     try {
-      return exitGeoProvider?.() || null;
+      return (typeof getDefaultExitGeo === 'function' ? getDefaultExitGeo() : exitGeoProvider?.()) || null;
     } catch {
       return null;
     }
+  }
+
+  function resolveAccountExitRoute({
+    appId = null,
+    accountId = null,
+    record = null,
+    allocationId = null,
+    assignIfMissing = true,
+    strictDensity = false,
+  } = {}) {
+    ensureLoaded();
+    let target = record;
+    const rawApp = typeof appId === 'string' ? appId.trim() : '';
+    const mappedApp = rawApp ? canonicalAppId(rawApp) : null;
+    const normalizedApp = mappedApp && supportedAppSet.has(mappedApp) ? mappedApp : null;
+    if (!target && normalizedApp) {
+      const rawAccountId = typeof accountId === 'string' ? accountId.trim() : '';
+      if (rawAccountId && aliasPattern.test(rawAccountId)) {
+        target = state.accounts.find(item => item.appId === normalizedApp && item.id === rawAccountId) || null;
+      }
+      const isDefaultAlias = !rawAccountId
+        || rawAccountId === 'main'
+        || rawAccountId === 'default'
+        || rawAccountId === `${normalizedApp}-main`
+        || rawAccountId === `${normalizedApp}-default`
+        || (rawApp && (rawAccountId === `${rawApp}-main` || rawAccountId === `${rawApp}-default`));
+      if (!target && isDefaultAlias) {
+        const activeId = state.activeByApp?.[normalizedApp] || null;
+        if (activeId) {
+          target = state.accounts.find(item => item.appId === normalizedApp && item.id === activeId) || null;
+        }
+        if (!target) {
+          const appAccounts = state.accounts.filter(item => item.appId === normalizedApp);
+          if (appAccounts.length === 1) {
+            target = appAccounts[0];
+          }
+        }
+      }
+    }
+    const mode = environmentModeProvider() === 'own_network' ? 'own_network' : 'safe_tunnel';
+    const baseProxyUrl = mode === 'safe_tunnel' ? effectiveProxyUrl() : null;
+    const defaultGeo = mode === 'own_network' ? null : effectiveExitGeo();
+    if (!exitPoolScheduler || !exitPoolScheduler.hasExitPool?.()) {
+      return Object.freeze({
+        mode: 'single_exit',
+        proxyUrl: baseProxyUrl,
+        localPort: baseProxyUrl ? 17899 : null,
+        outboundTag: 'noya-device',
+        exitGeo: defaultGeo,
+        boundAllocationId: typeof target?.boundAllocationId === 'string' && EXIT_ALLOCATION_UUID_RE.test(target.boundAllocationId)
+          ? target.boundAllocationId
+          : null,
+        activeAllocationId: null,
+        role: 'primary',
+        health: 'healthy',
+        countryCode: defaultGeo?.countryCode || null,
+        regionLabel: defaultGeo?.regionLabel || null,
+        egressIpMasked: defaultGeo?.egressIpMasked || null,
+        failoverActive: false,
+        failoverReason: null,
+        lockedUntilMs: null,
+        familyCount: 0,
+        densityThreshold: 3,
+        densityWarning: false,
+      });
+    }
+    const effectiveTarget = (!target && allocationId)
+      ? (() => {
+        const checked = exitPoolScheduler.validateManualPrimaryBinding({
+          targetAllocationId: allocationId,
+          provider: normalizedApp || '',
+          accounts: state.accounts,
+          strictExitDensityCap: strictDensity === 'auto' ? state.strictExitDensityCap : Boolean(strictDensity),
+        });
+        return { appId: normalizedApp || '', boundAllocationId: checked.allocationId };
+      })()
+      : target;
+    const effectiveStrict = strictDensity === 'auto'
+      ? (!effectiveTarget && state.strictExitDensityCap === true)
+      : Boolean(strictDensity);
+    const route = exitPoolScheduler.resolveAccountExitRoute({
+      account: effectiveTarget,
+      provider: effectiveTarget?.appId || normalizedApp || '',
+      accounts: state.accounts,
+      defaultExitGeo: defaultGeo,
+      strictExitDensityCap: effectiveStrict,
+    });
+    if (assignIfMissing && target && !target.boundAllocationId && route.boundAllocationId) {
+      target.boundAllocationId = route.boundAllocationId;
+      try { saveVault(); } catch {}
+    }
+    return Object.freeze({
+      ...route,
+      proxyUrl: baseProxyUrl ? route.proxyUrl : null,
+      exitGeo: mode === 'own_network' ? null : route.exitGeo,
+    });
+  }
+
+  function safeProjectExitBinding(record) {
+    if (!exitPoolScheduler || !exitPoolScheduler.hasExitPool?.()) return null;
+    try {
+      const route = resolveAccountExitRoute({
+        record,
+        assignIfMissing: false,
+        strictDensity: false,
+      });
+      return Object.freeze({
+        boundAllocationId: route.boundAllocationId || null,
+        activeAllocationId: route.activeAllocationId || null,
+        mode: route.mode,
+        role: route.role,
+        health: route.health,
+        countryCode: route.countryCode || null,
+        regionLabel: route.regionLabel || null,
+        egressIpMasked: route.egressIpMasked || null,
+        localPort: route.localPort || null,
+        failoverActive: Boolean(route.failoverActive),
+        failoverReason: route.failoverReason || null,
+        failoverRole: route.failoverRole || (route.failoverActive ? 'standby' : route.role) || null,
+        lockedUntilMs: route.lockedUntilMs || null,
+        familyCount: route.familyCount || 0,
+        densityThreshold: route.densityThreshold || 3,
+        densityWarning: Boolean(route.densityWarning),
+      });
+    } catch (err) {
+      return Object.freeze({
+        boundAllocationId: typeof record?.boundAllocationId === 'string' ? record.boundAllocationId : null,
+        activeAllocationId: null,
+        mode: 'multi_exit',
+        role: 'primary',
+        health: 'unhealthy',
+        countryCode: null,
+        regionLabel: null,
+        egressIpMasked: null,
+        localPort: null,
+        failoverActive: true,
+        failoverReason: err?.code || 'PRIMARY_EXIT_UNAVAILABLE',
+        lockedUntilMs: null,
+        familyCount: 0,
+        densityThreshold: 3,
+        densityWarning: false,
+        unavailableError: err?.message || '主出口不可用',
+      });
+    }
+  }
+
+  function reportAccountTransportResult(route, { ok = true, error = null } = {}) {
+    if (!exitPoolScheduler || !exitPoolScheduler.hasExitPool?.()) return;
+    if (!route || route.mode !== 'multi_exit' || route.failoverActive) return;
+    if (!route.activeAllocationId || environmentModeProvider() === 'own_network') return;
+    try {
+      exitPoolScheduler.recordTransportResult(route.activeAllocationId, { ok, error });
+    } catch {}
   }
 
   function upstreamHttp(opts = {}) {
@@ -1498,6 +1826,7 @@ export function createWorkbenchAccountManager({
     state.antigravityComposerCapsule = state.antigravityComposerCapsule === true;
     state.codexComposerCapsule = state.codexComposerCapsule === true;
     state.floatingQuotaCard = state.floatingQuotaCard === true;
+    state.strictExitDensityCap = state.strictExitDensityCap === true;
     const cutoffMs = currentMs() - RECYCLE_BIN_RETENTION_MS;
     state.deletedAccounts = (Array.isArray(state.deletedAccounts) ? state.deletedAccounts : [])
       .filter(entry => entry && typeof entry === 'object' && entry.record && supportedAppSet.has(canonicalAppId(entry.originalAppId || entry.record.appId)))
@@ -2041,6 +2370,8 @@ export function createWorkbenchAccountManager({
           accounts: parsed.accounts,
           deletedAccounts: Array.isArray(parsed.deletedAccounts) ? parsed.deletedAccounts : [],
           activeByApp: parsed.activeByApp,
+          retiredSlotsByApp: normalizeRetiredSlotsMap(parsed.retiredSlotsByApp),
+          nextSlotSeqByApp: normalizeNextSlotSeqMap(parsed.nextSlotSeqByApp),
           totpEntries: Array.isArray(parsed.totpEntries) ? parsed.totpEntries : [],
           totpHistory: Array.isArray(parsed.totpHistory) ? parsed.totpHistory : [],
           groups: Array.isArray(parsed.groups) ? parsed.groups : [],
@@ -2053,11 +2384,15 @@ export function createWorkbenchAccountManager({
           antigravityComposerCapsule: parsed.antigravityComposerCapsule === true,
           codexComposerCapsule: parsed.codexComposerCapsule === true,
           floatingQuotaCard: parsed.floatingQuotaCard === true,
+          strictExitDensityCap: parsed.strictExitDensityCap === true,
         };
         pruneDroppedApps();
         let backfilledDeviceIdentity = false;
         for (const rec of state.accounts) {
           if (rec && typeof rec === 'object') {
+            if (typeof rec.boundAllocationId === 'string' && !EXIT_ALLOCATION_UUID_RE.test(rec.boundAllocationId)) {
+              rec.boundAllocationId = null;
+            }
             const missingMediaSalt = !rec.deviceIdentity?.mediaDeviceIdSalt;
             const normId = normalizeDeviceIdentity(rec.deviceIdentity);
             if (normId) {
@@ -2082,6 +2417,8 @@ export function createWorkbenchAccountManager({
         accounts: [],
         deletedAccounts: [],
         activeByApp: {},
+        retiredSlotsByApp: {},
+        nextSlotSeqByApp: {},
         totpEntries: [],
         totpHistory: [],
         groups: [],
@@ -2092,6 +2429,7 @@ export function createWorkbenchAccountManager({
         antigravityComposerCapsule: false,
         codexComposerCapsule: false,
         floatingQuotaCard: false,
+        strictExitDensityCap: false,
       };
       loaded = true;
     }
@@ -2118,28 +2456,92 @@ export function createWorkbenchAccountManager({
     return alias;
   }
 
+  function projectOne(item) {
+    return projectAccount(
+      item,
+      state.activeByApp[item.appId] || null,
+      state.groups,
+      safeProjectExitBinding(item),
+    );
+  }
+
+  function reconcileStickyExitBindings({ skipSave = false } = {}) {
+    ensureLoaded();
+    if (!exitPoolScheduler || !exitPoolScheduler.hasExitPool?.()) return false;
+    const pool = exitPoolScheduler.getPoolStatus({ accounts: state.accounts });
+    const primaries = Array.isArray(pool?.exits) ? pool.exits.filter(item => item && item.role === 'primary') : [];
+    if (primaries.length === 0) return false;
+    const primaryIds = new Set(primaries.map(item => item.allocationId));
+    let dirty = false;
+    for (const rec of state.accounts) {
+      if (!rec || typeof rec !== 'object') continue;
+      if (rec.boundAllocationId && primaryIds.has(rec.boundAllocationId)) continue;
+      let chosen = null;
+      try {
+        const pick = exitPoolScheduler.selectPrimaryForNewAccount({
+          provider: rec.appId,
+          accounts: state.accounts,
+          strictExitDensityCap: false,
+          excludeAccountId: rec.id,
+        });
+        chosen = pick?.exit || null;
+      } catch {
+        chosen = primaries.find(item => item.health === 'healthy') || primaries[0] || null;
+      }
+      if (chosen?.allocationId && rec.boundAllocationId !== chosen.allocationId) {
+        rec.boundAllocationId = chosen.allocationId;
+        dirty = true;
+      }
+    }
+    if (dirty && !skipSave) {
+      try { saveVault(); } catch {}
+    }
+    return dirty;
+  }
+
+  function onExitPoolUpdated() {
+    ensureLoaded();
+    return reconcileStickyExitBindings();
+  }
+
   function list(appId = null) {
     ensureLoaded();
     hydratePlaceholderIdentities();
+    reconcileStickyExitBindings();
     const filterApp = appId ? assertAppId(appId) : null;
     const filtered = state.accounts
       .filter(item => !filterApp || item.appId === filterApp)
-      .map(item => projectAccount(item, state.activeByApp[item.appId] || null, state.groups));
+      .map(projectOne);
+    const nextSlotByApp = {};
+    for (const webAppId of webContainerApps) {
+      const existingIds = new Set(state.accounts.filter(item => item && item.appId === webAppId).map(item => item.id));
+      const retiredIds = new Set(Array.isArray(state.retiredSlotsByApp?.[webAppId]) ? state.retiredSlotsByApp[webAppId] : []);
+      if (!existingIds.has('main') && !retiredIds.has('main')) {
+        nextSlotByApp[webAppId] = 'main';
+      } else {
+        let seq = getNextWebSlotSeq(webAppId);
+        while (seq < 10_000 && (existingIds.has(`${webAppId}-${seq}`) || retiredIds.has(`${webAppId}-${seq}`))) {
+          seq += 1;
+        }
+        nextSlotByApp[webAppId] = `${webAppId}-${seq}`;
+      }
+    }
     return Object.freeze({
       accounts: Object.freeze(filtered),
       activeByApp: Object.freeze({ ...state.activeByApp }),
       groups: Object.freeze(state.groups.map(g => ({ ...g, accountKeys: [...(g.accountKeys || [])] }))),
+      nextSlotByApp: Object.freeze(nextSlotByApp),
     });
   }
 
-  function upsertRecord(record) {
+  function upsertRecord(record, { allowExplicitOverwrite = false } = {}) {
     ensureLoaded();
     const resolvedIncomingEmail = extractDisplayEmail(record);
     const incomingViewerId = extractRecordViewerId(record);
     const match = findCanonicalAccountMatch(record.appId, {
       ...record,
       ...(resolvedIncomingEmail ? { email: resolvedIncomingEmail } : {}),
-    }, { allowExplicitOverwrite: true });
+    }, { allowExplicitOverwrite: Boolean(allowExplicitOverwrite && !resolvedIncomingEmail) });
     let resolvedId = record.id;
     if (match) {
       const idx = match.index;
@@ -2235,6 +2637,11 @@ export function createWorkbenchAccountManager({
         verifyProfileKey: VERIFY_PROFILE_KEY_PATTERN.test(String(record.verifyProfileKey || ''))
           ? record.verifyProfileKey
           : (VERIFY_PROFILE_KEY_PATTERN.test(String(existing.verifyProfileKey || '')) ? existing.verifyProfileKey : null),
+        boundAllocationId: typeof record.boundAllocationId === 'string' && EXIT_ALLOCATION_UUID_RE.test(record.boundAllocationId)
+          ? record.boundAllocationId
+          : (typeof existing.boundAllocationId === 'string' && EXIT_ALLOCATION_UUID_RE.test(existing.boundAllocationId)
+            ? existing.boundAllocationId
+            : null),
         extraMeta: mergedExtraMeta,
         createdAt: existing.createdAt || record.createdAt || currentIso(),
         updatedAt: record.updatedAt || currentIso(),
@@ -2249,15 +2656,23 @@ export function createWorkbenchAccountManager({
       if (countForApp >= MAX_ACCOUNTS_PER_APP) {
         throw fail('ACCOUNT_LIMIT_REACHED', `单个应用最多托管 ${MAX_ACCOUNTS_PER_APP} 个账号。`);
       }
+      if (state.accounts.some(item => item.appId === record.appId && item.id === resolvedId)) {
+        resolvedId = allocateAliasCandidate(
+          record.appId,
+          { email: resolvedIncomingEmail || record.email || null, label: record.label || '' },
+          null,
+        );
+      }
       const nextExtraMeta = {
         ...(record.extraMeta || {}),
         ...(incomingViewerId ? { viewerId: incomingViewerId } : {}),
       };
-      const finalLabel = resolvedIncomingEmail && isPlaceholderAccountLabel(record.label, record.id)
+      const isOrigPlaceholder = isPlaceholderAccountLabel(record.label, record.id);
+      const finalLabel = resolvedIncomingEmail && isOrigPlaceholder
         ? resolvedIncomingEmail
-        : (!resolvedIncomingEmail && record.appId === 'metamuse' && incomingViewerId && isPlaceholderAccountLabel(record.label, record.id))
+        : (!resolvedIncomingEmail && record.appId === 'metamuse' && incomingViewerId && isOrigPlaceholder)
           ? `Meta Muse · ID ${incomingViewerId}`
-          : record.label;
+          : (isOrigPlaceholder && record.label === record.id ? resolvedId : record.label);
       const stableDeviceIdentity = normalizeDeviceIdentity(record.deviceIdentity) || generateDeviceIdentity();
       state.accounts.push({
         tags: [],
@@ -2265,8 +2680,13 @@ export function createWorkbenchAccountManager({
         credits: [],
         switchHistory: [],
         lastError: null,
+        boundAllocationId: null,
         ...record,
+        id: resolvedId,
         deviceIdentity: stableDeviceIdentity,
+        boundAllocationId: typeof record.boundAllocationId === 'string' && EXIT_ALLOCATION_UUID_RE.test(record.boundAllocationId)
+          ? record.boundAllocationId
+          : null,
         ...(VERIFY_PROFILE_KEY_PATTERN.test(String(record.verifyProfileKey || ''))
           ? { verifyProfileKey: record.verifyProfileKey }
           : { verifyProfileKey: null }),
@@ -2281,17 +2701,21 @@ export function createWorkbenchAccountManager({
       state.activeByApp[record.appId] = resolvedId;
     }
     saveVault();
-    return projectAccount(
+    return projectOne(
       state.accounts.find(item => item.appId === record.appId && item.id === resolvedId),
-      state.activeByApp[record.appId],
-      state.groups,
     );
   }
 
   function add({ appId, alias = 'main', label = '', email = '', plan = '', source = 'manual' } = {}) {
     ensureLoaded();
     const normalizedApp = assertAppId(appId);
-    const id = assertAlias(alias);
+    const requestedId = assertAlias(alias);
+    const activeSameApp = state.accounts.filter(item => item.appId === normalizedApp);
+    const retiredSet = new Set(Array.isArray(state.retiredSlotsByApp?.[normalizedApp]) ? state.retiredSlotsByApp[normalizedApp] : []);
+    let id = requestedId;
+    if (webContainerApps.has(normalizedApp) && !activeSameApp.some(item => item.id === id) && retiredSet.has(id)) {
+      id = allocateNextWebContainerSlot(normalizedApp);
+    }
     const allowedSources = [
       'manual',
       'local-import',
@@ -2313,7 +2737,7 @@ export function createWorkbenchAccountManager({
     const matched = findCanonicalAccountMatch(
       normalizedApp,
       { id, appId: normalizedApp, email: cleanEmail || null },
-      { explicitAlias: id, allowExplicitOverwrite: true },
+      { explicitAlias: id, allowExplicitOverwrite: false },
     );
     if (matched) {
       const existing = matched.record;
@@ -2378,6 +2802,7 @@ export function createWorkbenchAccountManager({
     tags = [],
     note = '',
     extraMeta = {},
+    boundAllocationId = undefined,
   } = {}) {
     ensureLoaded();
     const normalizedApp = assertAppId(appId);
@@ -2435,6 +2860,7 @@ export function createWorkbenchAccountManager({
       projectId: projectId || null,
       snapshot: null,
       extraMeta: mergedExtra,
+      ...(boundAllocationId !== undefined ? { boundAllocationId } : {}),
       verificationUrl: safeVerifyUrl,
       verifyProfileKey: VERIFY_PROFILE_KEY_PATTERN.test(String(verifyProfileKey || '')) ? verifyProfileKey : null,
       lastError: safeStatus === 'ready' ? null : (lastError ? cleanText(String(lastError), 140) : null),
@@ -2481,39 +2907,424 @@ export function createWorkbenchAccountManager({
     return null;
   }
 
+  function readJwtExpMs(token) {
+    const p = decodeJwtPayload(token);
+    const exp = Number(p?.exp);
+    return Number.isFinite(exp) && exp > 0 ? exp * 1000 : null;
+  }
+
+  function readJwtIatMs(token) {
+    const p = decodeJwtPayload(token);
+    const iat = Number(p?.iat);
+    return Number.isFinite(iat) && iat > 0 ? iat * 1000 : null;
+  }
+
+  function parseFlexibleExpiryMs(raw) {
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+      return raw > 1e12 ? raw : raw * 1000;
+    }
+    if (typeof raw === 'string' && raw.trim()) {
+      const n = Number(raw.trim());
+      if (Number.isFinite(n) && n > 0) return n > 1e12 ? n : n * 1000;
+      const parsed = Date.parse(raw.trim());
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+    return null;
+  }
+
+  function resolveTokenEffectiveExpMs(accessToken, expiryValue = null) {
+    const explicitMs = parseFlexibleExpiryMs(expiryValue);
+    const jwtMs = readJwtExpMs(accessToken);
+    if (explicitMs !== null && jwtMs !== null) return Math.min(explicitMs, jwtMs);
+    if (jwtMs !== null) return jwtMs;
+    return explicitMs;
+  }
+
+  function shouldPreferDiskOverVault({ diskAtExp, vaultAtExp, diskRt, vaultRt, diskAt = '', vaultAt = '' }) {
+    if (diskAtExp !== null && vaultAtExp !== null) {
+      if (diskAtExp < vaultAtExp) return { absorb: false, promoteTokens: false };
+      if (diskAtExp > vaultAtExp) return { absorb: true, promoteTokens: true };
+      const changed = Boolean((diskRt && vaultRt && diskRt !== vaultRt) || (diskAt && vaultAt && diskAt !== vaultAt));
+      return { absorb: true, promoteTokens: changed };
+    }
+    if (vaultAtExp !== null && vaultAtExp > currentMs() && diskAtExp === null) {
+      return { absorb: false, promoteTokens: false };
+    }
+    if (diskAtExp !== null && vaultAtExp === null) {
+      if (diskAtExp <= currentMs()) return { absorb: false, promoteTokens: false };
+      return { absorb: true, promoteTokens: true };
+    }
+    const changed = Boolean((diskRt && diskRt !== vaultRt) || (diskAt && diskAt !== vaultAt));
+    return { absorb: true, promoteTokens: changed };
+  }
+
+  function buildMergedCodexAuthBuffer(record) {
+    if (!record || typeof record !== 'object') return null;
+    const targetIdPayload = decodeJwtPayload(record.idToken);
+    const targetAuthMeta = targetIdPayload?.['https://api.openai.com/auth'];
+    const targetEmail = normalizeEmail(record.email);
+    const targetAccountId = cleanText(record.extraMeta?.accountId || targetAuthMeta?.chatgpt_account_id || '', 96) || null;
+    const fieldEmail = normalizeEmail(targetIdPayload?.email);
+    const fieldConflict = Boolean(targetEmail && fieldEmail && fieldEmail !== targetEmail);
+
+    let snapBuf = null;
+    let parsedSnap = null;
+    let snapConflict = false;
+    if (record.snapshot?.kind === 'file' && typeof record.snapshot.payloadBase64 === 'string') {
+      snapBuf = Buffer.from(record.snapshot.payloadBase64, 'base64');
+      parsedSnap = parseJsonObject(snapBuf);
+      const snapId = extractCodexIdentityFromBuffer(snapBuf);
+      snapConflict = Boolean(
+        (targetEmail && snapId.email && snapId.email !== targetEmail)
+        || (targetAccountId && snapId.accountId && snapId.accountId !== targetAccountId),
+      );
+    }
+
+    const hasCleanFields = Boolean(record.oauthToken || record.refreshToken || record.idToken) && !fieldConflict;
+    if ((snapConflict || fieldConflict) && !hasCleanFields) {
+      throw fail('ACCOUNT_SWITCH_FAILED', '检测到该 Codex 账号凭据与目标邮箱不一致，已拒绝写入错号，请重新导入或通过 OAuth 重新授权该槽位。');
+    }
+
+    const snapObj = !snapConflict && parsedSnap ? parsedSnap : null;
+    const snapTokens = snapObj?.tokens && typeof snapObj.tokens === 'object' ? snapObj.tokens : {};
+    const vaultAtExp = resolveTokenEffectiveExpMs(record.oauthToken, record.tokenExpiry);
+    const snapAtExp = resolveTokenEffectiveExpMs(snapTokens.access_token, null);
+    const vaultAtIat = readJwtIatMs(record.oauthToken);
+    const snapAtIat = readJwtIatMs(snapTokens.access_token);
+    const rtDiverged = Boolean(record.refreshToken && snapTokens.refresh_token !== record.refreshToken);
+    const atDiverged = Boolean(record.oauthToken && snapTokens.access_token !== record.oauthToken);
+    const snapAtExpired = Boolean(snapAtExp !== null && snapAtExp <= currentMs());
+    const vaultNewer = Boolean(vaultAtExp !== null && (snapAtExp === null || vaultAtExp > snapAtExp))
+      || Boolean(vaultAtIat !== null && snapAtIat !== null && vaultAtIat > snapAtIat);
+
+    const vaultShouldOverlay = hasCleanFields && (
+      !snapObj
+      || !snapTokens.access_token
+      || snapAtExpired
+      || vaultNewer
+      || (rtDiverged && (vaultAtExp === null || snapAtExp === null || vaultAtExp >= snapAtExp))
+    );
+
+    if (vaultShouldOverlay) {
+      const merged = snapObj ? { ...snapObj } : { auth_mode: 'chatgpt', OPENAI_API_KEY: null };
+      merged.auth_mode = merged.auth_mode || 'chatgpt';
+      if (!Object.hasOwn(merged, 'OPENAI_API_KEY')) merged.OPENAI_API_KEY = null;
+      merged.tokens = {
+        ...snapTokens,
+        ...(record.idToken ? { id_token: record.idToken } : {}),
+        ...(record.oauthToken ? { access_token: record.oauthToken } : {}),
+        ...(record.refreshToken ? { refresh_token: record.refreshToken } : {}),
+        ...(targetAccountId ? { account_id: targetAccountId } : {}),
+      };
+      merged.last_refresh = currentIso();
+      return Buffer.from(JSON.stringify(merged, null, 2), 'utf8');
+    }
+    return snapObj ? snapBuf : null;
+  }
+
+  function syncCodexSnapshotWithTokens(record, { targetPath = null, syncActiveDisk = false } = {}) {
+    if (!record || typeof record !== 'object') return null;
+    const primaryPath = targetPath || allowlistedSwitchTarget(record.appId) || record.snapshot?.targetPath || path.join(homeDir, '.codex', 'auth.json');
+    let buf = null;
+    try {
+      buf = buildMergedCodexAuthBuffer(record);
+    } catch {
+      return null;
+    }
+    if (!buf) return null;
+    record.snapshot = {
+      kind: 'file',
+      targetPath: primaryPath,
+      payloadBase64: buf.toString('base64'),
+    };
+    if (syncActiveDisk && state.activeByApp[record.appId] === record.id) {
+      const cliPath = path.join(homeDir, '.codex-cli', 'auth.json');
+      const candidates = primaryPath === cliPath ? [primaryPath] : [primaryPath, cliPath];
+      for (const diskPath of candidates) {
+        try {
+          if (!existsSync(diskPath)) continue;
+          const diskId = extractCodexIdentityFromBuffer(readFileSync(diskPath));
+          if (codexIdentityMatchesRecord(diskId, record)) {
+            atomicWriteBuffer(diskPath, buf);
+          }
+        } catch {}
+      }
+    }
+    return buf;
+  }
+
+  function absorbDiskCodexSnapshotToPrevAccount(prevAccount, diskPath) {
+    if (!prevAccount || !diskPath || !existsSync(diskPath)) return false;
+    try {
+      const diskBuf = readFileSync(diskPath);
+      const diskObj = parseJsonObject(diskBuf);
+      if (!diskObj) return false;
+      const diskId = extractCodexIdentityFromAuthObject(diskObj);
+      if (!codexIdentityMatchesRecord(diskId, prevAccount)) return false;
+      const diskRt = cleanText(diskObj?.tokens?.refresh_token || '', 4096);
+      if (prevAccount.refreshToken && !diskRt) return false;
+      const diskAt = cleanText(diskObj?.tokens?.access_token || '', 8192);
+      if (!diskRt && !diskAt) return false;
+      const diskAtExp = resolveTokenEffectiveExpMs(diskAt, null);
+      const vaultAtExp = resolveTokenEffectiveExpMs(prevAccount.oauthToken, prevAccount.tokenExpiry);
+      const decision = shouldPreferDiskOverVault({
+        diskAtExp,
+        vaultAtExp,
+        diskRt,
+        vaultRt: prevAccount.refreshToken,
+        diskAt,
+        vaultAt: prevAccount.oauthToken || '',
+      });
+      if (!decision.absorb) return false;
+      prevAccount.snapshot = {
+        kind: 'file',
+        targetPath: diskPath,
+        payloadBase64: diskBuf.toString('base64'),
+      };
+      if (decision.promoteTokens) {
+        if (diskAt) prevAccount.oauthToken = diskAt;
+        prevAccount.refreshToken = diskRt;
+        if (typeof diskObj?.tokens?.id_token === 'string' && diskObj.tokens.id_token.trim()) {
+          prevAccount.idToken = diskObj.tokens.id_token.trim();
+        }
+        if (diskAtExp !== null) {
+          prevAccount.tokenExpiry = new Date(diskAtExp).toISOString();
+        }
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function buildMergedClaudeCreds(record, existingCredsObj = null) {
+    if (!record || typeof record !== 'object') return null;
+    const snapParsed = typeof record.snapshot?.payloadBase64 === 'string'
+      ? parseJsonObject(Buffer.from(record.snapshot.payloadBase64, 'base64'))
+      : null;
+    const snapOauth = record.snapshot?.claudeAiOauth || snapParsed?.claudeAiOauth || null;
+    const baseObj = {
+      ...(snapParsed && typeof snapParsed === 'object' ? snapParsed : {}),
+      ...(existingCredsObj && typeof existingCredsObj === 'object' ? existingCredsObj : {}),
+    };
+    const prevOauth = snapOauth && typeof snapOauth === 'object' ? { ...snapOauth } : {};
+    if (!record.oauthToken && !record.refreshToken && !Object.keys(prevOauth).length) return null;
+    const explicitExpMs = parseFlexibleExpiryMs(record.tokenExpiry);
+    const snapExpMs = parseFlexibleExpiryMs(prevOauth.expiresAt);
+    const rtDiverged = Boolean(record.refreshToken && prevOauth.refreshToken !== record.refreshToken);
+    const atDiverged = Boolean(record.oauthToken && prevOauth.accessToken !== record.oauthToken);
+    const shouldOverlay = Boolean(
+      (record.oauthToken || record.refreshToken)
+      && (
+        !prevOauth.accessToken
+        || (snapExpMs !== null && snapExpMs <= currentMs())
+        || (explicitExpMs !== null && (snapExpMs === null || explicitExpMs >= snapExpMs))
+        || rtDiverged
+        || (atDiverged && explicitExpMs === null && (snapExpMs === null || snapExpMs <= currentMs()))
+      ),
+    );
+    const mergedOauth = {
+      ...prevOauth,
+      ...(shouldOverlay && record.oauthToken ? { accessToken: record.oauthToken } : {}),
+      ...(shouldOverlay && record.refreshToken ? { refreshToken: record.refreshToken } : {}),
+      ...(shouldOverlay && explicitExpMs !== null ? { expiresAt: explicitExpMs } : {}),
+      ...(record.plan && !prevOauth.subscriptionType ? { subscriptionType: record.plan } : {}),
+    };
+    baseObj.claudeAiOauth = mergedOauth;
+    return {
+      credsObj: baseObj,
+      claudeAiOauth: mergedOauth,
+      buf: Buffer.from(JSON.stringify(baseObj, null, 2), 'utf8'),
+    };
+  }
+
+  function syncClaudeCodeSnapshotWithTokens(record, baseCredsObj = null) {
+    if (!record || typeof record !== 'object') return null;
+    const snapOauthAcct = record.snapshot?.oauthAccount || null;
+    if (snapOauthAcct?.emailAddress && targetEmailConflicts(snapOauthAcct.emailAddress, record)) return null;
+    const built = buildMergedClaudeCreds(record, baseCredsObj);
+    if (!built) return null;
+    const credsPath = path.join(homeDir, '.claude', '.credentials.json');
+    record.snapshot = {
+      kind: 'claude-code-dual',
+      targetPath: record.snapshot?.targetPath || credsPath,
+      payloadBase64: built.buf.toString('base64'),
+      claudeAiOauth: built.claudeAiOauth,
+      oauthAccount: snapOauthAcct || record.extraMeta?.claudeOauthAccount || null,
+      ...(record.snapshot?.keychainBacked ? { keychainBacked: true } : {}),
+    };
+    return built;
+  }
+
+  function buildMergedKiroBuffer(record) {
+    if (!record || typeof record !== 'object') return null;
+    const snapBuf = record.snapshot?.kind === 'file' && typeof record.snapshot.payloadBase64 === 'string'
+      ? Buffer.from(record.snapshot.payloadBase64, 'base64')
+      : null;
+    const snapObj = snapBuf ? parseJsonObject(snapBuf) : null;
+    const snapConflict = Boolean(snapObj && targetEmailConflicts(snapObj.email, record));
+    if (snapConflict && !(record.oauthToken || record.refreshToken)) {
+      throw fail('ACCOUNT_SWITCH_FAILED', '检测到该 Kiro 账号快照与目标邮箱不一致，已拒绝写入，请重新授权或导入。');
+    }
+    const base = !snapConflict && snapObj ? { ...snapObj } : {};
+    if (!(record.oauthToken || record.refreshToken) && !Object.keys(base).length) return null;
+    const vaultExpMs = parseFlexibleExpiryMs(record.tokenExpiry);
+    const snapExpMs = parseFlexibleExpiryMs(base.expiresAt);
+    const rtDiverged = Boolean(record.refreshToken && base.refreshToken !== record.refreshToken);
+    const atDiverged = Boolean(record.oauthToken && base.accessToken !== record.oauthToken);
+    const shouldOverlay = Boolean(
+      (record.oauthToken || record.refreshToken)
+      && (
+        snapConflict
+        || !base.accessToken
+        || (snapExpMs !== null && snapExpMs <= currentMs())
+        || (vaultExpMs !== null && (snapExpMs === null || vaultExpMs >= snapExpMs))
+        || rtDiverged
+        || (atDiverged && vaultExpMs === null && (snapExpMs === null || snapExpMs <= currentMs()))
+      ),
+    );
+    const nextPayload = shouldOverlay ? {
+      ...base,
+      ...(record.oauthToken ? { accessToken: record.oauthToken } : {}),
+      ...(record.refreshToken ? { refreshToken: record.refreshToken } : {}),
+      ...(record.tokenExpiry ? { expiresAt: record.tokenExpiry } : {}),
+      authMethod: base.authMethod || record.extraMeta?.authMethod || record.plan || 'Builder ID',
+      region: base.region || record.extraMeta?.region || 'us-east-1',
+      ...(record.extraMeta?.profileArn ? { profileArn: record.extraMeta.profileArn } : {}),
+      ...(record.extraMeta?.startUrl ? { startUrl: record.extraMeta.startUrl } : {}),
+      ...(record.email ? { email: record.email } : {}),
+    } : base;
+    return Buffer.from(JSON.stringify(nextPayload, null, 2), 'utf8');
+  }
+
+  function syncKiroSnapshotWithTokens(record) {
+    if (!record || typeof record !== 'object') return null;
+    let buf = null;
+    try { buf = buildMergedKiroBuffer(record); } catch { return null; }
+    if (!buf) return null;
+    const kiroTokenPath = allowlistedSwitchTarget('kiro') || record.snapshot?.targetPath || path.join(homeDir, '.aws', 'sso', 'cache', 'kiro-auth-token.json');
+    record.snapshot = {
+      kind: 'file',
+      targetPath: kiroTokenPath,
+      payloadBase64: buf.toString('base64'),
+      ...(record.snapshot?.companionPath ? { companionPath: record.snapshot.companionPath } : {}),
+      ...(record.snapshot?.companionBase64 ? { companionBase64: record.snapshot.companionBase64 } : {}),
+    };
+    return buf;
+  }
+
+  function buildMergedGeminiOauthBuffer(record) {
+    if (!record || typeof record !== 'object') return null;
+    const snapOauthBuf = record.snapshot?.oauthBase64 ? Buffer.from(record.snapshot.oauthBase64, 'base64') : null;
+    const snapOauthObj = snapOauthBuf ? parseJsonObject(snapOauthBuf) : null;
+    const snapOauthEmail = decodeJwtPayload(snapOauthObj?.id_token)?.email || null;
+    const snapConflict = targetEmailConflicts(snapOauthEmail || record.snapshot?.email, record);
+    const base = !snapConflict && snapOauthObj ? { ...snapOauthObj } : {};
+    if (!(record.oauthToken || record.refreshToken) && !Object.keys(base).length) return null;
+    const vaultExpMs = parseFlexibleExpiryMs(record.tokenExpiry);
+    const snapExpMs = parseFlexibleExpiryMs(base.expiry_date);
+    const rtDiverged = Boolean(record.refreshToken && base.refresh_token !== record.refreshToken);
+    const atDiverged = Boolean(record.oauthToken && base.access_token !== record.oauthToken);
+    const shouldOverlay = Boolean(
+      (record.oauthToken || record.refreshToken)
+      && (
+        snapConflict
+        || !base.access_token
+        || (snapExpMs !== null && snapExpMs <= currentMs())
+        || (vaultExpMs !== null && (snapExpMs === null || vaultExpMs >= snapExpMs))
+        || rtDiverged
+        || (atDiverged && vaultExpMs === null && (snapExpMs === null || snapExpMs <= currentMs()))
+      ),
+    );
+    const nextPayload = shouldOverlay ? {
+      ...base,
+      ...(record.oauthToken ? { access_token: record.oauthToken } : {}),
+      ...(record.refreshToken ? { refresh_token: record.refreshToken } : {}),
+      ...(record.idToken ? { id_token: record.idToken } : {}),
+      ...(vaultExpMs !== null ? { expiry_date: vaultExpMs } : {}),
+      token_type: base.token_type || 'Bearer',
+    } : base;
+    return Buffer.from(JSON.stringify(nextPayload, null, 2), 'utf8');
+  }
+
+  function syncGeminiCliSnapshotWithTokens(record) {
+    if (!record || typeof record !== 'object') return null;
+    const buf = buildMergedGeminiOauthBuffer(record);
+    if (!buf) return null;
+    const oauthPath = record.snapshot?.oauthPath || path.join(homeDir, '.gemini', 'oauth_creds.json');
+    const acctPath = record.snapshot?.accountsPath || path.join(homeDir, '.gemini', 'google_accounts.json');
+    record.snapshot = {
+      kind: 'gemini-cli-dual',
+      oauthPath,
+      accountsPath: acctPath,
+      oauthBase64: buf.toString('base64'),
+      accountsBase64: record.snapshot?.accountsBase64 || null,
+      email: record.email || record.snapshot?.email || null,
+    };
+    return buf;
+  }
+
+  const isSqliteBusyErr = err => {
+    const rawCode = typeof err?.code === 'string' ? err.code.toUpperCase() : '';
+    const errStr = `${rawCode} ${String(err?.errstr || '')} ${String(err?.message || '')}`;
+    return rawCode === 'SQLITE_BUSY' || rawCode === 'SQLITE_LOCKED' || /database is locked|database table is locked|SQLITE_BUSY/i.test(errStr);
+  };
+
+  const syncSleep = ms => {
+    const delay = Math.max(0, Math.min(2000, Number(ms) || 0));
+    if (!delay) return;
+    try {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
+    } catch {}
+  };
+
+  const withVscdbRetry = fn => {
+    try {
+      return fn();
+    } catch (err) {
+      if (!isSqliteBusyErr(err)) throw err;
+      syncSleep(vscdbRetryDelayMs);
+      return fn();
+    }
+  };
+
   function readVscdbKeys(dbPath, keyNames) {
     const sqliteMod = loadSqliteModule();
     if (!sqliteMod || !existsSync(dbPath)) return {};
-    const db = new sqliteMod.DatabaseSync(dbPath, { open: true, readOnly: true });
-    try {
-      const placeholders = keyNames.map(() => '?').join(',');
-      const rows = db.prepare(`SELECT key, value FROM ItemTable WHERE key IN (${placeholders})`).all(...keyNames);
-      const out = {};
-      for (const row of rows) out[row.key] = row.value == null ? '' : String(row.value);
-      return out;
-    } finally {
-      db.close();
-    }
+    return withVscdbRetry(() => {
+      const db = new sqliteMod.DatabaseSync(dbPath, { open: true, readOnly: true });
+      try {
+        const placeholders = keyNames.map(() => '?').join(',');
+        const rows = db.prepare(`SELECT key, value FROM ItemTable WHERE key IN (${placeholders})`).all(...keyNames);
+        const out = {};
+        for (const row of rows) out[row.key] = row.value == null ? '' : String(row.value);
+        return out;
+      } finally {
+        db.close();
+      }
+    });
   }
 
   function writeVscdbKeys(dbPath, updates) {
     const sqliteMod = loadSqliteModule();
     if (!sqliteMod || !existsSync(dbPath)) return false;
-    const db = new sqliteMod.DatabaseSync(dbPath);
-    try {
-      db.exec('BEGIN IMMEDIATE');
-      const upsert = db.prepare('INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)');
-      for (const [k, v] of Object.entries(updates)) {
-        if (typeof v === 'string') upsert.run(k, v);
+    return withVscdbRetry(() => {
+      const db = new sqliteMod.DatabaseSync(dbPath);
+      try {
+        db.exec('BEGIN IMMEDIATE');
+        const upsert = db.prepare('INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)');
+        for (const [k, v] of Object.entries(updates)) {
+          if (typeof v === 'string') upsert.run(k, v);
+        }
+        db.exec('COMMIT');
+        return true;
+      } catch (err) {
+        try { db.exec('ROLLBACK'); } catch {}
+        throw err;
+      } finally {
+        db.close();
       }
-      db.exec('COMMIT');
-      return true;
-    } catch (err) {
-      try { db.exec('ROLLBACK'); } catch {}
-      throw err;
-    } finally {
-      db.close();
-    }
+    });
   }
 
   async function probeLocalApp(appId) {
@@ -3098,18 +3909,23 @@ export function createWorkbenchAccountManager({
 
   function allocateAliasCandidate(appId, cand, preferredAlias = null) {
     const usedIds = new Set(state.accounts.filter(item => item.appId === appId).map(item => item.id));
-    if (preferredAlias && !usedIds.has(preferredAlias)) return preferredAlias;
-    if (!usedIds.has('main') && (cand.isActiveHint || usedIds.size === 0)) return 'main';
+    const retiredIds = new Set(Array.isArray(state.retiredSlotsByApp?.[appId]) ? state.retiredSlotsByApp[appId] : []);
+    const isBlocked = alias => usedIds.has(alias) || retiredIds.has(alias);
+    if (preferredAlias && !isBlocked(preferredAlias)) return preferredAlias;
+    if (!isBlocked('main') && (cand.isActiveHint || usedIds.size === 0)) return 'main';
+    if (webContainerApps.has(appId)) {
+      return allocateNextWebContainerSlot(appId);
+    }
 
     const localPart = cand.email ? String(cand.email).split('@')[0] : (cand.label || '');
     let clean = String(localPart || '').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
     if (clean && !/^[a-z]/.test(clean)) clean = `a-${clean}`;
     const base = aliasPattern.test(clean.slice(0, 26)) ? clean.slice(0, 26) : sanitizeAliasCandidate(localPart, appId.slice(0, 8) || 'acct');
-    if (!usedIds.has(base)) return base;
+    if (!isBlocked(base)) return base;
     for (let n = 2; n < 200; n += 1) {
       const suffix = `-${n}`;
       const candidateId = `${base.slice(0, 32 - suffix.length)}${suffix}`;
-      if (!usedIds.has(candidateId)) return candidateId;
+      if (!isBlocked(candidateId)) return candidateId;
     }
     return sanitizeAliasCandidate('', 'acct');
   }
@@ -3456,7 +4272,15 @@ export function createWorkbenchAccountManager({
     });
   }
 
-  async function importToken({
+  async function importToken(params = {}) {
+    try {
+      return await importTokenInner(params);
+    } catch (err) {
+      throw normalizeAccountOperationError(err, { stage: 'import' });
+    }
+  }
+
+  async function importTokenInner({
     appId,
     alias = 'main',
     token = '',
@@ -3482,85 +4306,110 @@ export function createWorkbenchAccountManager({
       if (!cleanRefresh && !accessToken) {
         throw fail('TOKEN_INVALID', `请提供 ${normalizedApp === 'antigravity' ? 'Antigravity' : 'Gemini CLI'} Refresh Token（1//...）或有效 Access Token。`);
       }
-      const proxyUrl = effectiveProxyUrl();
+      const existingGoogleRec = state.accounts.find(a => a.appId === normalizedApp && a.id === id) || null;
+      const route = resolveAccountExitRoute({
+        appId: normalizedApp,
+        record: existingGoogleRec || { appId: normalizedApp, id, boundAllocationId: null },
+        assignIfMissing: Boolean(existingGoogleRec),
+        strictDensity: !existingGoogleRec && state.strictExitDensityCap,
+      });
+      const proxyUrl = route.proxyUrl;
       const allowDirect = effectiveDirectAllowed();
-      const exitGeo = effectiveExitGeo();
+      const exitGeo = route.exitGeo;
       if (!allowDirect && !proxyUrl && fetchImpl === globalThis.fetch) {
         throw fail('LOCAL_PROXY_NOT_READY', '安全通道代理尚未就绪，请先开启定途连接或切换自有网络。');
       }
       let tokenExpiry = null;
       let idToken = null;
-      if (cleanRefresh) {
-        const refreshed = normalizedApp === 'gemini-cli'
-          ? await refreshGeminiCliToken({ refreshToken: cleanRefresh, proxyUrl, allowDirect, exitGeo, fetchImpl })
-          : await refreshAntigravityToken({ refreshToken: cleanRefresh, proxyUrl, allowDirect, exitGeo, fetchImpl });
-        accessToken = refreshed.accessToken;
-        cleanRefresh = refreshed.refreshToken || cleanRefresh;
-        idToken = refreshed.idToken || null;
-        tokenExpiry = refreshed.expiry || null;
-      }
-      const uinfo = await fetchGoogleUserInfo({ accessToken, proxyUrl, allowDirect, exitGeo, fetchImpl }).catch(() => null);
-      let quotaMeta = null;
-      let quotaErr = null;
       try {
-        quotaMeta = await fetchAntigravityQuota({ accessToken, proxyUrl, allowDirect, exitGeo, fetchImpl, nowMs: currentMs(), onAudit: audit });
-      } catch (err) {
-        if (err?.code === 'LOCAL_PROXY_NOT_READY') throw err;
-        quotaErr = err;
-      }
-      const needsVerify = Boolean(
-        quotaMeta?.validationRequired
-        || quotaErr?.validationRequired
-        || quotaErr?.reason === 'VALIDATION_REQUIRED',
-      );
-      const resolvedVerifyUrl = needsVerify
-        ? sanitizeVerificationUrl(quotaMeta?.validationUrl || quotaErr?.validationUrl)
-        : null;
-      if (needsVerify) {
-        audit('account_verification_detected', {
-          stage: 'import_token',
-          reason: 'VALIDATION_REQUIRED',
-          validationRequired: true,
-          hasVerificationUrl: Boolean(resolvedVerifyUrl),
-          ...(resolvedVerifyUrl ? { hostname: extractSafeHostname(resolvedVerifyUrl) } : {}),
+        if (cleanRefresh) {
+          const refreshed = normalizedApp === 'gemini-cli'
+            ? await refreshGeminiCliToken({ refreshToken: cleanRefresh, proxyUrl, allowDirect, exitGeo, fetchImpl })
+            : await refreshAntigravityToken({ refreshToken: cleanRefresh, proxyUrl, allowDirect, exitGeo, fetchImpl });
+          accessToken = refreshed.accessToken;
+          cleanRefresh = refreshed.refreshToken || cleanRefresh;
+          idToken = refreshed.idToken || null;
+          tokenExpiry = refreshed.expiry || null;
+        }
+        const uinfo = await fetchGoogleUserInfo({ accessToken, proxyUrl, allowDirect, exitGeo, fetchImpl }).catch(() => null);
+        let quotaMeta = null;
+        let quotaErr = null;
+        try {
+          quotaMeta = await fetchAntigravityQuota({ accessToken, proxyUrl, allowDirect, exitGeo, fetchImpl, nowMs: currentMs(), onAudit: audit });
+        } catch (err) {
+          if (err?.code === 'LOCAL_PROXY_NOT_READY') throw err;
+          quotaErr = err;
+        }
+        if (quotaMeta) {
+          reportAccountTransportResult(route, { ok: true });
+        } else if (quotaErr) {
+          reportAccountTransportResult(route, { ok: false, error: quotaErr });
+        }
+        const needsVerify = Boolean(
+          quotaMeta?.validationRequired
+          || quotaErr?.validationRequired
+          || quotaErr?.reason === 'VALIDATION_REQUIRED',
+        );
+        const resolvedVerifyUrl = needsVerify
+          ? sanitizeVerificationUrl(quotaMeta?.validationUrl || quotaErr?.validationUrl)
+          : null;
+        if (needsVerify) {
+          audit('account_verification_detected', {
+            stage: 'import_token',
+            reason: 'VALIDATION_REQUIRED',
+            validationRequired: true,
+            hasVerificationUrl: Boolean(resolvedVerifyUrl),
+            ...(resolvedVerifyUrl ? { hostname: extractSafeHostname(resolvedVerifyUrl) } : {}),
+          });
+        }
+        const resolvedEmail = cleanText(email, 160) || uinfo?.email || null;
+        const saved = upsertAuthorizedAccount({
+          appId: normalizedApp,
+          alias: id,
+          label: cleanText(label, 80) || resolvedEmail || uinfo?.name || id,
+          email: resolvedEmail,
+          plan: cleanText(plan, 48) || quotaMeta?.plan || 'FREE',
+          oauthToken: accessToken,
+          refreshToken: cleanRefresh || null,
+          idToken,
+          tokenExpiry,
+          projectId: quotaMeta?.projectId || null,
+          credits: quotaMeta?.credits || [],
+          quotas: quotaMeta?.quotas || [],
+          modelQuotas: quotaMeta?.modelQuotas || [],
+          quotaState: needsVerify ? 'refresh_failed' : ((quotaMeta?.quotas?.length || quotaMeta?.modelQuotas?.length) ? 'synced' : 'local_detected'),
+          ...(needsVerify ? {
+            status: 'verification_required',
+            verificationUrl: resolvedVerifyUrl,
+            lastError: `${normalizedApp === 'gemini-cli' ? 'Gemini CLI' : 'Antigravity'} 账号需要完成验证（Verify）后才能继续使用，请在定途隔离浏览器中完成核验`,
+          } : {}),
+          source: 'token-import',
+          tags,
+          note,
+          ...(route.boundAllocationId ? { boundAllocationId: route.boundAllocationId } : {}),
         });
+        if (needsVerify && resolvedVerifyUrl) {
+          markVerificationUrlFresh(normalizedApp, saved.id, resolvedVerifyUrl);
+        } else if (!needsVerify) {
+          clearVerificationUrlFresh(normalizedApp, saved.id);
+        }
+        return Object.freeze({ account: saved, ...list(normalizedApp) });
+      } catch (err) {
+        reportAccountTransportResult(route, { ok: false, error: err });
+        throw err;
       }
-      const resolvedEmail = cleanText(email, 160) || uinfo?.email || null;
-      const saved = upsertAuthorizedAccount({
-        appId: normalizedApp,
-        alias: id,
-        label: cleanText(label, 80) || resolvedEmail || uinfo?.name || id,
-        email: resolvedEmail,
-        plan: cleanText(plan, 48) || quotaMeta?.plan || 'FREE',
-        oauthToken: accessToken,
-        refreshToken: cleanRefresh || null,
-        idToken,
-        tokenExpiry,
-        projectId: quotaMeta?.projectId || null,
-        credits: quotaMeta?.credits || [],
-        quotas: quotaMeta?.quotas || [],
-        modelQuotas: quotaMeta?.modelQuotas || [],
-        quotaState: needsVerify ? 'refresh_failed' : ((quotaMeta?.quotas?.length || quotaMeta?.modelQuotas?.length) ? 'synced' : 'local_detected'),
-        ...(needsVerify ? {
-          status: 'verification_required',
-          verificationUrl: resolvedVerifyUrl,
-          lastError: `${normalizedApp === 'gemini-cli' ? 'Gemini CLI' : 'Antigravity'} 账号需要完成验证（Verify）后才能继续使用，请在定途隔离浏览器中完成核验`,
-        } : {}),
-        source: 'token-import',
-        tags,
-        note,
-      });
-      if (needsVerify && resolvedVerifyUrl) {
-        markVerificationUrlFresh(normalizedApp, saved.id, resolvedVerifyUrl);
-      } else if (!needsVerify) {
-        clearVerificationUrlFresh(normalizedApp, saved.id);
-      }
-      return Object.freeze({ account: saved, ...list(normalizedApp) });
     }
 
     if (!accessToken && !cleanRefresh) {
       throw fail('TOKEN_INVALID', '请输入有效的账号 Token、Cookie 或凭据字符串。');
     }
+    const existingOtherRec = state.accounts.find(a => a.appId === normalizedApp && a.id === id) || null;
+    const otherRoute = resolveAccountExitRoute({
+      appId: normalizedApp,
+      record: existingOtherRec || { appId: normalizedApp, id, boundAllocationId: null },
+      assignIfMissing: Boolean(existingOtherRec),
+      strictDensity: !existingOtherRec && state.strictExitDensityCap,
+    });
     let resolvedEmail = cleanText(email, 160) || null;
     let resolvedPlan = cleanText(plan, 48) || null;
     let resolvedLabel = cleanText(label, 80) || resolvedEmail || id;
@@ -3569,12 +4418,18 @@ export function createWorkbenchAccountManager({
       extraMeta.sessionCookie = accessToken;
     } else if (normalizedApp === 'cursor' && accessToken.includes('%3A%3A')) {
       extraMeta.sessionCookie = accessToken;
-      accessToken = decodeURIComponent(accessToken).split('::').slice(1).join('::') || accessToken;
+      let decodedCursorToken = accessToken;
+      try {
+        decodedCursorToken = decodeURIComponent(accessToken);
+      } catch {
+        throw fail('TOKEN_INVALID', 'Cursor Session Token URL 编码格式无效，请重新复制。');
+      }
+      accessToken = decodedCursorToken.split('::').slice(1).join('::') || accessToken;
     }
 
     if (normalizedApp === 'copilot' && accessToken) {
       const mode = environmentModeProvider() === 'own_network' ? 'own_network' : 'safe_tunnel';
-      const proxyUrl = effectiveProxyUrl();
+      const proxyUrl = otherRoute.proxyUrl;
       const allowDirect = effectiveDirectAllowed();
       if (mode === 'own_network' || proxyUrl) {
         const userRes = await upstreamHttp({
@@ -3582,6 +4437,7 @@ export function createWorkbenchAccountManager({
           headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/vnd.github+json', 'User-Agent': GITHUB_COPILOT_USER_AGENT },
           proxyUrl,
           allowDirect,
+          exitGeo: otherRoute.exitGeo,
           fetchImpl,
         }).catch(() => null);
         if (userRes?.ok && userRes.data?.login) {
@@ -3593,6 +4449,7 @@ export function createWorkbenchAccountManager({
 
     const saved = upsertAuthorizedAccount({
       appId: normalizedApp,
+      ...(otherRoute.boundAllocationId ? { boundAllocationId: otherRoute.boundAllocationId } : {}),
       alias: id,
       label: resolvedLabel,
       email: resolvedEmail,
@@ -3610,7 +4467,12 @@ export function createWorkbenchAccountManager({
     const rec = state.accounts.find(item => item.appId === normalizedApp && item.id === targetId);
     if (rec && (accessToken || cleanRefresh || extraMeta.sessionCookie)) {
       await refreshSingleAccountQuota(rec, currentIso()).catch(() => false);
-      saveVault();
+      try {
+        saveVault();
+      } catch (err) {
+        if (err?.code === 'SECURE_STORE_UNAVAILABLE' || err?.code === 'SECURE_STORE_OPERATION_FAILED') throw err;
+        throw fail('CREDENTIAL_WRITE_FAILED', '保存导入的账号状态失败，请重试。');
+      }
     }
     const latestList = list(normalizedApp);
     return Object.freeze({
@@ -3928,6 +4790,7 @@ export function createWorkbenchAccountManager({
     }
     return Object.freeze({
       importedCount: imported.length,
+      importedIds: imported.map(item => item.id),
       ...list(normalizedApp),
     });
   }
@@ -4080,6 +4943,9 @@ export function createWorkbenchAccountManager({
     if (removedRecords.length > 0 && !skipRecycle) {
       archiveRemovedToRecycleBin(removedRecords);
     }
+    if (removedRecords.length > 0) {
+      retireSlotAliases(normalizedApp, removedRecords.map(r => r.id));
+    }
     if (toDelete.has(state.activeByApp[normalizedApp])) {
       const fallback = state.accounts.find(item => item.appId === normalizedApp);
       if (fallback) state.activeByApp[normalizedApp] = fallback.id;
@@ -4087,11 +4953,38 @@ export function createWorkbenchAccountManager({
     }
     if (removedCount > 0) saveVault();
     cleanupOrphanVerifyProfileDirs(removedRecords);
+    for (const rec of removedRecords) {
+      enqueueContainerPurge(normalizedApp, rec.id);
+    }
     return Object.freeze({ removedCount, ...list(normalizedApp) });
   }
 
+  function commitActiveAccountState(normalizedApp, target) {
+    const prevActiveId = state.activeByApp[normalizedApp];
+    const hadPrevActive = Object.prototype.hasOwnProperty.call(state.activeByApp, normalizedApp);
+    const prevLastSwitchedAt = target.lastSwitchedAt;
+    const prevUpdatedAt = target.updatedAt;
+    const prevHistory = target.switchHistory;
+    const ts = currentIso();
+    state.activeByApp[normalizedApp] = target.id;
+    target.lastSwitchedAt = ts;
+    target.updatedAt = ts;
+    target.switchHistory = [{ at: ts, action: 'switch' }, ...(Array.isArray(prevHistory) ? prevHistory : [])].slice(0, MAX_SWITCH_HISTORY);
+    try {
+      saveVault();
+    } catch (err) {
+      if (hadPrevActive) state.activeByApp[normalizedApp] = prevActiveId;
+      else delete state.activeByApp[normalizedApp];
+      target.lastSwitchedAt = prevLastSwitchedAt;
+      target.updatedAt = prevUpdatedAt;
+      target.switchHistory = prevHistory;
+      if (err?.code === 'SECURE_STORE_UNAVAILABLE' || err?.code === 'SECURE_STORE_OPERATION_FAILED') throw err;
+      throw fail('SECURE_STORE_OPERATION_FAILED', '保存本地账号状态失败，请重试。');
+    }
+  }
+
   async function switchAntigravityAccount(target, prevAccount) {
-    const credOpts = { platform: platform === 'windows' ? 'win32' : platform, homeDir, appDataDir, now, ...(execWindowsCred ? { execWindowsCred } : {}) };
+    const credOpts = { platform: platform === 'windows' ? 'win32' : platform, homeDir, appDataDir, now, retryDelayMs: windowsCredRetryDelayMs, ...(execWindowsCred ? { execWindowsCred } : {}) };
     if (prevAccount && !prevAccount.refreshToken) {
       const existing = await readAntigravityCredential(credOpts).catch(() => null);
       if (existing?.found && existing.refreshToken) {
@@ -4121,9 +5014,15 @@ export function createWorkbenchAccountManager({
     if (refreshToken) {
       const needsRefresh = !accessToken || !tokenExpiry || (Date.parse(tokenExpiry) - currentMs() < 600_000);
       const mode = environmentModeProvider() === 'own_network' ? 'own_network' : 'safe_tunnel';
-      const proxyUrl = effectiveProxyUrl();
+      let switchRoute = null;
+      try {
+        switchRoute = resolveAccountExitRoute({ record: target, assignIfMissing: true, strictDensity: false });
+      } catch {
+        switchRoute = null;
+      }
+      const proxyUrl = switchRoute ? switchRoute.proxyUrl : effectiveProxyUrl();
       const allowDirect = effectiveDirectAllowed();
-      const exitGeo = effectiveExitGeo();
+      const exitGeo = switchRoute ? switchRoute.exitGeo : effectiveExitGeo();
       if (needsRefresh && (mode === 'own_network' || proxyUrl)) {
         try {
           const refreshed = await refreshAntigravityToken({ refreshToken, proxyUrl, allowDirect, exitGeo, fetchImpl });
@@ -4171,17 +5070,7 @@ export function createWorkbenchAccountManager({
       // Never block credential switch if optional IDE telemetry files are locked or inaccessible.
     }
 
-    const ts = currentIso();
-    state.activeByApp.antigravity = target.id;
-    target.lastSwitchedAt = ts;
-    target.updatedAt = ts;
-    target.switchHistory = [{ at: ts, action: 'switch' }, ...(Array.isArray(target.switchHistory) ? target.switchHistory : [])].slice(0, MAX_SWITCH_HISTORY);
-    try {
-      saveVault();
-    } catch (err) {
-      if (err?.code === 'SECURE_STORE_UNAVAILABLE' || err?.code === 'SECURE_STORE_OPERATION_FAILED') throw err;
-      throw fail('SECURE_STORE_OPERATION_FAILED', '保存本地账号状态失败，请重试。');
-    }
+    commitActiveAccountState('antigravity', target);
 
     return Object.freeze({
       appId: 'antigravity',
@@ -4191,7 +5080,21 @@ export function createWorkbenchAccountManager({
     });
   }
 
-  function switchAccount({ appId, accountId } = {}) {
+  function switchAccount(params = {}) {
+    try {
+      const result = switchAccountInner(params);
+      if (result && typeof result.then === 'function') {
+        return result.catch(err => {
+          throw normalizeAccountOperationError(err, { stage: 'switch' });
+        });
+      }
+      return result;
+    } catch (err) {
+      throw normalizeAccountOperationError(err, { stage: 'switch' });
+    }
+  }
+
+  function switchAccountInner({ appId, accountId } = {}) {
     ensureLoaded();
     const normalizedApp = assertAppId(appId);
     const id = assertAlias(accountId);
@@ -4355,7 +5258,18 @@ export function createWorkbenchAccountManager({
           const prevOauthAcct = existsSync(cfgPath)
             ? (parseJsonObject(readFileSync(cfgPath))?.oauthAccount || null)
             : null;
-          if (diskIdentityMatchesPrevAccount(prevOauthAcct?.emailAddress, prevAccount)) {
+          const diskExpMs = parseFlexibleExpiryMs(prevCreds?.expiresAt);
+          const vaultExpMs = parseFlexibleExpiryMs(prevAccount.tokenExpiry);
+          const diskRt = cleanText(prevCreds?.refreshToken || '', 4096);
+          const { absorb, promoteTokens } = shouldPreferDiskOverVault({
+            diskAtExp: diskExpMs,
+            vaultAtExp: vaultExpMs,
+            diskRt,
+            vaultRt: prevAccount.refreshToken,
+          });
+          if (diskIdentityMatchesPrevAccount(prevOauthAcct?.emailAddress, prevAccount)
+              && (!prevCreds || diskRt || !prevAccount.refreshToken)
+              && absorb) {
             prevAccount.snapshot = {
               kind: 'claude-code-dual',
               targetPath: credsPath,
@@ -4364,6 +5278,11 @@ export function createWorkbenchAccountManager({
               oauthAccount: prevOauthAcct,
               ...(existingCreds.fromKeychain ? { keychainBacked: true } : {}),
             };
+            if (promoteTokens && prevCreds) {
+              if (typeof prevCreds.accessToken === 'string' && prevCreds.accessToken) prevAccount.oauthToken = prevCreds.accessToken;
+              if (diskRt) prevAccount.refreshToken = diskRt;
+              if (diskExpMs !== null) prevAccount.tokenExpiry = new Date(diskExpMs).toISOString();
+            }
           }
         }
         const snapDualEmail = target.snapshot?.oauthAccount?.emailAddress || null;
@@ -4371,43 +5290,42 @@ export function createWorkbenchAccountManager({
         if (snapConflict && !target.oauthToken) {
           throw fail('ACCOUNT_SWITCH_FAILED', '检测到该 Claude Code 账号快照与目标邮箱不一致，已拒绝写入，请重新授权。');
         }
-        if (!snapConflict && target.snapshot?.kind === 'claude-code-dual') {
-          const curCredsObj = { ...(existingCreds.obj || {}) };
-          if (target.snapshot.claudeAiOauth) {
-            curCredsObj.claudeAiOauth = target.snapshot.claudeAiOauth;
-            writeClaudeCredsObject(curCredsObj);
+        if (!snapConflict && (target.snapshot?.kind === 'claude-code-dual' || (target.snapshot?.kind === 'file' && typeof target.snapshot.payloadBase64 === 'string'))) {
+          const mergedCreds = buildMergedClaudeCreds(target, existingCreds.obj || {});
+          if (mergedCreds) {
+            const { nextBuf: nextCredsBuf, wroteKeychain } = writeClaudeCredsObject(mergedCreds.credsObj);
             switchedLocalFile = true;
-          } else if (typeof target.snapshot.payloadBase64 === 'string') {
+            const targetOauthAcct = target.snapshot?.oauthAccount || target.extraMeta?.claudeOauthAccount || null;
+            if (targetOauthAcct && typeof targetOauthAcct === 'object') {
+              const curCfgObj = existsSync(cfgPath) ? (parseJsonObject(readFileSync(cfgPath)) || {}) : {};
+              curCfgObj.oauthAccount = targetOauthAcct;
+              atomicWriteBuffer(cfgPath, Buffer.from(JSON.stringify(curCfgObj, null, 2), 'utf8'));
+            }
+            target.snapshot = {
+              kind: 'claude-code-dual',
+              targetPath: credsPath,
+              payloadBase64: nextCredsBuf.toString('base64'),
+              claudeAiOauth: mergedCreds.claudeAiOauth,
+              oauthAccount: targetOauthAcct,
+              ...(wroteKeychain ? { keychainBacked: true } : {}),
+            };
+          } else if (typeof target.snapshot?.payloadBase64 === 'string') {
             const rawSnapBuf = Buffer.from(target.snapshot.payloadBase64, 'base64');
             const parsedSnap = parseJsonObject(rawSnapBuf);
             if (isMac && parsedSnap) {
-              writeClaudeCredsObject({ ...curCredsObj, ...parsedSnap });
+              writeClaudeCredsObject({ ...(existingCreds.obj || {}), ...parsedSnap });
             } else {
               atomicWriteBuffer(credsPath, rawSnapBuf);
             }
             switchedLocalFile = true;
           }
-          const targetOauthAcct = target.snapshot.oauthAccount || target.extraMeta?.claudeOauthAccount;
-          if (targetOauthAcct && typeof targetOauthAcct === 'object') {
-            const curCfgObj = existsSync(cfgPath) ? (parseJsonObject(readFileSync(cfgPath)) || {}) : {};
-            curCfgObj.oauthAccount = targetOauthAcct;
-            atomicWriteBuffer(cfgPath, Buffer.from(JSON.stringify(curCfgObj, null, 2), 'utf8'));
-            switchedLocalFile = true;
-          }
-        } else if (!snapConflict && target.snapshot?.kind === 'file' && typeof target.snapshot.payloadBase64 === 'string') {
-          const rawSnapBuf = Buffer.from(target.snapshot.payloadBase64, 'base64');
-          const parsedSnap = parseJsonObject(rawSnapBuf);
-          if (isMac && parsedSnap) {
-            writeClaudeCredsObject({ ...(existingCreds.obj || {}), ...parsedSnap });
-          } else {
-            atomicWriteBuffer(credsPath, rawSnapBuf);
-          }
-          switchedLocalFile = true;
-        } else if (target.oauthToken) {
+        } else if (target.oauthToken || target.refreshToken) {
           const curCredsObj = { ...(existingCreds.obj || {}) };
+          const explicitExpMs = parseFlexibleExpiryMs(target.tokenExpiry);
           const nextCreds = {
-            accessToken: target.oauthToken,
+            ...(target.oauthToken ? { accessToken: target.oauthToken } : {}),
             ...(target.refreshToken ? { refreshToken: target.refreshToken } : {}),
+            ...(explicitExpMs !== null ? { expiresAt: explicitExpMs } : {}),
             ...(target.plan ? { subscriptionType: target.plan } : {}),
           };
           curCredsObj.claudeAiOauth = nextCreds;
@@ -4473,7 +5391,19 @@ export function createWorkbenchAccountManager({
             const diskOauthBuf = existsSync(oauthPath) ? readFileSync(oauthPath) : null;
             const diskAcctBuf = existsSync(acctPath) ? readFileSync(acctPath) : null;
             const diskEmail = extractGeminiEmails(diskAcctBuf, diskOauthBuf);
-            if (diskIdentityMatchesPrevAccount(diskEmail, prevAccount)) {
+            const diskOauthObj = parseJsonObject(diskOauthBuf);
+            const diskExpMs = parseFlexibleExpiryMs(diskOauthObj?.expiry_date);
+            const vaultExpMs = parseFlexibleExpiryMs(prevAccount.tokenExpiry);
+            const diskRt = cleanText(diskOauthObj?.refresh_token || '', 4096);
+            const { absorb, promoteTokens } = shouldPreferDiskOverVault({
+              diskAtExp: diskExpMs,
+              vaultAtExp: vaultExpMs,
+              diskRt,
+              vaultRt: prevAccount.refreshToken,
+            });
+            if (diskIdentityMatchesPrevAccount(diskEmail, prevAccount)
+                && (!diskOauthObj || diskRt || !prevAccount.refreshToken)
+                && absorb) {
               prevAccount.snapshot = {
                 kind: 'gemini-cli-dual',
                 oauthPath,
@@ -4482,6 +5412,12 @@ export function createWorkbenchAccountManager({
                 accountsBase64: diskAcctBuf ? diskAcctBuf.toString('base64') : null,
                 email: prevAccount.email,
               };
+              if (promoteTokens && diskOauthObj) {
+                if (typeof diskOauthObj.access_token === 'string' && diskOauthObj.access_token) prevAccount.oauthToken = diskOauthObj.access_token;
+                if (diskRt) prevAccount.refreshToken = diskRt;
+                if (typeof diskOauthObj.id_token === 'string' && diskOauthObj.id_token) prevAccount.idToken = diskOauthObj.id_token;
+                if (diskExpMs !== null) prevAccount.tokenExpiry = new Date(diskExpMs).toISOString();
+              }
             }
           }
           const snapAcctBuf = target.snapshot?.accountsBase64 ? Buffer.from(target.snapshot.accountsBase64, 'base64') : null;
@@ -4495,7 +5431,11 @@ export function createWorkbenchAccountManager({
             throw fail('ACCOUNT_SWITCH_FAILED', '检测到该 Gemini CLI 账号凭据与目标邮箱不一致，已拒绝写入，请重新授权或导入。');
           }
 
-          if (!snapConflict && snapOauthBuf) {
+          const mergedGeminiOauthBuf = buildMergedGeminiOauthBuffer(target);
+          if (mergedGeminiOauthBuf) {
+            atomicWriteBuffer(oauthPath, mergedGeminiOauthBuf);
+            switchedLocalFile = true;
+          } else if (!snapConflict && snapOauthBuf) {
             atomicWriteBuffer(oauthPath, snapOauthBuf);
             switchedLocalFile = true;
           } else if ((target.oauthToken || target.refreshToken) && !fieldConflict) {
@@ -4536,7 +5476,7 @@ export function createWorkbenchAccountManager({
             atomicWriteBuffer(acctPath, cleanAcctBuf);
             switchedLocalFile = true;
           }
-          if (snapConflict && switchedLocalFile) {
+          if (switchedLocalFile && (snapConflict || mergedGeminiOauthBuf)) {
             target.snapshot = {
               kind: 'gemini-cli-dual',
               oauthPath,
@@ -4741,12 +5681,26 @@ export function createWorkbenchAccountManager({
             const matchByArn = !prevEmail && prevAccount.extraMeta?.profileArn
               ? diskObj?.profileArn === prevAccount.extraMeta.profileArn
               : matchByEmail;
-            if (matchByArn) {
+            const diskExpMs = parseFlexibleExpiryMs(diskObj?.expiresAt);
+            const vaultExpMs = parseFlexibleExpiryMs(prevAccount.tokenExpiry);
+            const diskRt = cleanText(diskObj?.refreshToken || '', 4096);
+            const { absorb, promoteTokens } = shouldPreferDiskOverVault({
+              diskAtExp: diskExpMs,
+              vaultAtExp: vaultExpMs,
+              diskRt,
+              vaultRt: prevAccount.refreshToken,
+            });
+            if (matchByArn && (!diskObj || diskRt || !prevAccount.refreshToken) && absorb) {
               prevAccount.snapshot = {
                 kind: 'file',
                 targetPath: kiroTokenPath,
                 payloadBase64: diskBuf.toString('base64'),
               };
+              if (promoteTokens && diskObj) {
+                if (typeof diskObj.accessToken === 'string' && diskObj.accessToken) prevAccount.oauthToken = diskObj.accessToken;
+                if (diskRt) prevAccount.refreshToken = diskRt;
+                if (diskExpMs !== null) prevAccount.tokenExpiry = new Date(diskExpMs).toISOString();
+              }
             }
           }
           const snapBuf = target.snapshot?.kind === 'file' && typeof target.snapshot.payloadBase64 === 'string'
@@ -4757,7 +5711,21 @@ export function createWorkbenchAccountManager({
           if (snapConflict && !(target.oauthToken || target.refreshToken)) {
             throw fail('ACCOUNT_SWITCH_FAILED', '检测到该 Kiro 账号快照与目标邮箱不一致，已拒绝写入，请重新授权或导入。');
           }
-          if (!snapConflict && snapBuf) {
+          const mergedKiroBuf = buildMergedKiroBuffer(target);
+          if (mergedKiroBuf) {
+            atomicWriteBuffer(kiroTokenPath, mergedKiroBuf);
+            if (!snapConflict && target.snapshot?.companionPath && target.snapshot?.companionBase64) {
+              atomicWriteBuffer(target.snapshot.companionPath, Buffer.from(target.snapshot.companionBase64, 'base64'));
+            }
+            target.snapshot = {
+              kind: 'file',
+              targetPath: kiroTokenPath,
+              payloadBase64: mergedKiroBuf.toString('base64'),
+              ...(!snapConflict && target.snapshot?.companionPath ? { companionPath: target.snapshot.companionPath } : {}),
+              ...(!snapConflict && target.snapshot?.companionBase64 ? { companionBase64: target.snapshot.companionBase64 } : {}),
+            };
+            switchedLocalFile = true;
+          } else if (!snapConflict && snapBuf) {
             atomicWriteBuffer(kiroTokenPath, snapBuf);
             if (target.snapshot.companionPath && target.snapshot.companionBase64) {
               atomicWriteBuffer(target.snapshot.companionPath, Buffer.from(target.snapshot.companionBase64, 'base64'));
@@ -4813,66 +5781,31 @@ export function createWorkbenchAccountManager({
       partitionIsolated = true;
     } else if (normalizedApp === 'codex' || normalizedApp === 'codex-desktop') {
       const allowedTargetPath = allowlistedSwitchTarget(normalizedApp);
+      const cliTargetPath = path.join(homeDir, '.codex-cli', 'auth.json');
       const finalizeCodexSwitch = () => {
         if (allowedTargetPath) {
           try {
             if (prevAccount && existsSync(allowedTargetPath)) {
-              const diskBuf = readFileSync(allowedTargetPath);
-              const diskIdentity = extractCodexIdentityFromBuffer(diskBuf);
-              if (codexIdentityMatchesRecord(diskIdentity, prevAccount)) {
-                prevAccount.snapshot = {
-                  kind: 'file',
-                  targetPath: allowedTargetPath,
-                  payloadBase64: diskBuf.toString('base64'),
-                };
-              }
+              absorbDiskCodexSnapshotToPrevAccount(prevAccount, allowedTargetPath);
             }
 
             const targetIdPayload = decodeJwtPayload(target.idToken);
             const targetAuthMeta = targetIdPayload?.['https://api.openai.com/auth'];
             const targetEmail = normalizeEmail(target.email);
             const targetAccountId = cleanText(target.extraMeta?.accountId || targetAuthMeta?.chatgpt_account_id || '', 96) || null;
-            const fieldEmail = normalizeEmail(targetIdPayload?.email);
-            const fieldConflict = Boolean(targetEmail && fieldEmail && fieldEmail !== targetEmail);
+            const mergedBuf = buildMergedCodexAuthBuffer(target);
 
-            let snapBuf = null;
-            let snapConflict = false;
-            if (target.snapshot?.kind === 'file' && typeof target.snapshot.payloadBase64 === 'string') {
-              snapBuf = Buffer.from(target.snapshot.payloadBase64, 'base64');
-              const snapId = extractCodexIdentityFromBuffer(snapBuf);
-              snapConflict = Boolean(
-                (targetEmail && snapId.email && snapId.email !== targetEmail)
-                || (targetAccountId && snapId.accountId && snapId.accountId !== targetAccountId),
-              );
-            }
-
-            const hasCleanFields = Boolean(target.oauthToken || target.refreshToken || target.idToken) && !fieldConflict;
-
-            if (snapBuf && !snapConflict) {
-              atomicWriteBuffer(allowedTargetPath, snapBuf);
-              switchedLocalFile = true;
-            } else if (hasCleanFields) {
-              const payload = {
-                auth_mode: 'chatgpt',
-                OPENAI_API_KEY: null,
-                tokens: {
-                  ...(target.idToken ? { id_token: target.idToken } : {}),
-                  ...(target.oauthToken ? { access_token: target.oauthToken } : {}),
-                  ...(target.refreshToken ? { refresh_token: target.refreshToken } : {}),
-                  ...(targetAccountId ? { account_id: targetAccountId } : {}),
-                },
-                last_refresh: currentIso(),
-              };
-              const cleanBuf = Buffer.from(JSON.stringify(payload, null, 2), 'utf8');
-              atomicWriteBuffer(allowedTargetPath, cleanBuf);
+            if (mergedBuf) {
+              atomicWriteBuffer(allowedTargetPath, mergedBuf);
+              if (allowedTargetPath !== cliTargetPath && existsSync(cliTargetPath)) {
+                try { atomicWriteBuffer(cliTargetPath, mergedBuf); } catch {}
+              }
               target.snapshot = {
                 kind: 'file',
                 targetPath: allowedTargetPath,
-                payloadBase64: cleanBuf.toString('base64'),
+                payloadBase64: mergedBuf.toString('base64'),
               };
               switchedLocalFile = true;
-            } else if (snapConflict || fieldConflict) {
-              throw fail('ACCOUNT_SWITCH_FAILED', '检测到该 Codex 账号凭据与目标邮箱不一致，已拒绝写入错号，请重新导入或通过 OAuth 重新授权该槽位。');
             }
 
             if (switchedLocalFile && existsSync(allowedTargetPath)) {
@@ -4889,17 +5822,7 @@ export function createWorkbenchAccountManager({
             throw fail('ACCOUNT_SWITCH_FAILED', '写入 ~/.codex/auth.json 失败，请确认 Codex 未占用配置文件。');
           }
         }
-        const ts = currentIso();
-        state.activeByApp[normalizedApp] = id;
-        target.lastSwitchedAt = ts;
-        target.updatedAt = ts;
-        target.switchHistory = [{ at: ts, action: 'switch' }, ...(Array.isArray(target.switchHistory) ? target.switchHistory : [])].slice(0, MAX_SWITCH_HISTORY);
-        try {
-          saveVault();
-        } catch (err) {
-          if (err?.code === 'SECURE_STORE_UNAVAILABLE' || err?.code === 'SECURE_STORE_OPERATION_FAILED') throw err;
-          throw fail('SECURE_STORE_OPERATION_FAILED', '保存本地账号状态失败，请重试。');
-        }
+        commitActiveAccountState(normalizedApp, target);
         return Object.freeze({
           appId: normalizedApp,
           activeAccountId: id,
@@ -4909,10 +5832,7 @@ export function createWorkbenchAccountManager({
         });
       };
 
-      const tokPayload = decodeJwtPayload(target.oauthToken);
-      const jwtExpMs = Number.isFinite(Number(tokPayload?.exp)) ? Number(tokPayload.exp) * 1000 : null;
-      const explicitExpMs = target.tokenExpiry ? Date.parse(target.tokenExpiry) : null;
-      const effectiveExpMs = Number.isFinite(explicitExpMs) ? explicitExpMs : jwtExpMs;
+      const effectiveExpMs = resolveTokenEffectiveExpMs(target.oauthToken, target.tokenExpiry);
       const needsRefresh = Boolean(
         target.refreshToken && (
           !target.oauthToken
@@ -4920,9 +5840,15 @@ export function createWorkbenchAccountManager({
         ),
       );
       const mode = environmentModeProvider() === 'own_network' ? 'own_network' : 'safe_tunnel';
-      const proxyUrl = effectiveProxyUrl();
+      let codexRoute = null;
+      try {
+        codexRoute = resolveAccountExitRoute({ record: target, assignIfMissing: true, strictDensity: false });
+      } catch {
+        codexRoute = null;
+      }
+      const proxyUrl = codexRoute ? codexRoute.proxyUrl : effectiveProxyUrl();
       const allowDirect = effectiveDirectAllowed();
-      const exitGeo = effectiveExitGeo();
+      const exitGeo = codexRoute ? codexRoute.exitGeo : effectiveExitGeo();
       if (needsRefresh && (mode === 'own_network' || proxyUrl)) {
         return (async () => {
           try {
@@ -4938,7 +5864,7 @@ export function createWorkbenchAccountManager({
               target.refreshToken = refreshed.refreshToken || target.refreshToken;
               target.idToken = refreshed.idToken || target.idToken;
               target.tokenExpiry = refreshed.expiry || target.tokenExpiry;
-              target.snapshot = null;
+              syncCodexSnapshotWithTokens(target, { targetPath: allowedTargetPath, syncActiveDisk: false });
             }
           } catch {}
           return finalizeCodexSwitch();
@@ -4967,17 +5893,7 @@ export function createWorkbenchAccountManager({
       }
     }
 
-    const ts = currentIso();
-    state.activeByApp[normalizedApp] = id;
-    target.lastSwitchedAt = ts;
-    target.updatedAt = ts;
-    target.switchHistory = [{ at: ts, action: 'switch' }, ...(Array.isArray(target.switchHistory) ? target.switchHistory : [])].slice(0, MAX_SWITCH_HISTORY);
-    try {
-      saveVault();
-    } catch (err) {
-      if (err?.code === 'SECURE_STORE_UNAVAILABLE' || err?.code === 'SECURE_STORE_OPERATION_FAILED') throw err;
-      throw fail('SECURE_STORE_OPERATION_FAILED', '保存本地账号状态失败，请重试。');
-    }
+    commitActiveAccountState(normalizedApp, target);
 
     return Object.freeze({
       appId: normalizedApp,
@@ -5038,7 +5954,34 @@ export function createWorkbenchAccountManager({
     }
 
     const mode = environmentModeProvider() === 'own_network' ? 'own_network' : 'safe_tunnel';
-    const proxyUrl = mode === 'safe_tunnel' ? proxyUrlProvider() : null;
+    let accountRoute;
+    try {
+      accountRoute = resolveAccountExitRoute({ record, assignIfMissing: true, strictDensity: false });
+    } catch (err) {
+      if (err?.code === 'PRIMARY_EXIT_UNAVAILABLE') {
+        record.lastCheckedAt = ts;
+        record.quotaState = 'refresh_failed';
+        record.lastError = cleanText(err.message, 140);
+        return false;
+      }
+      throw err;
+    }
+    const proxyUrl = accountRoute.proxyUrl;
+    const accountExitGeo = accountRoute.exitGeo;
+    const reportAndFailQuota = opts => {
+      reportAccountTransportResult(accountRoute, {
+        ok: false,
+        error: opts.refreshErr || Object.assign(new Error(opts.defaultMessage || 'upstream error'), {
+          status: opts.status || 0,
+          isProxyTransport: !opts.status,
+        }),
+      });
+      return applyQuotaFailureToRecord(record, opts);
+    };
+    const refreshSuccess = value => {
+      if (value) reportAccountTransportResult(accountRoute, { ok: true });
+      return value;
+    };
 
     // 2b. For Claude Web / ChatGPT Web / Meta Muse isolated containers, probe persistent Chromium partition first (bypasses Cloudflare JA3 blocks and hydrates real identity + quotas).
     if ((record.appId === 'claude' || record.appId === 'chatgpt' || record.appId === 'metamuse') && typeof webSessionProber === 'function' && (mode === 'own_network' || proxyUrl)) {
@@ -5089,7 +6032,7 @@ export function createWorkbenchAccountManager({
             record.quotas = quotas;
             record.quotaState = 'synced';
             record.lastError = null;
-            return true;
+            return refreshSuccess(true);
           }
         }
         if (probed.sessionVerified || probed.email || probedViewerId) {
@@ -5105,7 +6048,7 @@ export function createWorkbenchAccountManager({
           } else if (!Array.isArray(record.quotas) || !record.quotas.length) {
             record.quotaState = 'container_ready';
           }
-          return true;
+          return refreshSuccess(true);
         }
       }
     }
@@ -5169,6 +6112,7 @@ export function createWorkbenchAccountManager({
             proxyUrl,
             proxyAgent: accountAgent,
             allowDirect: effectiveDirectAllowed(),
+            exitGeo: accountExitGeo,
             fetchImpl,
           }),
           cookieHeader: storedCookieHeader,
@@ -5176,7 +6120,7 @@ export function createWorkbenchAccountManager({
         }));
         record.lastCheckedAt = ts;
         if (museRes.unauthenticated) {
-          return applyQuotaFailureToRecord(record, {
+          return reportAndFailQuota({
             appLabel: 'Meta Muse',
             status: museRes.status || 401,
             data: null,
@@ -5196,7 +6140,7 @@ export function createWorkbenchAccountManager({
           record.quotas = museRes.quotas;
           record.quotaState = 'synced';
           record.lastError = null;
-          return true;
+          return refreshSuccess(true);
         }
         if (museRes.sessionVerified) {
           record.status = 'ready';
@@ -5204,7 +6148,7 @@ export function createWorkbenchAccountManager({
           if (!Array.isArray(record.quotas) || !record.quotas.length) {
             record.quotaState = 'container_ready';
           }
-          return true;
+          return refreshSuccess(true);
         }
         if (!Array.isArray(record.quotas) || !record.quotas.length) {
           record.quotaState = 'container_ready';
@@ -5216,7 +6160,7 @@ export function createWorkbenchAccountManager({
       if (record.appId === 'antigravity' || record.appId === 'gemini-cli') {
         const isGeminiCli = record.appId === 'gemini-cli';
         const allowDirect = effectiveDirectAllowed();
-        const exitGeo = effectiveExitGeo();
+        const exitGeo = accountExitGeo;
         return await withAccountProxyAgent(async accountAgent => {
           const doRefresh = () => isGeminiCli
             ? refreshGeminiCliToken({
@@ -5239,6 +6183,7 @@ export function createWorkbenchAccountManager({
             record.refreshToken = refreshed.refreshToken || record.refreshToken;
             record.idToken = refreshed.idToken || record.idToken;
             record.tokenExpiry = refreshed.expiry || record.tokenExpiry;
+            if (isGeminiCli) syncGeminiCliSnapshotWithTokens(record);
           }
           let qRes;
           try {
@@ -5251,7 +6196,9 @@ export function createWorkbenchAccountManager({
               accessToken = refreshed.accessToken;
               record.oauthToken = refreshed.accessToken;
               record.refreshToken = refreshed.refreshToken || record.refreshToken;
+              record.idToken = refreshed.idToken || record.idToken;
               record.tokenExpiry = refreshed.expiry || record.tokenExpiry;
+              if (isGeminiCli) syncGeminiCliSnapshotWithTokens(record);
               qRes = await fetchAntigravityQuota({ accessToken, proxyUrl, proxyAgent: accountAgent, allowDirect, exitGeo, fetchImpl, nowMs: currentMs(), onAudit: audit });
             } else {
               throw err;
@@ -5289,13 +6236,13 @@ export function createWorkbenchAccountManager({
           }
           record.quotaState = hasAnyQuota ? 'synced' : 'refresh_failed';
           record.lastError = hasAnyQuota ? null : '未返回可用模型配额';
-          return hasAnyQuota;
+          return refreshSuccess(hasAnyQuota);
         });
       }
 
       if (record.appId === 'claude-code') {
         const allowDirect = effectiveDirectAllowed();
-        const exitGeo = effectiveExitGeo();
+        const exitGeo = accountExitGeo;
         return await withAccountProxyAgent(async accountAgent => {
           const fetchCcUsage = async tok => upstreamHttp({
             url: 'https://api.anthropic.com/api/oauth/usage',
@@ -5320,6 +6267,7 @@ export function createWorkbenchAccountManager({
               record.oauthToken = ref.accessToken;
               record.refreshToken = ref.refreshToken || record.refreshToken;
               record.tokenExpiry = ref.expiry;
+              syncClaudeCodeSnapshotWithTokens(record);
             } catch (err) {
               refreshErr = err;
             }
@@ -5332,6 +6280,7 @@ export function createWorkbenchAccountManager({
               record.oauthToken = ref.accessToken;
               record.refreshToken = ref.refreshToken || record.refreshToken;
               record.tokenExpiry = ref.expiry;
+              syncClaudeCodeSnapshotWithTokens(record);
               refreshErr = null;
               res = await fetchCcUsage(tok);
             } catch (err) {
@@ -5340,7 +6289,7 @@ export function createWorkbenchAccountManager({
           }
           record.lastCheckedAt = ts;
           if (!res.ok || !res.data) {
-            return applyQuotaFailureToRecord(record, {
+            return reportAndFailQuota({
               appLabel: 'Claude Code',
               status: res.status,
               data: res.data,
@@ -5353,13 +6302,13 @@ export function createWorkbenchAccountManager({
           record.quotas = quotas;
           record.quotaState = quotas.length ? 'synced' : 'refresh_failed';
           record.lastError = quotas.length ? null : '未返回 Claude Code 用量周期数据';
-          return quotas.length > 0;
+          return refreshSuccess(quotas.length > 0);
         });
       }
 
       if (record.appId === 'claude-desktop' || record.appId === 'claude') {
         const allowDirect = effectiveDirectAllowed();
-        const exitGeo = effectiveExitGeo();
+        const exitGeo = accountExitGeo;
         return await withAccountProxyAgent(async accountAgent => {
           const sessionCookie = record.extraMeta?.sessionCookie
             || (typeof record.oauthToken === 'string' && record.oauthToken.startsWith('sk-ant-sid') ? record.oauthToken : null);
@@ -5432,7 +6381,7 @@ export function createWorkbenchAccountManager({
                 record.quotas = quotas;
                 record.quotaState = quotas.length ? 'synced' : 'local_detected';
                 record.lastError = quotas.length ? null : '当前组织未返回用量字段';
-                return quotas.length > 0;
+                return refreshSuccess(quotas.length > 0);
               }
               if (String(record.plan || '').toUpperCase() === 'FREE') {
                 record.status = 'ready';
@@ -5442,11 +6391,11 @@ export function createWorkbenchAccountManager({
                 ];
                 record.quotaState = 'synced';
                 record.lastError = null;
-                return true;
+                return refreshSuccess(true);
               }
             }
             record.lastCheckedAt = ts;
-            return applyQuotaFailureToRecord(record, {
+            return reportAndFailQuota({
               appLabel: 'Claude',
               status: orgRes.status,
               data: orgRes.data,
@@ -5477,6 +6426,7 @@ export function createWorkbenchAccountManager({
               record.oauthToken = ref.accessToken;
               record.refreshToken = ref.refreshToken || record.refreshToken;
               record.tokenExpiry = ref.expiry;
+              syncClaudeCodeSnapshotWithTokens(record);
             } catch (err) {
               refreshErr = err;
             }
@@ -5489,6 +6439,7 @@ export function createWorkbenchAccountManager({
               record.oauthToken = ref.accessToken;
               record.refreshToken = ref.refreshToken || record.refreshToken;
               record.tokenExpiry = ref.expiry;
+              syncClaudeCodeSnapshotWithTokens(record);
               refreshErr = null;
               oauthRes = await callOauthUsage(tok);
             } catch (err) {
@@ -5497,7 +6448,7 @@ export function createWorkbenchAccountManager({
           }
           record.lastCheckedAt = ts;
           if (!oauthRes.ok || !oauthRes.data) {
-            return applyQuotaFailureToRecord(record, {
+            return reportAndFailQuota({
               appLabel: 'Claude',
               status: oauthRes.status,
               data: oauthRes.data,
@@ -5510,13 +6461,13 @@ export function createWorkbenchAccountManager({
           record.quotas = quotas;
           record.quotaState = quotas.length ? 'synced' : 'refresh_failed';
           record.lastError = quotas.length ? null : '未返回 Claude 配额字段';
-          return quotas.length > 0;
+          return refreshSuccess(quotas.length > 0);
         });
       }
 
       if (record.appId === 'codex' || record.appId === 'codex-desktop') {
         const allowDirect = effectiveDirectAllowed();
-        const exitGeo = effectiveExitGeo();
+        const exitGeo = accountExitGeo;
         return await withAccountProxyAgent(async accountAgent => {
           const callWham = async tok => {
             const headers = {
@@ -5538,7 +6489,11 @@ export function createWorkbenchAccountManager({
           };
           let tok = record.oauthToken;
           let refreshErr = null;
-          if (record.refreshToken && (!tok || isTokenExpiringSoon(record.tokenExpiry, currentMs()))) {
+          const codexExpMs = resolveTokenEffectiveExpMs(record.oauthToken, record.tokenExpiry);
+          const codexExpiring = codexExpMs !== null
+            ? (codexExpMs - currentMs() < 300_000)
+            : isTokenExpiringSoon(record.tokenExpiry, currentMs());
+          if (record.refreshToken && (!tok || codexExpiring)) {
             try {
               const ref = await refreshCodexToken({ refreshToken: record.refreshToken, proxyUrl, proxyAgent: accountAgent, allowDirect, exitGeo, fetchImpl });
               tok = ref.accessToken;
@@ -5546,6 +6501,7 @@ export function createWorkbenchAccountManager({
               record.refreshToken = ref.refreshToken || record.refreshToken;
               record.idToken = ref.idToken || record.idToken;
               record.tokenExpiry = ref.expiry;
+              syncCodexSnapshotWithTokens(record, { syncActiveDisk: true });
             } catch (err) {
               refreshErr = err;
             }
@@ -5559,6 +6515,7 @@ export function createWorkbenchAccountManager({
               record.refreshToken = ref.refreshToken || record.refreshToken;
               record.idToken = ref.idToken || record.idToken;
               record.tokenExpiry = ref.expiry;
+              syncCodexSnapshotWithTokens(record, { syncActiveDisk: true });
               refreshErr = null;
               res = await callWham(tok);
             } catch (err) {
@@ -5567,7 +6524,7 @@ export function createWorkbenchAccountManager({
           }
           record.lastCheckedAt = ts;
           if (!res.ok || !res.data) {
-            return applyQuotaFailureToRecord(record, {
+            return reportAndFailQuota({
               appLabel: 'Codex / GPT',
               status: res.status,
               data: res.data,
@@ -5585,7 +6542,7 @@ export function createWorkbenchAccountManager({
           record.quotas = quotas;
           record.quotaState = quotas.length ? 'synced' : 'refresh_failed';
           record.lastError = quotas.length ? null : 'Codex 接口未返回限额窗口';
-          return quotas.length > 0;
+          return refreshSuccess(quotas.length > 0);
         });
       }
 
@@ -5630,6 +6587,7 @@ export function createWorkbenchAccountManager({
               proxyUrl,
               proxyAgent: accountAgent,
               allowDirect,
+              exitGeo: accountExitGeo,
               fetchImpl,
             }).catch(() => null);
             if (desktopRes?.ok && desktopRes.data && typeof desktopRes.data === 'object') {
@@ -5639,7 +6597,7 @@ export function createWorkbenchAccountManager({
           }
           record.lastCheckedAt = ts;
           if (!mergedData) {
-            return applyQuotaFailureToRecord(record, {
+            return reportAndFailQuota({
               appLabel: 'Cursor',
               status: res.status,
               data: res.data,
@@ -5652,19 +6610,19 @@ export function createWorkbenchAccountManager({
           record.quotas = quotas;
           record.quotaState = quotas.length ? 'synced' : 'refresh_failed';
           record.lastError = quotas.length ? null : 'Cursor 未返回用量指标';
-          return quotas.length > 0;
+          return refreshSuccess(quotas.length > 0);
         });
       }
 
       if (record.appId === 'copilot') {
-        const qRes = await fetchCopilotQuota({ accessToken: record.oauthToken, proxyUrl, allowDirect: effectiveDirectAllowed(), exitGeo: effectiveExitGeo(), fetchImpl });
+        const qRes = await fetchCopilotQuota({ accessToken: record.oauthToken, proxyUrl, allowDirect: effectiveDirectAllowed(), exitGeo: accountExitGeo, fetchImpl });
         record.lastCheckedAt = ts;
         record.plan = qRes.plan || record.plan;
         if (qRes.quotas.length) record.status = 'ready';
         record.quotas = qRes.quotas;
         record.quotaState = qRes.quotas.length ? 'synced' : 'refresh_failed';
         record.lastError = qRes.quotas.length ? null : 'Copilot 未返回配额快照';
-        return qRes.quotas.length > 0;
+        return refreshSuccess(qRes.quotas.length > 0);
       }
 
       if (record.appId === 'windsurf') {
@@ -5695,6 +6653,7 @@ export function createWorkbenchAccountManager({
               proxyUrl,
               proxyAgent: accountAgent,
               allowDirect,
+              exitGeo: accountExitGeo,
               fetchImpl,
             }).catch(() => null);
             if (res?.ok && (res.data?.userStatus?.planStatus || res.data?.planStatus)) break;
@@ -5703,7 +6662,7 @@ export function createWorkbenchAccountManager({
           const userStatus = res?.data?.userStatus || res?.data || null;
           const planStatus = userStatus?.planStatus || userStatus?.plan_status || null;
           if (!res?.ok || !planStatus) {
-            return applyQuotaFailureToRecord(record, {
+            return reportAndFailQuota({
               appLabel: 'Windsurf',
               status: res?.status || 0,
               data: res?.data || null,
@@ -5721,13 +6680,13 @@ export function createWorkbenchAccountManager({
           record.quotas = quotas;
           record.quotaState = quotas.length ? 'synced' : 'local_detected';
           record.lastError = quotas.length ? null : 'Windsurf 未返回积分明细';
-          return quotas.length > 0;
+          return refreshSuccess(quotas.length > 0);
         });
       }
 
       if (record.appId === 'kiro') {
         const allowDirect = effectiveDirectAllowed();
-        const exitGeo = effectiveExitGeo();
+        const exitGeo = accountExitGeo;
         return await withAccountProxyAgent(async accountAgent => {
           const region = /^[a-z0-9-]+$/.test(String(record.extraMeta?.region || '')) ? record.extraMeta.region : 'us-east-1';
           let accessToken = record.oauthToken;
@@ -5754,6 +6713,7 @@ export function createWorkbenchAccountManager({
               if (ref.profileArn) {
                 record.extraMeta = { ...(record.extraMeta || {}), profileArn: ref.profileArn };
               }
+              syncKiroSnapshotWithTokens(record);
               refreshErr = null;
               return true;
             } catch (err) {
@@ -5790,7 +6750,7 @@ export function createWorkbenchAccountManager({
           }
           record.lastCheckedAt = ts;
           if (!res.ok || !res.data) {
-            return applyQuotaFailureToRecord(record, {
+            return reportAndFailQuota({
               appLabel: 'Kiro',
               status: res.status,
               data: res.data,
@@ -5810,7 +6770,7 @@ export function createWorkbenchAccountManager({
           record.quotas = quotas;
           record.quotaState = quotas.length ? 'synced' : 'local_detected';
           record.lastError = quotas.length ? null : 'Kiro 未返回 Credits 用量字段';
-          return quotas.length > 0;
+          return refreshSuccess(quotas.length > 0);
         });
       }
 
@@ -5824,12 +6784,17 @@ export function createWorkbenchAccountManager({
             headers: { Authorization: `Bearer ${tok}`, Accept: 'application/json' },
             proxyUrl,
             allowDirect,
+            exitGeo: accountExitGeo,
             fetchImpl,
           });
           record.lastCheckedAt = ts;
           if (!keyRes.ok) {
             record.quotaState = 'refresh_failed';
             record.lastError = `xAI API Key 校验失败 (${keyRes.status || 'network'})`;
+            reportAccountTransportResult(accountRoute, {
+              ok: false,
+              error: Object.assign(new Error(record.lastError), { status: keyRes.status || 0, isProxyTransport: !keyRes.status }),
+            });
             return false;
           }
           record.plan = 'API KEY';
@@ -5843,7 +6808,7 @@ export function createWorkbenchAccountManager({
           }];
           record.quotaState = 'synced';
           record.lastError = null;
-          return true;
+          return refreshSuccess(true);
         }
         const rateUrl = sessionCookie
           ? 'https://grok.com/rest/rate-limits'
@@ -5860,11 +6825,12 @@ export function createWorkbenchAccountManager({
           ...(sessionCookie ? { body: { requestKind: 'DEFAULT', modelName: 'grok-3' } } : {}),
           proxyUrl,
           allowDirect,
+          exitGeo: accountExitGeo,
           fetchImpl,
         });
         record.lastCheckedAt = ts;
         if (!res.ok || !res.data) {
-          return applyQuotaFailureToRecord(record, {
+          return reportAndFailQuota({
             appLabel: 'Grok',
             status: res.status,
             data: res.data,
@@ -5902,7 +6868,7 @@ export function createWorkbenchAccountManager({
         record.quotas = quotas;
         record.quotaState = quotas.length ? 'synced' : 'local_detected';
         record.lastError = quotas.length ? null : '未返回 Grok 配额明细';
-        return quotas.length > 0;
+        return refreshSuccess(quotas.length > 0);
       }
 
       if (record.appId === 'chatgpt') {
@@ -5919,11 +6885,12 @@ export function createWorkbenchAccountManager({
           headers,
           proxyUrl,
           allowDirect,
+          exitGeo: accountExitGeo,
           fetchImpl,
         });
         record.lastCheckedAt = ts;
         if (!res.ok || !res.data) {
-          return applyQuotaFailureToRecord(record, {
+          return reportAndFailQuota({
             appLabel: 'ChatGPT',
             status: res.status,
             data: res.data,
@@ -5940,11 +6907,11 @@ export function createWorkbenchAccountManager({
         record.quotas = quotas;
         record.quotaState = quotas.length ? 'synced' : 'local_detected';
         record.lastError = null;
-        return quotas.length > 0;
+        return refreshSuccess(quotas.length > 0);
       }
     } catch (err) {
       record.lastCheckedAt = ts;
-      return applyQuotaFailureToRecord(record, {
+      return reportAndFailQuota({
         appLabel: record.appId === 'antigravity' ? 'Antigravity' : record.appId,
         status: err?.status || 0,
         data: err?.upstreamData || null,
@@ -6099,6 +7066,7 @@ export function createWorkbenchAccountManager({
     if (!skipRecycle) {
       archiveRemovedToRecycleBin([removedRecord]);
     }
+    retireSlotAliases(normalizedApp, [id]);
     clearVerificationUrlFresh(normalizedApp, id);
     const accountKey = `${normalizedApp}:${id}`;
     for (const g of state.groups) {
@@ -6113,6 +7081,7 @@ export function createWorkbenchAccountManager({
     }
     saveVault();
     cleanupOrphanVerifyProfileDirs([removedRecord]);
+    enqueueContainerPurge(normalizedApp, id);
     return Object.freeze({ appId: normalizedApp, accountId: id, removed: true });
   }
 
@@ -6163,9 +7132,10 @@ export function createWorkbenchAccountManager({
     const normalizedApp = assertAppId(cloned.appId);
     const sameAppCount = state.accounts.filter(item => item.appId === normalizedApp).length;
     const existingIds = new Set(state.accounts.filter(item => item.appId === normalizedApp).map(item => item.id));
+    const retiredIds = new Set(Array.isArray(state.retiredSlotsByApp?.[normalizedApp]) ? state.retiredSlotsByApp[normalizedApp] : []);
     let targetId = cloned.id;
-    if (!aliasPattern.test(targetId) || existingIds.has(targetId)) {
-      targetId = allocateAliasCandidate(normalizedApp, cloned, aliasPattern.test(targetId) ? targetId : null);
+    if (!aliasPattern.test(targetId) || existingIds.has(targetId) || retiredIds.has(targetId)) {
+      targetId = allocateAliasCandidate(normalizedApp, cloned, null);
     }
     if (sameAppCount >= MAX_ACCOUNTS_PER_APP) {
       throw fail('ACCOUNT_LIMIT_REACHED', '该应用托管账号已达上限，无法继续恢复。');
@@ -6190,21 +7160,36 @@ export function createWorkbenchAccountManager({
 
   function recyclePurge({ deletedId = '', all = false, appId = null } = {}) {
     ensureLoaded();
-    const before = Array.isArray(state.deletedAccounts) ? state.deletedAccounts.length : 0;
+    const currentDeleted = Array.isArray(state.deletedAccounts) ? state.deletedAccounts : [];
+    const before = currentDeleted.length;
+    const purgedEntries = [];
     if (all) {
       const filterApp = appId ? assertAppId(appId) : null;
-      state.deletedAccounts = filterApp
-        ? (state.deletedAccounts || []).filter(item => item?.originalAppId !== filterApp)
-        : [];
+      const kept = [];
+      for (const item of currentDeleted) {
+        if (!filterApp || item?.originalAppId === filterApp) purgedEntries.push(item);
+        else kept.push(item);
+      }
+      state.deletedAccounts = kept;
     } else {
       if (typeof deletedId !== 'string' || !/^del_[a-f0-9]{16}$/.test(deletedId.trim())) {
         throw fail('ACCOUNT_NOT_FOUND', '回收站条目标识无效。');
       }
       const cleanId = deletedId.trim();
-      state.deletedAccounts = (state.deletedAccounts || []).filter(item => item?.deletedId !== cleanId);
+      const kept = [];
+      for (const item of currentDeleted) {
+        if (item?.deletedId === cleanId) purgedEntries.push(item);
+        else kept.push(item);
+      }
+      state.deletedAccounts = kept;
     }
     const purgedCount = Math.max(0, before - state.deletedAccounts.length);
     if (purgedCount > 0) saveVault();
+    for (const item of purgedEntries) {
+      const targetApp = item?.originalAppId || item?.record?.appId;
+      const targetSlot = item?.originalId || item?.record?.id;
+      if (targetApp && targetSlot) enqueueContainerPurge(targetApp, targetSlot);
+    }
     return Object.freeze({ purgedCount, ...recycleList({ appId }) });
   }
 
@@ -6269,10 +7254,11 @@ export function createWorkbenchAccountManager({
       antigravityComposerCapsule: state.antigravityComposerCapsule === true,
       codexComposerCapsule: state.codexComposerCapsule === true,
       floatingQuotaCard: state.floatingQuotaCard === true,
+      strictExitDensityCap: state.strictExitDensityCap === true,
     });
   }
 
-  function settingsUpdate({ autoRefreshMinutes, activeAppId, customDataDir = null, webContainerEngine, antigravityComposerCapsule, codexComposerCapsule, floatingQuotaCard } = {}) {
+  function settingsUpdate({ autoRefreshMinutes, activeAppId, customDataDir = null, webContainerEngine, antigravityComposerCapsule, codexComposerCapsule, floatingQuotaCard, strictExitDensityCap } = {}) {
     ensureLoaded();
     if (autoRefreshMinutes !== undefined) {
       const mins = Number(autoRefreshMinutes);
@@ -6313,55 +7299,132 @@ export function createWorkbenchAccountManager({
       }
       state.floatingQuotaCard = floatingQuotaCard;
     }
+    if (strictExitDensityCap !== undefined) {
+      if (typeof strictExitDensityCap !== 'boolean') {
+        throw fail('ACCOUNT_ALIAS_INVALID', '多出口同平台密度上限开关参数无效。');
+      }
+      state.strictExitDensityCap = strictExitDensityCap;
+    }
     saveVault();
     return settingsGet();
+  }
+
+  function getExitPoolStatus() {
+    ensureLoaded();
+    reconcileStickyExitBindings();
+    if (!exitPoolScheduler) {
+      return Object.freeze({
+        mode: 'single_exit',
+        standbyActive: false,
+        strictExitDensityCap: state.strictExitDensityCap === true,
+        densityThreshold: 3,
+        bindingRevision: null,
+        configRevision: null,
+        exits: Object.freeze([]),
+      });
+    }
+    return exitPoolScheduler.getPoolStatus({
+      accounts: state.accounts,
+      strictExitDensityCap: state.strictExitDensityCap === true,
+    });
+  }
+
+  function setExitBinding({ appId, accountId, allocationId = null } = {}) {
+    ensureLoaded();
+    reconcileStickyExitBindings();
+    const normalizedApp = assertAppId(appId);
+    const id = assertAlias(accountId);
+    const target = state.accounts.find(item => item.appId === normalizedApp && item.id === id);
+    if (!target) throw fail('ACCOUNT_NOT_FOUND', '目标账号不存在。');
+    let cleanAllocId = allocationId === null || allocationId === undefined || allocationId === ''
+      ? null
+      : (typeof allocationId === 'string' && EXIT_ALLOCATION_UUID_RE.test(allocationId.trim()) ? allocationId.trim() : null);
+    if (allocationId !== null && allocationId !== undefined && allocationId !== '' && !cleanAllocId) {
+      throw fail('EXIT_BINDING_INVALID', '目标出口分配标识格式无效。');
+    }
+    if (exitPoolScheduler) {
+      exitPoolScheduler.validateManualPrimaryBinding({
+        targetAllocationId: cleanAllocId,
+        provider: normalizedApp,
+        accountId: id,
+        accounts: state.accounts,
+        strictExitDensityCap: state.strictExitDensityCap === true,
+      });
+      if (cleanAllocId === null && exitPoolScheduler.hasExitPool?.()) {
+        const pick = exitPoolScheduler.selectPrimaryForNewAccount({
+          provider: normalizedApp,
+          accounts: state.accounts,
+          strictExitDensityCap: state.strictExitDensityCap === true,
+          excludeAccountId: id,
+        });
+        if (pick?.exit?.allocationId) {
+          cleanAllocId = pick.exit.allocationId;
+        }
+      }
+    }
+    target.boundAllocationId = cleanAllocId;
+    target.updatedAt = currentIso();
+    saveVault();
+    return Object.freeze({
+      account: projectOne(target),
+      ...list(normalizedApp),
+      poolStatus: getExitPoolStatus(),
+    });
+  }
+
+  function extractRecordCookieSeed(rec, mappedApp) {
+    if (!rec || typeof rec !== 'object') return null;
+    const cookieValue = typeof rec.extraMeta?.sessionCookie === 'string' && rec.extraMeta.sessionCookie.trim()
+      ? rec.extraMeta.sessionCookie.trim()
+      : null;
+    const cookieHeader = typeof rec.extraMeta?.cookieHeader === 'string' && rec.extraMeta.cookieHeader.trim()
+      ? rec.extraMeta.cookieHeader.trim()
+      : null;
+    const capturedCookies = Array.isArray(rec.extraMeta?.capturedCookies) && rec.extraMeta.capturedCookies.length > 0
+      ? rec.extraMeta.capturedCookies.map(c => ({ ...c }))
+      : null;
+    const localStorageSeed = rec.extraMeta?.localStorageSeed
+      && typeof rec.extraMeta.localStorageSeed === 'object'
+      && !Array.isArray(rec.extraMeta.localStorageSeed)
+      && Object.keys(rec.extraMeta.localStorageSeed).length > 0
+      ? { ...rec.extraMeta.localStorageSeed }
+      : null;
+    if (!cookieValue && !cookieHeader && !capturedCookies && !localStorageSeed) return null;
+    return Object.freeze({
+      cookieName: typeof rec.extraMeta?.cookieName === 'string' && rec.extraMeta.cookieName.trim()
+        ? rec.extraMeta.cookieName.trim()
+        : (mappedApp === 'claude' ? 'sessionKey' : null),
+      cookieValue,
+      cookieHeader,
+      ...(capturedCookies ? { capturedCookies } : {}),
+      ...(localStorageSeed ? { localStorageSeed } : {}),
+    });
   }
 
   function getSlotCookieSeed({ appId, alias = 'main' } = {}) {
     ensureLoaded();
     const mappedApp = appId === 'gemini' ? 'gemini-web' : canonicalAppId(appId);
     if (!supportedAppSet.has(mappedApp)) return null;
-    const matching = state.accounts.filter(item => item && item.appId === mappedApp);
-    if (!matching.length) return null;
     const normAlias = typeof alias === 'string' && alias.trim() ? alias.trim() : 'main';
+    const matching = state.accounts.filter(item => item && item.appId === mappedApp);
+    const exactRec = matching.find(item => item.id === normAlias) || null;
+    if (exactRec) {
+      const seed = extractRecordCookieSeed(exactRec, mappedApp);
+      return seed || Object.freeze({ seed: null, slotState: 'empty_registered' });
+    }
+    const retiredMain = (Array.isArray(state.retiredSlotsByApp?.[mappedApp]) ? state.retiredSlotsByApp[mappedApp] : []).includes('main');
+    if (normAlias !== 'main' || retiredMain) {
+      return Object.freeze({ seed: null, slotState: 'empty_registered' });
+    }
+    if (!matching.length) return null;
     const activeId = state.activeByApp[mappedApp] || null;
     const candidates = [
-      matching.find(item => item.id === normAlias),
-      normAlias === 'main' && activeId ? matching.find(item => item.id === activeId) : null,
-      normAlias === 'main'
-        ? matching.find(item => item.extraMeta?.sessionCookie
-            || item.extraMeta?.cookieHeader
-            || (Array.isArray(item.extraMeta?.capturedCookies) && item.extraMeta.capturedCookies.length > 0)
-            || (item.extraMeta?.localStorageSeed && typeof item.extraMeta.localStorageSeed === 'object' && Object.keys(item.extraMeta.localStorageSeed).length > 0))
-        : null,
+      activeId ? matching.find(item => item.id === activeId) : null,
+      matching.find(item => extractRecordCookieSeed(item, mappedApp)),
     ].filter(Boolean);
     for (const rec of candidates) {
-      const cookieValue = typeof rec.extraMeta?.sessionCookie === 'string' && rec.extraMeta.sessionCookie.trim()
-        ? rec.extraMeta.sessionCookie.trim()
-        : null;
-      const cookieHeader = typeof rec.extraMeta?.cookieHeader === 'string' && rec.extraMeta.cookieHeader.trim()
-        ? rec.extraMeta.cookieHeader.trim()
-        : null;
-      const capturedCookies = Array.isArray(rec.extraMeta?.capturedCookies) && rec.extraMeta.capturedCookies.length > 0
-        ? rec.extraMeta.capturedCookies.map(c => ({ ...c }))
-        : null;
-      const localStorageSeed = rec.extraMeta?.localStorageSeed
-        && typeof rec.extraMeta.localStorageSeed === 'object'
-        && !Array.isArray(rec.extraMeta.localStorageSeed)
-        && Object.keys(rec.extraMeta.localStorageSeed).length > 0
-        ? { ...rec.extraMeta.localStorageSeed }
-        : null;
-      if (cookieValue || cookieHeader || capturedCookies || localStorageSeed) {
-        return Object.freeze({
-          cookieName: typeof rec.extraMeta?.cookieName === 'string' && rec.extraMeta.cookieName.trim()
-            ? rec.extraMeta.cookieName.trim()
-            : (mappedApp === 'claude' ? 'sessionKey' : null),
-          cookieValue,
-          cookieHeader,
-          ...(capturedCookies ? { capturedCookies } : {}),
-          ...(localStorageSeed ? { localStorageSeed } : {}),
-        });
-      }
+      const seed = extractRecordCookieSeed(rec, mappedApp);
+      if (seed) return seed;
     }
     return null;
   }
@@ -6597,15 +7660,16 @@ export function createWorkbenchAccountManager({
     return Object.freeze({ key, dir, isExistingAccount: false });
   }
 
-  async function probeLiveVerificationUrlForRecord(record, normalizedApp) {
+  async function probeLiveVerificationUrlForRecord(record, normalizedApp, { route = null } = {}) {
     if (normalizedApp !== 'antigravity' && normalizedApp !== 'gemini-cli') return null;
+    const resolvedRoute = route || resolveAccountExitRoute({ record, assignIfMissing: true, strictDensity: false });
     const mode = environmentModeProvider() === 'own_network' ? 'own_network' : 'safe_tunnel';
-    const proxyUrl = effectiveProxyUrl();
+    const proxyUrl = resolvedRoute.proxyUrl;
     if (mode !== 'own_network' && !proxyUrl) return null;
 
     const isGeminiCli = normalizedApp === 'gemini-cli';
     const allowDirect = effectiveDirectAllowed();
-    const exitGeo = effectiveExitGeo();
+    const exitGeo = resolvedRoute.exitGeo;
     const proxyAgent = (proxyUrl && fetchImpl === globalThis.fetch && typeof createProxyAgentImpl === 'function')
       ? createProxyAgentImpl(proxyUrl)
       : null;
@@ -6697,6 +7761,7 @@ export function createWorkbenchAccountManager({
 
     let targetUrl = null;
     let source = 'none';
+    const verifyRoute = resolveAccountExitRoute({ record: target, assignIfMissing: true, strictDensity: false });
     const rawManual = typeof manualUrl === 'string' ? manualUrl.trim() : '';
     if (rawManual) {
       targetUrl = sanitizeVerificationUrl(rawManual);
@@ -6720,14 +7785,14 @@ export function createWorkbenchAccountManager({
       // otherwise probe live to mint a fresh URL (falling back to cached only if live fails).
       const cachedUrl = sanitizeVerificationUrl(target.verificationUrl);
       const mode = environmentModeProvider() === 'own_network' ? 'own_network' : 'safe_tunnel';
-      const proxyReadyForFastOpen = mode === 'own_network' || Boolean(effectiveProxyUrl());
+      const proxyReadyForFastOpen = mode === 'own_network' || Boolean(verifyRoute.proxyUrl);
       if (cachedUrl && proxyReadyForFastOpen && isVerificationUrlFresh(normalizedApp, id, cachedUrl)) {
         targetUrl = cachedUrl;
         source = 'fresh_cache';
       } else {
         let liveUrl = null;
         try {
-          liveUrl = await probeLiveVerificationUrlForRecord(target, normalizedApp);
+          liveUrl = await probeLiveVerificationUrlForRecord(target, normalizedApp, { route: verifyRoute });
         } catch {
           liveUrl = null;
         }
@@ -6792,8 +7857,11 @@ export function createWorkbenchAccountManager({
       handle = await openVerificationBrowser({
         appId: normalizedApp,
         alias: id,
+        accountId: id,
         url: launchUrl,
         allowSystemFallback: false,
+        ...(verifyRoute.proxyUrl ? { proxyUrl: verifyRoute.proxyUrl } : {}),
+        ...(verifyRoute.exitGeo ? { exitGeo: verifyRoute.exitGeo } : {}),
         ...(profileDir ? { persistentUserDataDir: profileDir } : {}),
       });
     } catch (err) {
@@ -6945,7 +8013,12 @@ export function createWorkbenchAccountManager({
     groupsAssign,
     settingsGet,
     settingsUpdate,
+    resolveAccountExitRoute,
+    setExitBinding,
+    getExitPoolStatus,
     getSlotCookieSeed,
+    onExitPoolUpdated,
+    flushPendingPurges,
     totpList,
     totpCompute,
     totpSave,

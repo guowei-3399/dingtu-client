@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { isTunnelEnvironmentMode } from './environment-mode.mjs';
+import { LOCAL_PROXY, isAllowedDingtuProxyUrl } from './runtime-contract.mjs';
 import {
   buildWebSessionProfileScript,
   cookieMatchesOrigins,
@@ -140,6 +141,8 @@ export function createInAppAuthBrowser({
     partitionPrefix = 'dingtu-oauth',
     proxyPolicy = undefined,
     useSafeTunnelProxy = undefined,
+    proxyUrl = null,
+    exitGeo: exitGeoOverride = null,
     allowedLoopbackOrigins = [],
     onObserveRequestHeaders = null,
   } = {}) {
@@ -156,6 +159,11 @@ export function createInAppAuthBrowser({
       : normalizeLoopbackOrigins(allowedLoopbackOrigins);
 
     const proxied = resolvedPolicy === 'tunnel' && proxyReadyProvider() === true;
+    const effectiveProxyRules = proxied
+      ? (proxyUrl && isAllowedDingtuProxyUrl(proxyUrl)
+        ? new URL(proxyUrl.trim()).origin
+        : (proxyUrl ? (() => { throw fail('LOCAL_PROXY_NOT_READY', '内置授权窗口代理端口不受信任。'); })() : LOCAL_PROXY.http))
+      : null;
 
     authSession.setUserAgent?.(cleanUa);
     authSession.setPermissionRequestHandler?.((_wc, _perm, callback) => callback(false));
@@ -183,7 +191,7 @@ export function createInAppAuthBrowser({
     if (resolvedPolicy === 'tunnel') {
       await authSession.setProxy?.({
         mode: 'fixed_servers',
-        proxyRules: 'http://127.0.0.1:17899',
+        proxyRules: effectiveProxyRules || LOCAL_PROXY.http,
         proxyBypassRules: '127.0.0.1;localhost;[::1]',
       });
     } else if (resolvedPolicy === 'direct') {
@@ -270,6 +278,8 @@ export function createInAppAuthBrowser({
     allowedLoopbackOrigins = [],
     proxyPolicy = undefined,
     useSafeTunnelProxy = undefined,
+    proxyUrl = null,
+    exitGeo: exitGeoOverride = null,
     onClosed = null,
   } = {}) {
     const loopbackSet = normalizeLoopbackOrigins(allowedLoopbackOrigins);
@@ -283,6 +293,8 @@ export function createInAppAuthBrowser({
       partitionPrefix: 'dingtu-oauth',
       proxyPolicy,
       useSafeTunnelProxy,
+      proxyUrl,
+      exitGeo: exitGeoOverride,
       allowedLoopbackOrigins: loopbackSet,
     });
     if (startedEpoch !== closeEpoch) {
@@ -365,6 +377,8 @@ export function createInAppAuthBrowser({
     url,
     origins = [],
     cookieNames = [],
+    proxyUrl = null,
+    exitGeo: exitGeoOverride = null,
     onCaptured,
     onClosed,
   } = {}) {
@@ -393,6 +407,8 @@ export function createInAppAuthBrowser({
       appId,
       partitionPrefix: 'dingtu-weblogin',
       proxyPolicy: isTunnelEnvironmentMode(environmentModeProvider()) ? 'tunnel' : 'system',
+      proxyUrl,
+      exitGeo: exitGeoOverride,
       onObserveRequestHeaders: (reqUrl, reqHeaders) => {
         if (!urlMatchesTargetOrigin(reqUrl)) return;
         const tok = extractAuthTokenFromRequestHeaders(reqHeaders);

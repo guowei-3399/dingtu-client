@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
+import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { createLocalUsageScanner } from './local-usage-scanner.mjs';
@@ -9,6 +11,8 @@ import {
   createTelemetrySyncer,
   computeEventFingerprint,
   classifyProcessErrorCode,
+  measureTcpConnectMs,
+  measureProxyHttpLatency,
   TELEMETRY_STAGES,
 } from './telemetry-sync.mjs';
 import { createControlClient } from './control-client.mjs';
@@ -635,4 +639,57 @@ test('telemetry-sync invokes onExitProbeSucceeded on ok connect/periodic probes 
   assert.equal(failed.length, 1);
   assert.equal(failed[0].errorCode, 'EXIT_PROBE_FAILED');
   syncer.dispose();
+});
+
+test('telemetry-sync classifies LOCAL_PROXY_NOT_READY as warn and survives abrupt RST during TCP/CONNECT probes', async () => {
+  const syncedBatches = [];
+  const syncer = createTelemetrySyncer({
+    usageScanner: { scan: async () => [] },
+    authHost: {
+      snapshot: () => ({ status: 'authenticated' }),
+      syncTelemetry: async payload => {
+        syncedBatches.push(payload);
+        return { acceptedBuckets: 0, acceptedEvents: payload.events?.length || 0 };
+      },
+    },
+    schedule: fn => ({ fn }),
+    cancelSchedule: () => {},
+  });
+  syncer.recordEvent({ category: 'account_switch', action: 'accounts_openVerification_failed', status: 'error', errorCode: 'LOCAL_PROXY_NOT_READY' });
+  await syncer.syncNow();
+  assert.equal(syncedBatches[0].events[0].errorCode, 'LOCAL_PROXY_NOT_READY');
+  assert.equal(syncedBatches[0].events[0].severity, 'warn');
+  syncer.dispose();
+
+  const rstServer = net.createServer(sock => {
+    setTimeout(() => {
+      try { sock.resetAndDestroy(); } catch { sock.destroy(); }
+    }, 10);
+  });
+  await new Promise(resolve => rstServer.listen(0, '127.0.0.1', resolve));
+  const tcpAddr = rstServer.address();
+  const tcpRes = await measureTcpConnectMs('127.0.0.1', tcpAddr.port, 300);
+  assert.equal(tcpRes.ok, true);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  await new Promise(resolve => rstServer.close(resolve));
+
+  const proxyServer = http.createServer((_req, res) => res.end());
+  proxyServer.on('connect', (_req, socket) => {
+    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    setTimeout(() => {
+      try { socket.resetAndDestroy(); } catch { socket.destroy(); }
+    }, 15);
+  });
+  await new Promise(resolve => proxyServer.listen(0, '127.0.0.1', resolve));
+  const proxyAddr = proxyServer.address();
+  const probeRes = await measureProxyHttpLatency({
+    proxyHost: '127.0.0.1',
+    proxyPort: proxyAddr.port,
+    targetHost: 'example.com',
+    targetPort: 443,
+    timeoutMs: 500,
+  });
+  assert.equal(probeRes.ok, false);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  await new Promise(resolve => proxyServer.close(resolve));
 });

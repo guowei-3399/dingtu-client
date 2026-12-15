@@ -4,12 +4,17 @@ import {
   existsSync as defaultExists,
   mkdirSync as defaultMkdir,
   readFileSync as defaultReadFile,
+  realpathSync as defaultRealpathSync,
   renameSync as defaultRename,
   unlinkSync as defaultUnlink,
   writeFileSync as defaultWriteFile,
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import {
+  SAFE_LAUNCH_GEO_ENV_KEYS,
+  SAFE_LAUNCH_PROXY_ENV_KEYS,
+} from './safe-environment.mjs';
 
 export const MSIX_LAUNCH_JOB_ARG_PREFIX = '--dingtu-msix-launch-job=';
 
@@ -18,31 +23,15 @@ const MSIX_JOB_FILENAME_RE = /^msix-job-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-
 // Strictly controlled MSIX GUI & AppExecutionAlias binaries permitted for launch
 // by the signed main executable under DesktopPackage identity.
 const MSIX_WINDOWSAPPS_GUI_RE = /^[A-Za-z]:\\Program Files\\WindowsApps\\(?:OpenAI\.Codex|Claude)_[^\\/:*?"<>|]+\\app\\(?:ChatGPT|Codex|Claude)\.exe$/i;
-const MSIX_EXECUTION_ALIAS_RE = /^[A-Za-z]:\\Users\\[^\\/:*?"<>|]+\\AppData\\Local\\Microsoft\\WindowsApps\\(?:chatgpt-desktop|codex-desktop|claude-desktop)\.exe$/i;
+const MSIX_EXECUTION_ALIAS_RE = /^[A-Za-z]:\\Users\\[^\\/:*?"<>|]+\\AppData\\Local\\Microsoft\\WindowsApps\\(?:(?:OpenAI\.Codex|Claude)_[^\\/:*?"<>|]+\\)?(?:chatgpt-desktop|codex-desktop|claude-desktop)\.exe$/i;
+const MSIX_PACKAGE_FAMILY_SUBDIR_RE = /^(?:openai\.codex|claude)_[^\\/:*?"<>|]+$/i;
 const MSIX_ALLOWED_ALIAS_NAMES = new Set(['chatgpt-desktop.exe', 'codex-desktop.exe', 'claude-desktop.exe']);
 
 // Strictly non-secret environment variables that may be forwarded to the packaged
 // MSIX helper child process. Credentials/tokens must NEVER be persisted here.
 export const MSIX_JOB_SAFE_ENV_KEYS = Object.freeze([
-  'HTTP_PROXY',
-  'http_proxy',
-  'HTTPS_PROXY',
-  'https_proxy',
-  'ALL_PROXY',
-  'all_proxy',
-  'NO_PROXY',
-  'no_proxy',
-  'WS_PROXY',
-  'WSS_PROXY',
-  'NODE_USE_ENV_PROXY',
-  'TZ',
-  'LANG',
-  'LANGUAGE',
-  'LC_TIME',
-  'LC_MESSAGES',
-  'LC_CTYPE',
-  'LC_NUMERIC',
-  'LC_ALL',
+  ...SAFE_LAUNCH_PROXY_ENV_KEYS,
+  ...SAFE_LAUNCH_GEO_ENV_KEYS,
   'CODEX_HOME',
   'CLAUDE_CONFIG_DIR',
 ]);
@@ -80,7 +69,9 @@ export function isAllowedMsixExecutable(executable, env = process.env) {
     const aliasDir = path.win32.join(localAppData, 'Microsoft', 'WindowsApps').toLowerCase();
     const dir = path.win32.dirname(normalized).toLowerCase();
     const base = path.win32.basename(normalized).toLowerCase();
-    if (dir === aliasDir && MSIX_ALLOWED_ALIAS_NAMES.has(base)) return true;
+    const isTopLevelAliasDir = dir === aliasDir;
+    const isFamilySubdirAlias = dir.startsWith(`${aliasDir}\\`) && MSIX_PACKAGE_FAMILY_SUBDIR_RE.test(dir.slice(aliasDir.length + 1));
+    if ((isTopLevelAliasDir || isFamilySubdirAlias) && MSIX_ALLOWED_ALIAS_NAMES.has(base)) return true;
   }
   return false;
 }
@@ -166,22 +157,39 @@ export function filterMsixSafeEnv(rawEnv = {}) {
   return out;
 }
 
-function resolveValidatedJobPaths(rawJobPath, allowedJobDir) {
+function normalizePhysicalPath(targetPath, realpathSyncFn = defaultRealpathSync) {
+  const resolved = path.resolve(targetPath);
+  const realFn = typeof realpathSyncFn?.native === 'function'
+    ? realpathSyncFn.native
+    : (typeof realpathSyncFn === 'function' ? realpathSyncFn : null);
+  if (!realFn) return resolved;
+  try {
+    return realFn(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function resolveValidatedJobPaths(rawJobPath, allowedJobDir, realpathSyncFn = defaultRealpathSync) {
   if (typeof rawJobPath !== 'string' || !rawJobPath.trim() || hasControlChars(rawJobPath)) {
     return null;
   }
-  const baseDir = path.resolve(allowedJobDir || getDefaultMsixJobDir());
-  const resolvedJobPath = path.resolve(rawJobPath.trim());
-  const rel = path.relative(baseDir, resolvedJobPath);
-  if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || rel !== path.basename(resolvedJobPath)) {
+  const baseDir = normalizePhysicalPath(allowedJobDir || getDefaultMsixJobDir(), realpathSyncFn);
+  const resolvedJobInput = path.resolve(rawJobPath.trim());
+  const jobDir = normalizePhysicalPath(path.dirname(resolvedJobInput), realpathSyncFn);
+  const jobFilename = path.basename(resolvedJobInput);
+  const sameDir = process.platform === 'win32'
+    ? baseDir.toLowerCase() === jobDir.toLowerCase()
+    : baseDir === jobDir;
+  if (!sameDir || !jobFilename) {
     return null;
   }
-  const match = MSIX_JOB_FILENAME_RE.exec(rel);
+  const match = MSIX_JOB_FILENAME_RE.exec(jobFilename);
   if (!match) return null;
   return {
     jobId: match[1],
-    jobPath: resolvedJobPath,
-    receiptPath: path.join(baseDir, `msix-receipt-${match[1]}.json`),
+    jobPath: path.join(jobDir, jobFilename),
+    receiptPath: path.join(jobDir, `msix-receipt-${match[1]}.json`),
   };
 }
 
@@ -256,12 +264,13 @@ export function runMsixLaunchHelperFromArgv(argv = process.argv, {
   mkdir = defaultMkdir,
   rename = defaultRename,
   unlink = defaultUnlink,
+  realpathSync = defaultRealpathSync,
   baseEnv = process.env,
 } = {}) {
   const rawJobPath = extractMsixLaunchJobArg(argv);
   if (!rawJobPath) return { handled: false };
 
-  const validatedPaths = resolveValidatedJobPaths(rawJobPath, allowedJobDir);
+  const validatedPaths = resolveValidatedJobPaths(rawJobPath, allowedJobDir, realpathSync);
   if (!validatedPaths) {
     return { handled: true, ok: false, errorCode: 'MSIX_JOB_PATH_NOT_ALLOWED' };
   }
@@ -291,6 +300,11 @@ export function runMsixLaunchHelperFromArgv(argv = process.argv, {
       return { handled: true, ok: false, errorCode: 'MSIX_EXECUTABLE_NOT_ALLOWED' };
     }
 
+    if (allowArbitraryExecutableForTest !== true && spawn === defaultSpawn && !exists(executable)) {
+      writeReceipt({ ok: false, errorCode: 'ENOENT' });
+      return { handled: true, ok: false, errorCode: 'ENOENT' };
+    }
+
     // Never trust JSON job.receiptPath; receiptPath is deterministically bound to jobPath UUID above.
     const cleanArgs = filterMsixSafeArgs(job.args);
     const safePatch = filterMsixSafeEnv(job.env);
@@ -307,7 +321,12 @@ export function runMsixLaunchHelperFromArgv(argv = process.argv, {
       stdio: 'ignore',
       env: mergedEnv,
     });
+    child?.on?.('error', () => {});
     const pid = Number.isSafeInteger(child?.pid) && child.pid > 0 ? child.pid : null;
+    if (!pid) {
+      writeReceipt({ ok: false, errorCode: 'MSIX_SPAWN_NO_PID' });
+      return { handled: true, ok: false, errorCode: 'MSIX_SPAWN_NO_PID' };
+    }
     try { child?.unref?.(); } catch {}
     writeReceipt({ ok: true, pid });
     return { handled: true, ok: true, pid };

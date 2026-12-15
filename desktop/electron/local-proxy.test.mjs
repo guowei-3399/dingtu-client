@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createServer } from 'node:net';
 import {
   computeUpstreamFingerprint,
   createLocalProxySupervisor,
@@ -382,4 +383,44 @@ test('R1 computeUpstreamFingerprint changes when route.default_interface changes
   assert.equal(fpEth, fpEthSame);
   assert.notEqual(fpEth, fpWlan);
   assert.notEqual(fpEth, fpUnbound);
+});
+
+test('v1.56/v1.57 multi-exit validateTunnelConfig allows 17901..17916 and setSlotFailoverOverrides sanitizes slot overrides', async () => {
+  const multiConfig = {
+    inbounds: [
+      { type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: 17899 },
+      { type: 'mixed', tag: 'mixed-exit-1', listen: '127.0.0.1', listen_port: 17901 },
+      { type: 'mixed', tag: 'mixed-exit-2', listen: '127.0.0.1', listen_port: 17902 },
+    ],
+    outbounds: [
+      { type: 'vless', tag: 'noya-device', server: '203.0.113.10', server_port: 443, uuid: '00000000-0000-4000-8000-000000000000' },
+      { type: 'vless', tag: 'noya-exit-1', server: '203.0.113.11', server_port: 443, uuid: '11111111-1111-4111-8111-111111111111' },
+      { type: 'vless', tag: 'noya-exit-2', server: '203.0.113.12', server_port: 443, uuid: '22222222-2222-4222-8222-222222222222' },
+    ],
+    route: {
+      final: 'noya-device',
+      rules: [
+        { inbound: ['mixed-exit-1'], outbound: 'noya-exit-1' },
+        { inbound: ['mixed-exit-2'], outbound: 'noya-exit-2' },
+        { inbound: ['mixed-in'], outbound: 'noya-device' },
+      ],
+    },
+  };
+  const checked = validateTunnelConfig(multiConfig);
+  assert.equal(checked.inbounds.length, 3);
+  assert.throws(() => validateTunnelConfig({ ...multiConfig, inbounds: [{ type: 'tun', tag: 'tun-in' }] }), { code: 'PROXY_CONFIG_INVALID' });
+
+  const sup = createLocalProxySupervisor({
+    checkPort: async () => {},
+    probePort: async () => true,
+    fs: { async writeFile() {}, async unlink() {} },
+  });
+  const ov = sup.setSlotFailoverOverrides({
+    'noya-exit-1': 'noya-exit-2',
+    'noya-device': 'noya-exit-2',
+    'noya-exit-2': 'noya-exit-2',
+    'bad-slot': 'noya-exit-2',
+  });
+  assert.equal(ov.count, 2);
+  assert.deepEqual(ov.overrides, { 'noya-exit-1': 'noya-exit-2', 'noya-device': 'noya-exit-2' });
 });

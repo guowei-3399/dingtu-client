@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createAppLauncher, pickBestWindowsExecutable, resolveEnvironment } from './app-launcher.mjs';
+import { createAppLauncher, pickBestWindowsExecutable, resolveEnvironment, resolveNativeCodexCliFromWrapper } from './app-launcher.mjs';
+import {
+  SAFE_LAUNCH_AUGMENTATION_ENV_KEYS,
+  SAFE_LAUNCH_GEO_ENV_KEYS,
+  buildSafeLaunchAugmentation,
+} from './safe-environment.mjs';
 
 const app = ({ platformStatus = 'verified', template = {} } = {}) => ({ id: 'codex', platformStatus, template: { status: platformStatus, adapter: 'env-launch', detect: { kind: 'executable', names: ['codex'] }, launch: { kind: 'exec', argv: ['codex', '--proxy'], env: { HTTP_PROXY: '{{local.http}}', ALL_PROXY: '{{local.socks5}}' } }, ...template } });
 
@@ -549,5 +554,397 @@ test('Track A A2.2: own_network preserves host user proxy vars (7890/7897) and s
   assert.match(psScript, /\$env:HTTP_PROXY = 'http:\/\/127\.0\.0\.1:7890'/);
   assert.match(psScript, /17899/);
   assert.doesNotMatch(psScript, /Remove-Item Env:HTTP_PROXY\b/);
+});
+
+test('v0.2.7 hotfix SSoT: real buildSafeLaunchAugmentation output passes launchWithSafeContext across tunnel modes, GUI/CLI apps, exitGeo, profileDir, and relayEndpoint without TEMPLATE_INVALID', () => {
+  const spawns = [];
+  const winLauncher = createAppLauncher({
+    platform: 'win32',
+    env: {
+      PATH: 'C:\\Windows\\System32',
+      USERPROFILE: 'C:\\Users\\Demo',
+      APPDATA: 'C:\\Users\\Demo\\AppData\\Roaming',
+      LOCALAPPDATA: 'C:\\Users\\Demo\\AppData\\Local',
+    },
+    mkdir: () => {},
+    spawn: (command, args, options) => {
+      spawns.push({ command, args, options });
+      return { once() {}, unref() {} };
+    },
+  });
+
+  const exitGeo = { countryCode: 'US', timezone: 'America/Los_Angeles', locale: 'en-US' };
+  const guiApps = ['antigravity', 'codex-desktop'];
+  const cliCases = [
+    { id: 'antigravity-cli', protocol: 'gemini', expectedRelayKey: 'GOOGLE_GEMINI_BASE_URL' },
+    { id: 'codex-cli', protocol: 'openai', expectedRelayKey: 'OPENAI_BASE_URL', expectedProfileKey: 'CODEX_HOME' },
+    { id: 'claude-code', protocol: 'anthropic', expectedRelayKey: 'ANTHROPIC_BASE_URL', expectedProfileKey: 'CLAUDE_CONFIG_DIR' },
+    { id: 'gemini-cli', protocol: 'gemini', expectedRelayKey: 'GOOGLE_GEMINI_BASE_URL', expectedProfileKey: 'GEMINI_CLI_HOME' },
+    { id: 'grok-cli', protocol: 'xai', expectedRelayKey: 'XAI_BASE_URL', expectedProfileKey: 'GROK_HOME' },
+  ];
+
+  for (const mode of ['safe_tunnel']) {
+    for (const appId of guiApps) {
+      const aug = buildSafeLaunchAugmentation({
+        mode,
+        adapter: 'electron-launch',
+        appId,
+        exitGeo,
+        profileDir: `C:\\Users\\Demo\\profiles\\${appId}`,
+      });
+      const guiTemplate = app({
+        template: {
+          adapter: 'electron-launch',
+          detect: { kind: 'executable', names: [`${appId}.exe`] },
+          launch: { kind: 'exec', argv: [`C:\\Apps\\${appId}.exe`, '--proxy-server={{local.http}}'], env: { HTTP_PROXY: '{{local.http}}' } },
+        },
+      });
+      guiTemplate.id = appId;
+      assert.doesNotThrow(() => winLauncher.launchWithSafeContext(guiTemplate, aug));
+      const launchCall = spawns.at(-1);
+      assert.equal(launchCall.options.env.HTTP_PROXY, 'http://127.0.0.1:17899');
+      for (const geoKey of SAFE_LAUNCH_GEO_ENV_KEYS) {
+        assert.equal(launchCall.options.env[geoKey], undefined, `${geoKey} must remain unset in OSS edition`);
+      }
+      assert.equal(launchCall.args.some(a => a.includes('webrtc')), false);
+      assert.equal(launchCall.args.some(a => a.startsWith('--lang=')), false);
+      assert.equal(launchCall.args.some(a => a.startsWith('--host-resolver-rules=')), false);
+      assert.ok(launchCall.args.includes(`--user-data-dir=C:\\Users\\Demo\\profiles\\${appId}`));
+    }
+
+    for (const cli of cliCases) {
+      const aug = buildSafeLaunchAugmentation({
+        mode,
+        adapter: 'env-launch',
+        appId: cli.id,
+        exitGeo,
+        profileDir: `C:\\Users\\Demo\\cli-profiles\\${cli.id}`,
+        relayEndpoint: { protocol: cli.protocol, baseUrl: 'https://relay.noyapi.cn/v1' },
+      });
+      const cliTemplate = app({
+        template: {
+          adapter: 'env-launch',
+          detect: { kind: 'executable', names: [`${cli.id}.exe`] },
+          launch: { kind: 'exec', argv: [`C:\\CLI\\${cli.id}.exe`], env: { HTTP_PROXY: '{{local.http}}' } },
+        },
+      });
+      cliTemplate.id = cli.id;
+
+      // Verify both direct spawn and interactive Windows PowerShell terminal wrapper
+      assert.doesNotThrow(() => winLauncher.launchWithSafeContext(cliTemplate, { ...aug, interactiveTerminal: false }));
+      const directCall = spawns.at(-1);
+      for (const geoKey of SAFE_LAUNCH_GEO_ENV_KEYS) {
+        assert.equal(directCall.options.env[geoKey], undefined, `${geoKey} must remain unset for ${cli.id}`);
+      }
+      assert.equal(directCall.options.env[cli.expectedRelayKey], 'https://relay.noyapi.cn/v1');
+      if (cli.expectedProfileKey) {
+        assert.equal(directCall.options.env[cli.expectedProfileKey], `C:\\Users\\Demo\\cli-profiles\\${cli.id}`);
+      }
+      if (cli.id === 'antigravity-cli') {
+        assert.equal(directCall.options.env.ALL_PROXY, undefined);
+      } else {
+        assert.equal(directCall.options.env.ALL_PROXY, 'socks5h://127.0.0.1:17899');
+      }
+
+      assert.doesNotThrow(() => winLauncher.launchWithSafeContext(cliTemplate, { ...aug, interactiveTerminal: true }));
+      const psCall = spawns.at(-1);
+      const psScript = Buffer.from(psCall.args[psCall.args.indexOf('-EncodedCommand') + 1], 'base64').toString('utf16le');
+      assert.match(psScript, /\$env:HTTP_PROXY = 'http:\/\/127\.0\.0\.1:17899'/);
+    }
+  }
+
+  // Fail-closed: unauthorized key is still rejected with SAFE_ENV_AUGMENTATION_INVALID naming only the key
+  const badApp = app({ template: { adapter: 'env-launch', launch: { kind: 'exec', argv: ['C:\\CLI\\codex.exe'], env: {} } } });
+  badApp.id = 'codex-cli';
+  assert.throws(
+    () => winLauncher.launchWithSafeContext(badApp, { mode: 'safe_tunnel', envPatch: { OPENAI_API_KEY: 'sk-secret-must-block' }, interactiveTerminal: false }),
+    err => err.code === 'SAFE_ENV_AUGMENTATION_INVALID'
+      && err.message.includes('OPENAI_API_KEY')
+      && !err.message.includes('sk-secret-must-block'),
+  );
+  assert.ok(SAFE_LAUNCH_AUGMENTATION_ENV_KEYS.includes('HTTP_PROXY'));
+});
+
+test('v1.57 P0-2 & P2-3: rewrites baseArgs/MSIX --proxy-server to per-account port and renders sanitized proxyLabel banner on Win & macOS', async () => {
+  const spawns = [];
+  const winLauncher = createAppLauncher({
+    platform: 'win32',
+    env: { PATH: 'C:\\Windows\\System32', USERPROFILE: 'C:\\Users\\Demo' },
+    exists: p => p === 'C:\\Users\\Demo',
+    spawn: (command, args, options) => {
+      spawns.push({ command, args, options });
+      return { once() {}, unref() {} };
+    },
+  });
+
+  // 1. Electron GUI launch replaces hardcoded --proxy-server=17899 with per-account 17901
+  const augGui = buildSafeLaunchAugmentation({
+    mode: 'safe_tunnel',
+    adapter: 'electron-launch',
+    appId: 'antigravity',
+    proxyUrl: 'http://127.0.0.1:17901',
+    proxyLabel: 'US-West\r\n',
+    profileDir: 'C:\\Users\\Demo\\profiles\\ag2',
+  });
+  const agTemplate = app({
+    id: 'antigravity',
+    template: {
+      adapter: 'electron-launch',
+      detect: { kind: 'executable', names: ['Antigravity.exe'] },
+      launch: { kind: 'exec', argv: ['C:\\Apps\\Antigravity.exe', '--proxy-server={{local.http}}'], env: { HTTP_PROXY: '{{local.http}}' } },
+    },
+  });
+  agTemplate.id = 'antigravity';
+  winLauncher.launchWithSafeContext(agTemplate, augGui);
+  const guiCall = spawns.at(-1);
+  assert.ok(guiCall.args.some(a => a === '--proxy-server=http://127.0.0.1:17901'));
+  assert.equal(guiCall.args.some(a => a.includes('17899')), false, 'must rewrite stale 17899 --proxy-server arg in-place');
+
+  // 2. MSIX Tier 1 job.args also receives rewritten --proxy-server=http://127.0.0.1:17902
+  const msixInstall = 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1111_x64__2p2nqsd0c76g0';
+  const files = new Map();
+  let capturedMsixJob = null;
+  const msixLauncher = createAppLauncher({
+    platform: 'win32',
+    helperExecPath: 'C:\\Program Files\\Dingtu\\Dingtu.exe',
+    msixJobDir: 'C:\\Users\\Demo\\AppData\\Local\\Temp\\dingtu-msix-v157',
+    msixReceiptTimeoutMs: 400,
+    msixPollIntervalMs: 10,
+    env: { USERPROFILE: 'C:\\Users\\Demo', LOCALAPPDATA: 'C:\\Users\\Demo\\AppData\\Local', APPDATA: 'C:\\Users\\Demo\\AppData\\Roaming', PATH: 'C:\\Windows\\System32' },
+    exists: p => p === `${msixInstall}\\app\\ChatGPT.exe` || files.has(p),
+    mkdir: () => {},
+    writeFile: (p, content) => { files.set(p, String(content)); },
+    readFile: p => files.get(p),
+    rename: (from, to) => { files.set(to, files.get(from)); files.delete(from); },
+    unlink: p => { files.delete(p); },
+    execFile: (cmd, args, _opts, cb) => {
+      if (cmd === 'powershell.exe' && args.join(' ').includes('OpenAI.Codex')) {
+        cb(null, JSON.stringify({ packageFamilyName: 'OpenAI.Codex_2p2nqsd0c76g0', installLocation: msixInstall, appId: 'App' }) + '\n');
+      } else {
+        cb(new Error('not found'), '');
+      }
+    },
+    spawn: (cmd, args) => {
+      const evHandlers = new Map();
+      if (cmd === 'powershell.exe') {
+        const decodedPs = Buffer.from(args[args.indexOf('-EncodedCommand') + 1], 'base64').toString('utf16le');
+        const jobMatch = decodedPs.match(/--dingtu-msix-launch-job=([^\s"']+)/);
+        if (jobMatch) {
+          capturedMsixJob = JSON.parse(files.get(jobMatch[1]));
+          files.set(jobMatch[1].replace(/msix-job-([0-9a-f-]+)\.json$/i, 'msix-receipt-$1.json'), JSON.stringify({ ok: true, pid: 5511 }));
+          queueMicrotask(() => evHandlers.get('exit')?.(0));
+        }
+      }
+      return { pid: 5510, once(ev, fn) { evHandlers.set(ev, fn); }, unref() {} };
+    },
+  });
+  const codexMsix = app({
+    id: 'codex-desktop',
+    template: {
+      adapter: 'electron-launch',
+      detect: { kind: 'executable', names: ['Codex.exe'] },
+      launch: { kind: 'exec', argv: ['Codex', '--proxy-server={{local.http}}'], env: { HTTP_PROXY: '{{local.http}}' } },
+    },
+  });
+  codexMsix.id = 'codex-desktop';
+  await msixLauncher.detect(codexMsix);
+  await msixLauncher.launchWithSafeContext(codexMsix, buildSafeLaunchAugmentation({
+    mode: 'safe_tunnel',
+    adapter: 'electron-launch',
+    appId: 'codex-desktop',
+    proxyUrl: 'http://127.0.0.1:17902',
+  }));
+  assert.ok(capturedMsixJob);
+  assert.equal(capturedMsixJob.args.includes('--proxy-server=http://127.0.0.1:17902'), true);
+  assert.equal(capturedMsixJob.args.some(a => a.includes('17899')), false);
+
+  // 3. P2-3: Win PowerShell & macOS Terminal launch banners include port & sanitized proxyLabel
+  const cliTemplate = app({
+    id: 'codex-cli',
+    template: {
+      adapter: 'env-launch',
+      detect: { kind: 'executable', names: ['codex'] },
+      launch: { kind: 'exec', argv: ['/usr/local/bin/codex'], env: { HTTP_PROXY: '{{local.http}}' } },
+    },
+  });
+  cliTemplate.id = 'codex-cli';
+  winLauncher.launchWithSafeContext(cliTemplate, {
+    ...buildSafeLaunchAugmentation({
+      mode: 'safe_tunnel',
+      adapter: 'env-launch',
+      appId: 'codex-cli',
+      proxyUrl: 'http://127.0.0.1:17902',
+      proxyLabel: 'JP-Tokyo\nignored',
+    }),
+    interactiveTerminal: true,
+  });
+  const psScript = Buffer.from(spawns.at(-1).args[spawns.at(-1).args.indexOf('-EncodedCommand') + 1], 'base64').toString('utf16le');
+  assert.match(psScript, /\[定途\] 已接入安全代理 127\.0\.0\.1:17902 \(JP-Tokyoignored\)/);
+
+  const macSpawns = [];
+  const macLauncher = createAppLauncher({
+    platform: 'darwin',
+    env: { PATH: '/usr/bin', HOME: '/Users/demo' },
+    exists: p => p === '/Users/demo',
+    spawn: (cmd, args) => {
+      macSpawns.push({ cmd, args });
+      return { once() {}, unref() {} };
+    },
+  });
+  macLauncher.launchWithSafeContext(cliTemplate, {
+    ...buildSafeLaunchAugmentation({
+      mode: 'safe_tunnel',
+      adapter: 'env-launch',
+      appId: 'codex-cli',
+      proxyUrl: 'http://127.0.0.1:17902',
+      proxyLabel: 'JP-Tokyo',
+    }),
+    interactiveTerminal: true,
+  });
+  const appleScript = macSpawns.at(-1).args[1];
+  assert.equal(macSpawns.at(-1).cmd, 'osascript');
+  assert.match(appleScript, /\[定途\] 已接入安全代理 127\.0\.0\.1:17902 \(JP-Tokyo\)/);
+});
+
+test('runtime MSIX store upgrade self-heal rescans WindowsApps and resolves native codex.exe from codex.cmd wrapper cleanly', async () => {
+  // 1. resolveNativeCodexCliFromWrapper covers x64/arm64 native paths and falls back cleanly when missing
+  const npmCmd = 'C:\\Users\\Demo\\AppData\\Roaming\\npm\\codex.cmd';
+  const nativeX64 = 'C:\\Users\\Demo\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe';
+  const nativeArm64 = 'C:\\Users\\Demo\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex-win32-arm64\\vendor\\aarch64-pc-windows-msvc\\bin\\codex.exe';
+  assert.equal(resolveNativeCodexCliFromWrapper(npmCmd, p => p === nativeX64, 'x64'), nativeX64);
+  assert.equal(resolveNativeCodexCliFromWrapper(npmCmd, p => p === nativeArm64, 'arm64'), nativeArm64);
+  assert.equal(resolveNativeCodexCliFromWrapper(npmCmd, () => false, 'x64'), npmCmd);
+
+  // 2. Auto-detect and launchWithSafeContext upgrade cached codex.cmd -> native codex.exe while honoring manual override
+  const tmpFs = new Map();
+  const storeEntries = {};
+  const fakePathStore = {
+    get: id => storeEntries[id] || null,
+    setDetected: (id, rec) => {
+      if (storeEntries[id]?.source === 'manual') return storeEntries[id];
+      storeEntries[id] = { ...rec, source: 'detected' };
+      return storeEntries[id];
+    },
+    clear: id => { delete storeEntries[id]; },
+  };
+  storeEntries['codex-cli'] = { path: npmCmd, kind: 'exe', source: 'detected' };
+  const cliSpawns = [];
+  const cliLauncher = createAppLauncher({
+    platform: 'win32',
+    arch: 'x64',
+    pathStore: fakePathStore,
+    env: { APPDATA: 'C:\\Users\\Demo\\AppData\\Roaming', LOCALAPPDATA: 'C:\\Users\\Demo\\AppData\\Local', USERPROFILE: 'C:\\Users\\Demo', PATH: 'C:\\Windows\\System32' },
+    exists: p => p === 'C:\\Users\\Demo' || p === npmCmd || p === nativeX64 || tmpFs.has(p),
+    mkdir: () => {},
+    spawn: (cmd, args, opts) => {
+      cliSpawns.push({ cmd, args, opts });
+      return { once() {}, unref() {} };
+    },
+  });
+  const cliApp = {
+    id: 'codex-cli',
+    name: 'Codex CLI',
+    platformStatus: 'verified',
+    template: {
+      status: 'verified',
+      adapter: 'env-launch',
+      detect: { kind: 'executable', names: ['codex.cmd', 'codex'] },
+      launch: { kind: 'exec', argv: ['codex', '--proxy'], env: { HTTP_PROXY: '{{local.http}}' } },
+    },
+  };
+  const detCli = await cliLauncher.detect(cliApp);
+  assert.equal(detCli.path, nativeX64);
+  assert.equal(storeEntries['codex-cli'].path, nativeX64);
+
+  storeEntries['codex-cli'] = { path: npmCmd, kind: 'exe', source: 'detected' };
+  cliLauncher.launchWithSafeContext(cliApp, {
+    ...buildSafeLaunchAugmentation({ mode: 'safe_tunnel', adapter: 'env-launch', appId: 'codex-cli' }),
+    interactiveTerminal: false,
+  });
+  assert.equal(cliSpawns.at(-1).cmd, nativeX64);
+
+  // Manual path override stays pinned to user selection even if it ends in codex.cmd
+  storeEntries['codex-cli'] = { path: npmCmd, kind: 'exe', source: 'manual' };
+  cliLauncher.launchWithSafeContext(cliApp, {
+    ...buildSafeLaunchAugmentation({ mode: 'safe_tunnel', adapter: 'env-launch', appId: 'codex-cli' }),
+    interactiveTerminal: false,
+  });
+  assert.equal(cliSpawns.at(-1).cmd, npmCmd);
+
+  // 3. Stale WindowsApps appx version triggers cache clear + rescan inside launchWithSafeContext and prioritizes top-level WindowsApps alias
+  const oldInstall = 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1120_x64__2p2nqsd0c76g0';
+  const newInstall = 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1123_x64__2p2nqsd0c76g0';
+  const topAlias = 'C:\\Users\\Demo\\AppData\\Local\\Microsoft\\WindowsApps\\codex-desktop.exe';
+  const subAlias = 'C:\\Users\\Demo\\AppData\\Local\\Microsoft\\WindowsApps\\OpenAI.Codex_2p2nqsd0c76g0\\codex-desktop.exe';
+  let activeInstall = oldInstall;
+  const files = new Map();
+  let lastJobExec = null;
+  let clearedCount = 0;
+
+  const msixLauncher = createAppLauncher({
+    platform: 'win32',
+    helperExecPath: 'C:\\Program Files\\Dingtu\\定途.exe',
+    msixJobDir: 'C:\\Users\\Demo\\AppData\\Local\\Temp\\dingtu-msix-upgrade',
+    msixReceiptTimeoutMs: 400,
+    msixPollIntervalMs: 10,
+    env: { LOCALAPPDATA: 'C:\\Users\\Demo\\AppData\\Local', USERPROFILE: 'C:\\Users\\Demo', PATH: 'C:\\Windows\\System32' },
+    pathStore: {
+      get: id => (id === 'codex-desktop' && activeInstall === oldInstall ? { path: `${oldInstall}\\app\\Codex.exe`, kind: 'appx', source: 'detected', aumid: 'OpenAI.Codex_2p2nqsd0c76g0!App', packageFamilyName: 'OpenAI.Codex_2p2nqsd0c76g0', appId: 'App', executionAlias: subAlias } : null),
+      setDetected: () => {},
+      clear: id => { if (id === 'codex-desktop') clearedCount += 1; },
+    },
+    exists: p => p === `${activeInstall}\\app\\Codex.exe` || p === topAlias || p === subAlias || files.has(p),
+    mkdir: () => {},
+    writeFile: (p, data) => files.set(p, String(data)),
+    readFile: p => files.get(p),
+    rename: (from, to) => { files.set(to, files.get(from)); files.delete(from); },
+    unlink: p => files.delete(p),
+    execFile: (cmd, args, opts, cb) => {
+      if (typeof opts === 'function') { cb = opts; }
+      if (String(cmd).toLowerCase().includes('powershell')) {
+        cb(null, JSON.stringify({ packageFamilyName: 'OpenAI.Codex_2p2nqsd0c76g0', installLocation: activeInstall, appId: 'App', executable: 'app\\Codex.exe', executionAlias: 'codex-desktop.exe' }) + '\n');
+        return;
+      }
+      cb(new Error('not-found'), '');
+    },
+    spawn: (cmd, args) => {
+      if (String(cmd).toLowerCase().includes('powershell')) {
+        const b64 = args[args.indexOf('-EncodedCommand') + 1];
+        const decoded = Buffer.from(b64, 'base64').toString('utf16le');
+        const m = decoded.match(/--dingtu-msix-launch-job=([^\s"']+)/);
+        if (m) {
+          lastJobExec = JSON.parse(files.get(m[1])).executable;
+          files.set(m[1].replace(/msix-job-([0-9a-f-]+)\.json$/i, 'msix-receipt-$1.json'), JSON.stringify({ ok: true, pid: 7788 }));
+        }
+      }
+      return { once() {}, unref() {} };
+    },
+  });
+
+  const deskApp = app({
+    platformStatus: 'verified',
+    template: {
+      adapter: 'electron-launch',
+      detect: { kind: 'executable', names: ['Codex.exe'] },
+      launch: { kind: 'exec', argv: ['Codex.exe', '--proxy-server={{local.http}}'], env: { HTTP_PROXY: '{{local.http}}' } },
+    },
+  });
+  deskApp.id = 'codex-desktop';
+
+  const firstDet = await msixLauncher.detect(deskApp);
+  assert.equal(firstDet.path, `${oldInstall}\\app\\Codex.exe`);
+  // Prioritizes top-level WindowsApps alias ahead of package-family subdir
+  assert.equal(firstDet.command, 'OpenAI.Codex_2p2nqsd0c76g0!App');
+
+  // Upgrade disk package from 26.1120 -> 26.1123 while old entry was cached in memory
+  activeInstall = newInstall;
+  const childRes = await msixLauncher.launchWithSafeContext(deskApp, buildSafeLaunchAugmentation({
+    mode: 'safe_tunnel',
+    adapter: 'electron-launch',
+    appId: 'codex-desktop',
+  }));
+  assert.equal(childRes.pid, 7788);
+  assert.equal(clearedCount >= 1, true);
+  assert.equal(lastJobExec, `${newInstall}\\app\\Codex.exe`);
 });
 

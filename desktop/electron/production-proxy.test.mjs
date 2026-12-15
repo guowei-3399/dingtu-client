@@ -1747,6 +1747,7 @@ test('shutdownAndReport awaits stopAndWait even when signed out', async () => {
     configPath: 'runtime.json',
     hasBinary: () => true,
     loadTransport: () => ({ getConfig() {} }),
+    resolveHostIps: async () => ['203.0.113.10'],
     auth: {
       snapshot: () => ({ status: 'signed_out' }),
       productionConfig: async () => ({}),
@@ -1759,4 +1760,273 @@ test('shutdownAndReport awaits stopAndWait even when signed out', async () => {
   assert.equal(out.reason, 'signed_out');
   assert.equal(stopAndWaitResolved, true, 'shutdownAndReport must await stopAndWait even when signed_out');
   assert.equal(running, false);
+});
+
+test('v1.56 §45.4 production controller requests multi_exit_v1 capabilities and notifies onExitPoolUpdated on start, renew, and stop', async () => {
+  const seenCapArgs = [];
+  const poolEvents = [];
+  const samplePool = [
+    {
+      allocationId: '11111111-1111-4111-8111-111111111111',
+      lineId: 'line-us-1',
+      role: 'primary',
+      priority: 1,
+      isDefault: true,
+      health: 'healthy',
+      countryCode: 'US',
+      regionLabel: 'US-West',
+      timezone: 'America/Los_Angeles',
+      locale: 'en-US',
+      egressIpMasked: '203.0.113.*',
+      outboundTag: 'noya-exit-1',
+      localPort: 17901,
+    },
+    {
+      allocationId: '22222222-2222-4222-8222-222222222222',
+      lineId: 'line-jp-1',
+      role: 'primary',
+      priority: 2,
+      isDefault: false,
+      health: 'healthy',
+      countryCode: 'JP',
+      regionLabel: 'JP-Tokyo',
+      timezone: 'Asia/Tokyo',
+      locale: 'ja-JP',
+      egressIpMasked: '198.51.100.*',
+      outboundTag: 'noya-exit-2',
+      localPort: 17902,
+    },
+  ];
+  let rev = 0;
+  let running = false;
+  const scheduled = [];
+  const ctrl = createProductionProxyController({
+    binary: 'bundled-sing-box',
+    configPath: 'runtime.json',
+    hasBinary: () => true,
+    loadTransport: () => ({ getConfig() {} }),
+    resolveHostIps: async () => ['203.0.113.10'],
+    schedule: (fn, delay) => {
+      const entry = { fn, delay };
+      scheduled.push(entry);
+      return entry;
+    },
+    cancelSchedule: () => {},
+    onExitPoolUpdated: (pool, meta) => {
+      poolEvents.push({ pool, meta });
+    },
+    auth: {
+      productionConfig: async (_transport, opts) => {
+        seenCapArgs.push(opts?.capabilities ?? null);
+        rev += 1;
+        return {
+          data_source: 'production',
+          bindingRevision: `binding-${rev}`,
+          configRevision: `cfg-${'a'.repeat(63)}${rev}`,
+          expiresAt: new Date(Date.now() + 600_000).toISOString(),
+          exitPool: rev === 1 ? samplePool : samplePool.slice(0, 1).concat([{ ...samplePool[1], health: 'unhealthy' }]),
+          config: {
+            inbounds: [
+              { type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: 17899 },
+              { type: 'mixed', tag: 'mixed-exit-1', listen: '127.0.0.1', listen_port: 17901 },
+              { type: 'mixed', tag: 'mixed-exit-2', listen: '127.0.0.1', listen_port: 17902 },
+            ],
+            outbounds: [
+              { type: 'vless', tag: 'noya-device', server: 'edge.noyapi.cn', server_port: 443, uuid: '00000000-0000-4000-8000-000000000000' },
+              { type: 'vless', tag: 'noya-exit-1', server: 'edge.noyapi.cn', server_port: 443, uuid: '11111111-1111-4111-8111-111111111111' },
+              { type: 'vless', tag: 'noya-exit-2', server: 'edge.noyapi.cn', server_port: 443, uuid: '22222222-2222-4222-8222-222222222222' },
+            ],
+            route: {
+              final: 'noya-device',
+              rules: [
+                { inbound: ['mixed-exit-1'], outbound: 'noya-exit-1' },
+                { inbound: ['mixed-exit-2'], outbound: 'noya-exit-2' },
+                { inbound: ['mixed-in'], outbound: 'noya-device' },
+              ],
+            },
+          },
+        };
+      },
+    },
+    proxy: {
+      isRunning: () => running,
+      status: () => ({ state: running ? 'running' : 'stopped' }),
+      startConfig: async () => { running = true; return { state: 'running' }; },
+      reloadConfig: async () => ({ state: 'running' }),
+      stop: () => { running = false; return { state: 'stopped' }; },
+      stopAndWait: async () => { running = false; return { state: 'stopped' }; },
+    },
+  });
+
+  await ctrl.start();
+  assert.deepEqual(seenCapArgs[0], ['multi_exit_v1']);
+  assert.equal(poolEvents.length, 1);
+  assert.equal(poolEvents[0].meta.isRenewal, false);
+  assert.equal(poolEvents[0].pool.length, 2);
+
+  // Trigger renewal timer -> fires onExitPoolUpdated with updated health & isRenewal: true
+  await scheduled[0].fn();
+  await new Promise(r => setTimeout(r, 20));
+  assert.deepEqual(seenCapArgs[1], ['multi_exit_v1']);
+  assert.equal(poolEvents.length >= 2, true);
+  assert.equal(poolEvents[poolEvents.length - 1].meta.isRenewal, true);
+  assert.equal(poolEvents[poolEvents.length - 1].pool[1].health, 'unhealthy');
+
+  await ctrl.stopAndWait();
+  assert.deepEqual(poolEvents[poolEvents.length - 1].pool, []);
+  assert.equal(poolEvents[poolEvents.length - 1].meta.stopped, true);
+});
+
+test('v0.2.7 resolveBinary allows immediate start() and renew() after Defender quarantine restore without restarting app', async () => {
+  let available = false;
+  let running = false;
+  const startedWith = [];
+  const reloadedWith = [];
+  const envelope = {
+    data_source: 'production',
+    config: { inbounds: [], outbounds: [] },
+    expiresAt: '2026-12-30T00:00:00.000Z',
+    bindingRevision: 'binding-restore-1',
+    configRevision: 'cfg-' + 'a'.repeat(64),
+  };
+
+  const controller = createProductionProxyController({
+    auth: { productionConfig: async () => envelope },
+    binary: 'D:\\stale-temp\\sing-box.exe',
+    resolveBinary: () => (available ? 'C:\\Users\\Demo\\AppData\\Roaming\\dingtu\\runtime\\sing-box\\win32-x64\\sing-box.exe' : ''),
+    hasBinary: candidate => available && Boolean(candidate),
+    configPath: 'runtime.json',
+    loadTransport: () => ({ getConfig() {} }),
+    proxy: {
+      isRunning: () => running,
+      status: () => ({ state: running ? 'running' : 'stopped' }),
+      startConfig: async ({ binary }) => {
+        startedWith.push(binary);
+        running = true;
+        return { state: 'running' };
+      },
+      reloadConfig: async ({ binary }) => {
+        reloadedWith.push(binary);
+        return { state: 'running' };
+      },
+      stop: () => {
+        running = false;
+        return { state: 'stopped' };
+      },
+    },
+  });
+
+  // Quarantined -> fails closed with PROXY_BINARY_UNAVAILABLE
+  await assert.rejects(controller.start(), { code: 'PROXY_BINARY_UNAVAILABLE' });
+  assert.equal(startedWith.length, 0);
+
+  // User clicks Restore in Defender -> clicking Connect on SAME controller succeeds!
+  available = true;
+  const res = await controller.start();
+  assert.equal(res.state, 'running');
+  assert.deepEqual(startedWith, ['C:\\Users\\Demo\\AppData\\Roaming\\dingtu\\runtime\\sing-box\\win32-x64\\sing-box.exe']);
+  assert.equal(reloadedWith.length, 0);
+  controller.stop();
+});
+
+test('v1.60 §48 digest change triggers fast renew, degraded pool accelerates heartbeat 20s<->45s, and dead-slot probe triggers debounced emergency failover', async () => {
+  const scheduledIntervals = [];
+  const clearedIntervals = [];
+  let timerSeq = 1;
+  let clock = 1_700_000_000_000;
+  let running = false;
+  let degraded = false;
+  let digest = '1'.repeat(64);
+  let renewCalls = 0;
+  const failoverCalls = [];
+  const cfgPayload = () => ({
+    data_source: 'production',
+    config: {
+      inbounds: [],
+      outbounds: [{ tag: 'noya-device', type: 'vless', server: '203.0.113.10', server_port: 443 }],
+    },
+    expiresAt: new Date(clock + 600_000).toISOString(),
+    bindingRevision: `binding-${renewCalls}`,
+    configRevision: `cfg-${digest.slice(0, 8)}`,
+    exitPoolDigest: digest,
+  });
+
+  const controller = createProductionProxyController({
+    now: () => clock,
+    heartbeatIntervalMs: 45_000,
+    degradedHeartbeatIntervalMs: 20_000,
+    hasDegradedExitProvider: () => degraded,
+    emergencyFailoverCooldownMs: 30_000,
+    fastRenewCooldownMs: 0,
+    fastRenewWindowMs: 60_000,
+    fastRenewMaxPerWindow: 10,
+    watchdogIntervalMs: 0,
+    originProbeIntervalMs: 0,
+    networkWatchIntervalMs: 0,
+    scheduleInterval: (fn, ms) => {
+      const id = timerSeq++;
+      scheduledIntervals.push({ id, fn, ms });
+      return id;
+    },
+    cancelInterval: id => clearedIntervals.push(id),
+    probeOriginTcp: async () => ({ ok: true, durationMs: 35 }),
+    auth: {
+      productionConfig: async () => {
+        renewCalls += 1;
+        return cfgPayload();
+      },
+      sendTunnelHeartbeat: async () => ({ ok: true, exitPoolDigest: digest }),
+      getLastExitPoolDigest: () => digest,
+      requestEmergencyExitFailover: async args => {
+        failoverCalls.push(args);
+        return { ok: true };
+      },
+    },
+    proxy: {
+      isRunning: () => running,
+      status: () => ({ state: running ? 'running' : 'stopped' }),
+      startConfig: async () => { running = true; return { state: 'running' }; },
+      reloadConfig: async () => ({ state: 'running' }),
+      stop: () => { running = false; return { state: 'stopped' }; },
+    },
+    binary: 'sing-box.exe',
+    configPath: 'runtime.json',
+    hasBinary: () => true,
+    loadTransport: () => ({ getConfig() {} }),
+  });
+
+  await controller.start();
+  assert.equal(scheduledIntervals.at(-1).ms, 45_000);
+
+  // Degraded exit accelerates heartbeat interval to 20_000ms; recovering restores 45_000ms
+  degraded = true;
+  controller.refreshHeartbeatCadence();
+  assert.equal(scheduledIntervals.at(-1).ms, 20_000);
+  degraded = false;
+  controller.refreshHeartbeatCadence();
+  assert.equal(scheduledIntervals.at(-1).ms, 45_000);
+
+  // Changing X-Noya-Exit-Pool-Digest returned in heartbeat triggers fast renew
+  const initialCalls = renewCalls;
+  digest = '2'.repeat(64);
+  await scheduledIntervals.at(-1).fn();
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.ok(renewCalls > initialCalls, 'heartbeat digest change must trigger fast renew');
+
+  // 2 consecutive exit_probe_failed events call requestEmergencyExitFailover once (debounced across 30s)
+  await controller.notifyExitProbeFailed({ errorCode: 'EXIT_PROBE_FAILED' });
+  await controller.notifyExitProbeFailed({ errorCode: 'EXIT_PROBE_FAILED' });
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(failoverCalls.length, 1);
+  assert.equal(failoverCalls[0].reason, 'exit_probe_failed');
+
+  // Debounce blocks another failover within 30s, allows after >= 30s
+  const second = await controller.requestEmergencyFailover({ failedAllocationId: null, reason: 'all_exits_unavailable' });
+  assert.equal(second.reason, 'cooldown');
+  clock += 31_000;
+  const third = await controller.requestEmergencyFailover({ failedAllocationId: null, reason: 'all_exits_unavailable' });
+  assert.equal(third.requested, true);
+  assert.equal(failoverCalls.length, 2);
+
+  controller.stop();
 });

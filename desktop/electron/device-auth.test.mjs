@@ -668,7 +668,7 @@ test('v1.51 §41.5 device auth forwards environmentMode to createTunnelAuthoriza
   const hbCalls = [];
   const host = createDeviceAuthHost({
     platform: 'windows',
-    appVersion: '0.2.6',
+    appVersion: '0.2.7',
     store: saved,
     startLoopback: async () => loopback(),
     openExternal: async () => true,
@@ -714,7 +714,7 @@ test('Track A A1: device-auth wires onClockSkew to sanitized clock_skew_detected
     const baseClient = clientFactory([]);
     const host = createDeviceAuthHost({
       platform: 'windows',
-      appVersion: '0.2.6',
+      appVersion: '0.2.7',
       store: saved,
       startLoopback: async () => loopback(),
       openExternal: async () => true,
@@ -753,7 +753,7 @@ test('productionConfig performs single-shot reauthorizeOnce on 401 CONFIG_AUTHOR
   const baseFactory = clientFactory([]);
   const host = createDeviceAuthHost({
     platform: 'windows',
-    appVersion: '0.2.6',
+    appVersion: '0.2.7',
     store: saved,
     startLoopback: async () => loopback(),
     openExternal: async () => true,
@@ -803,5 +803,47 @@ test('productionConfig performs single-shot reauthorizeOnce on 401 CONFIG_AUTHOR
     err => err?.code === 'CONFIG_AUTHORIZATION_INVALID',
   );
   assert.deepEqual(persistentHandles, ['handle-3', 'handle-4'], 'must attempt at most 2 getConfig calls (initial + single reauthorizeOnce)');
+  host.close();
+});
+
+test('v1.60 §48 device auth surfaces X-Noya-Exit-Pool-Digest on heartbeat and forwards requestEmergencyExitFailover', async () => {
+  const saved = store();
+  const digest = 'd'.repeat(64);
+  const failoverRequests = [];
+  const baseFactory = clientFactory([]);
+  const host = createDeviceAuthHost({
+    platform: 'windows',
+    appVersion: '0.2.7',
+    store: saved,
+    startLoopback: async () => loopback(),
+    openExternal: async () => true,
+    createClient: options => {
+      const inner = baseFactory(options);
+      return {
+        ...inner,
+        heartbeat: async () => {
+          options.onResponse?.({ path: '/api/v1/client/tunnel/heartbeat', method: 'POST', status: 204, exitPoolDigest: digest });
+          return { exitPoolDigest: digest };
+        },
+        getLastExitPoolDigest: () => digest,
+        requestTunnelFailover: async payload => {
+          failoverRequests.push(payload);
+          return { ok: true, failoverApplied: true };
+        },
+      };
+    },
+  });
+  await host.login();
+  const devId = host.snapshot().device.id;
+
+  const hb = await host.sendTunnelHeartbeat({ configRevision: 'cfg-rev-1', localProxyState: 'running' });
+  assert.equal(hb.ok, true);
+  assert.equal(hb.exitPoolDigest, digest);
+  assert.equal(host.getLastExitPoolDigest(), digest);
+
+  const allocUuid = '11111111-1111-4111-8111-111111111111';
+  const fo = await host.requestEmergencyExitFailover({ failedAllocationId: allocUuid, reason: 'exit_probe_failed' });
+  assert.equal(fo.ok, true);
+  assert.deepEqual(failoverRequests, [{ deviceId: devId, failedAllocationId: allocUuid, reason: 'exit_probe_failed' }]);
   host.close();
 });

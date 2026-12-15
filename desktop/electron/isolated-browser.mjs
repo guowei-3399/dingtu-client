@@ -1,7 +1,8 @@
 import { spawn as defaultSpawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, rmSync } from 'node:fs';
 import path from 'node:path';
+import { LOCAL_PROXY, isAllowedDingtuProxyUrl } from './runtime-contract.mjs';
 import { isTunnelEnvironmentMode } from './environment-mode.mjs';
 import { buildCleanChromeUserAgent, isGoogleAuthUrl, isNonPublicLocalUrl } from './oauth-browser-window.mjs';
 import {
@@ -61,13 +62,24 @@ export const safeResource = raw => {
   }
 };
 const ALLOWED_BROWSER_ENGINES = new Set(['electron', 'chrome_app']);
-const safeTunnelProxyConfig = Object.freeze({ mode: 'fixed_servers', proxyRules: 'http://127.0.0.1:17899', proxyBypassRules: '<-loopback>' });
 const ownNetworkProxyConfig = Object.freeze({ mode: 'system' });
 
-/**
- * Basic isolated-partition Chromium host for the Open-Source Learning Edition:
- * maintains persistent per-slot storage partitions and routes via 127.0.0.1:17899
- * in basic proxy mode (or OS network in own_network mode), without fingerprint spoofing.
+function buildSafeTunnelProxyConfig(proxyUrl = LOCAL_PROXY.http) {
+  const candidate = typeof proxyUrl === 'string' && proxyUrl.trim() ? proxyUrl.trim() : LOCAL_PROXY.http;
+  if (!isAllowedDingtuProxyUrl(candidate)) {
+    throw fail('LOCAL_PROXY_NOT_READY', '隔离浏览器代理地址不在允许的定途本机监听端口范围内。');
+  }
+  return Object.freeze({
+    mode: 'fixed_servers',
+    proxyRules: new URL(candidate).origin,
+    proxyBypassRules: '<-loopback>',
+  });
+}
+
+/** Each authenticated account/device + app + alias owns a persistent Electron
+ * Session. Its OAuth windows use that same session and proxy policy. No cookies,
+ * auth URLs, provider tokens, or upstream data are returned to the app renderer.
+ * scopeProvider must synchronously return an opaque account/device scope.
  */
 export function createIsolatedBrowserHost({
   BrowserWindow,
@@ -82,6 +94,7 @@ export function createIsolatedBrowserHost({
   findChromium = findSystemChromiumBrowser,
   spawnImpl = defaultSpawn,
   environmentModeProvider = () => 'safe_tunnel',
+  exitRouteResolver = null,
   onAuthorizedSession = null,
   loadTimeoutMs = 12_000,
 } = {}) {
@@ -181,16 +194,110 @@ export function createIsolatedBrowserHost({
     ses.webRequest.onBeforeRequest((details, callback) => {
       callback({ cancel: !active(record) || !safeResource(details.url) });
     });
-    const targetProxy = isTunnelEnvironmentMode(record.mode) ? safeTunnelProxyConfig : ownNetworkProxyConfig;
+    const targetProxy = isTunnelEnvironmentMode(record.mode)
+      ? buildSafeTunnelProxyConfig(record.proxyUrl || LOCAL_PROXY.http)
+      : ownNetworkProxyConfig;
     return (async () => {
       try {
         await ses.setProxy({ ...targetProxy });
         await ses.closeAllConnections();
-      } catch { record.valid = false; throw fail('BROWSER_PROXY_FAILED', '隔离浏览器代理准备失败。'); }
+      } catch (err) {
+        record.valid = false;
+        if (err?.code === 'LOCAL_PROXY_NOT_READY') throw err;
+        throw fail('BROWSER_PROXY_FAILED', '隔离浏览器代理准备失败。');
+      }
       assertActive(record);
     })();
   }
-  async function migrateOrSeedSessionCookies(ses, { appId, partitionSlot, scope, officialUrl }) {
+  async function clearSessionPartitionState(ses, targetHosts = null) {
+    if (!ses) return;
+    const expandedHosts = Array.isArray(targetHosts) && targetHosts.length > 0
+      ? new Set(targetHosts.map(h => String(h || '').toLowerCase()).filter(Boolean))
+      : null;
+    if (expandedHosts && (expandedHosts.has('claude.ai') || expandedHosts.has('claude.com'))) {
+      expandedHosts.add('claude.ai');
+      expandedHosts.add('claude.com');
+      expandedHosts.add('anthropic.com');
+    }
+    const hostList = expandedHosts ? [...expandedHosts] : null;
+    try { await ses.clearStorageData?.(); } catch {}
+    if (hostList) {
+      for (const h of hostList) {
+        try {
+          await ses.clearStorageData?.({
+            origin: `https://${h}`,
+            storages: ['cookies', 'localstorage', 'indexdb', 'websql', 'serviceworkers', 'cachestorage', 'filesystem'],
+          });
+        } catch {}
+      }
+    }
+    try { await ses.clearCache?.(); } catch {}
+    try { await ses.clearAuthCache?.(); } catch {}
+    if (typeof ses?.cookies?.get === 'function' && typeof ses?.cookies?.remove === 'function') {
+      try {
+        const currentCookies = await ses.cookies.get({});
+        for (const c of Array.isArray(currentCookies) ? currentCookies : []) {
+          if (!c?.name) continue;
+          const cleanHost = String(c.domain || '').replace(/^\./, '').toLowerCase();
+          if (hostList && hostList.length > 0 && cleanHost) {
+            const matched = hostList.some(h => cleanHost === h || h.endsWith(`.${cleanHost}`) || cleanHost.endsWith(`.${h}`));
+            if (!matched) continue;
+          }
+          const host = cleanHost || hostList?.[0] || 'claude.ai';
+          const scheme = c.secure === false ? 'http' : 'https';
+          const cPath = typeof c.path === 'string' && c.path.startsWith('/') ? c.path : '/';
+          try { await ses.cookies.remove(`${scheme}://${host}${cPath}`, c.name); } catch {}
+        }
+      } catch {}
+    }
+    try { await ses.flushStorageData?.(); } catch {}
+  }
+
+  function hasSeedCookies(seed) {
+    if (!seed || typeof seed !== 'object') return false;
+    return Boolean(
+      (Array.isArray(seed.capturedCookies) && seed.capturedCookies.length > 0)
+      || (typeof seed.cookieHeader === 'string' && seed.cookieHeader.trim())
+      || (seed.cookieName && typeof seed.cookieValue === 'string' && seed.cookieValue.trim()),
+    );
+  }
+
+  function cookiesConflictWithSeed(existingCookies = [], seed = null, detectedExisting = null) {
+    if (!Array.isArray(existingCookies) || existingCookies.length === 0 || !hasSeedCookies(seed)) return false;
+    const expectedMap = new Map();
+    if (Array.isArray(seed.capturedCookies)) {
+      for (const c of seed.capturedCookies) {
+        if (c?.name && typeof c.value === 'string' && c.value) {
+          expectedMap.set(c.name, c.value);
+        }
+      }
+    }
+    if (seed.cookieName && typeof seed.cookieValue === 'string' && seed.cookieValue) {
+      expectedMap.set(seed.cookieName, seed.cookieValue);
+    }
+    if (typeof seed.cookieHeader === 'string' && seed.cookieHeader.trim()) {
+      for (const part of seed.cookieHeader.split(';')) {
+        const eq = part.indexOf('=');
+        if (eq <= 0) continue;
+        const n = part.slice(0, eq).trim();
+        const v = part.slice(eq + 1).trim();
+        if (n && v && !expectedMap.has(n)) expectedMap.set(n, v);
+      }
+    }
+    if (expectedMap.size === 0) return false;
+    for (const c of existingCookies) {
+      if (!c?.name || typeof c.value !== 'string') continue;
+      if (expectedMap.has(c.name) && expectedMap.get(c.name) !== c.value) {
+        return true;
+      }
+    }
+    if (detectedExisting?.cookieName && expectedMap.has(detectedExisting.cookieName)) {
+      return expectedMap.get(detectedExisting.cookieName) !== detectedExisting.cookieValue;
+    }
+    return false;
+  }
+
+  async function migrateOrSeedSessionCookies(ses, { appId, partitionSlot, scope, officialUrl, hasOpenWindow = false }) {
     const normalizedApp = appId === 'gemini' ? 'gemini-web' : appId;
     const targetOrigins = WEB_LOGIN_TARGETS[normalizedApp]?.origins || (officialUrl ? [new URL(officialUrl).origin] : []);
     const targetHosts = targetOrigins.map(o => { try { return new URL(o).hostname.toLowerCase(); } catch { return ''; } }).filter(Boolean);
@@ -198,7 +305,8 @@ export function createIsolatedBrowserHost({
     if (typeof ses?.cookies?.get !== 'function' || typeof ses?.cookies?.set !== 'function') return seedResult;
     try {
       const existing = await ses.cookies.get({});
-      const alreadyHasSessionCookie = Boolean(detectAuthorizedWebSession({ appId, cookies: existing }));
+      const detectedExisting = detectAuthorizedWebSession({ appId, cookies: existing });
+      let alreadyHasSessionCookie = Boolean(detectedExisting);
 
       const matchesTargetHost = domain => {
         const clean = String(domain || '').replace(/^\./, '').toLowerCase();
@@ -206,8 +314,28 @@ export function createIsolatedBrowserHost({
         return targetHosts.some(h => clean === h || h.endsWith(`.${clean}`) || clean.endsWith(`.${h}`));
       };
 
+      const rawSeedRes = typeof slotCookieSeedProvider === 'function'
+        ? await Promise.resolve(slotCookieSeedProvider({ appId, alias: partitionSlot })).catch(() => null)
+        : null;
+      const slotState = rawSeedRes && typeof rawSeedRes === 'object' ? (rawSeedRes.slotState || null) : null;
+      const seed = (rawSeedRes && typeof rawSeedRes === 'object' && Object.prototype.hasOwnProperty.call(rawSeedRes, 'seed'))
+        ? rawSeedRes.seed
+        : rawSeedRes;
+
+      if (slotState === 'empty_registered' && !hasOpenWindow) {
+        if (existing.length > 0) {
+          await clearSessionPartitionState(ses, targetHosts);
+        }
+        return seedResult;
+      }
+
+      if (alreadyHasSessionCookie && hasSeedCookies(seed) && cookiesConflictWithSeed(existing, seed, detectedExisting)) {
+        await clearSessionPartitionState(ses, targetHosts);
+        alreadyHasSessionCookie = false;
+      }
+
       // 1. One-time migration from legacy device-scoped partitions belonging to this same Dingtu user
-      if (!alreadyHasSessionCookie) {
+      if (!alreadyHasSessionCookie && !hasSeedCookies(seed) && slotState !== 'empty_registered') {
         const legacyScopes = typeof legacyScopesProvider === 'function'
           ? (Array.isArray(legacyScopesProvider()) ? legacyScopesProvider() : [])
           : [];
@@ -247,8 +375,8 @@ export function createIsolatedBrowserHost({
         }
       }
 
-      if (typeof slotCookieSeedProvider === 'function') {
-        const seed = await Promise.resolve(slotCookieSeedProvider({ appId, alias: partitionSlot })).catch(() => null);
+      // 2. Seed from encrypted DPAPI workbench-accounts vault if slot holds cookies
+      if (seed) {
         const primaryOrigin = targetOrigins[0] || (officialUrl ? new URL(officialUrl).origin : null);
         if (seed?.localStorageSeed && typeof seed.localStorageSeed === 'object' && Object.keys(seed.localStorageSeed).length > 0) {
           seedResult.localStorageSeed = seed.localStorageSeed;
@@ -325,11 +453,27 @@ export function createIsolatedBrowserHost({
     } catch {}
     return seedResult;
   }
+  function cleanupRecordObservers(record) {
+    if (!record) return;
+    if (record.captureCleanups instanceof Set) {
+      for (const fn of [...record.captureCleanups]) {
+        try { fn(); } catch {}
+      }
+      record.captureCleanups.clear();
+    }
+    try { sessionBearerObservers.delete(record.ses); } catch {}
+  }
+
+  function normalizePartitionSlot(rawSlot, appId) {
+    const clean = typeof rawSlot === 'string' && /^[a-z][a-z0-9_-]{0,31}$/.test(rawSlot) ? rawSlot : 'main';
+    return (clean === 'default' || clean === `${appId}-main` || clean === `${appId}-default`) ? 'main' : clean;
+  }
   async function closeAll() {
     ++epoch;
     const pending = [];
     for (const record of records.values()) {
       record.valid = false;
+      cleanupRecordObservers(record);
       for (const win of [...record.windows]) { try { win.webContents.stop(); win.destroy(); } catch {} }
       try { pending.push(record.ses.closeAllConnections()); } catch {}
     }
@@ -353,6 +497,7 @@ export function createIsolatedBrowserHost({
     for (const [key, record] of records.entries()) {
       if (record.appId === input.appId && record.instanceId === input.instanceId) {
         record.valid = false;
+        cleanupRecordObservers(record);
         records.delete(key);
         for (const win of [...record.windows]) { try { win.webContents.stop(); win.destroy(); } catch {} }
         try { await record.ses.closeAllConnections(); } catch {}
@@ -368,6 +513,69 @@ export function createIsolatedBrowserHost({
       }
     }
     return { appId: input.appId, instanceId: input.instanceId, status: closed ? 'closed' : 'not_found' };
+  }
+
+  async function purgeSlot({ appId, accountSlot, extraSlots = [] } = {}) {
+    const rawApp = appId === 'gemini-web' ? 'gemini' : appId;
+    if (typeof rawApp !== 'string' || !entries.has(rawApp)) {
+      return { purged: false, reason: 'UNSUPPORTED_APP' };
+    }
+    const candidateSlots = [accountSlot, ...(Array.isArray(extraSlots) ? extraSlots : [])]
+      .filter(s => typeof s === 'string' && s.trim())
+      .map(s => s.trim());
+    const targetSlots = new Set(candidateSlots.map(s => normalizePartitionSlot(s, rawApp)));
+    if (targetSlots.size === 0) {
+      return { purged: false, reason: 'NO_SLOTS' };
+    }
+    for (const [key, record] of [...records.entries()]) {
+      if (record.appId !== rawApp) continue;
+      const recSlot = record.partitionSlot || normalizePartitionSlot(record.instanceId, rawApp);
+      if (!targetSlots.has(recSlot) && !candidateSlots.includes(record.instanceId)) continue;
+      record.valid = false;
+      cleanupRecordObservers(record);
+      records.delete(key);
+      for (const win of [...record.windows]) {
+        try { win.webContents?.stop?.(); win.destroy?.(); } catch {}
+      }
+      try { await record.ses?.closeAllConnections?.(); } catch {}
+    }
+    for (const [key, ext] of [...chromeAppRecords.entries()]) {
+      if (ext.appId !== rawApp) continue;
+      const extSlot = ext.partitionSlot || normalizePartitionSlot(ext.instanceId, rawApp);
+      if (!targetSlots.has(extSlot) && !candidateSlots.includes(ext.instanceId)) continue;
+      ext.valid = false;
+      chromeAppRecords.delete(key);
+      try { if (ext.child && !ext.exited) ext.child.kill(); } catch {}
+    }
+    const scopes = new Set();
+    try {
+      const cur = scopeProvider?.();
+      if (typeof cur === 'string' && cur.trim()) scopes.add(cur.trim());
+    } catch {}
+    if (typeof legacyScopesProvider === 'function') {
+      try {
+        const legacyList = legacyScopesProvider();
+        for (const ls of Array.isArray(legacyList) ? legacyList : []) {
+          if (typeof ls === 'string' && ls.trim()) scopes.add(ls.trim());
+        }
+      } catch {}
+    }
+    const trimmedRoot = typeof profileRootDir === 'string' && profileRootDir.trim() ? profileRootDir.trim() : null;
+    for (const s of scopes) {
+      for (const slot of targetSlots) {
+        const partitionHash = createHash('sha256').update(JSON.stringify([s, rawApp, slot])).digest('hex');
+        const partitionName = 'dingtu-browser-' + partitionHash;
+        try {
+          const ses = session.fromPartition('persist:' + partitionName);
+          await clearSessionPartitionState(ses);
+        } catch {}
+        if (trimmedRoot) {
+          try { rmSync(path.join(trimmedRoot, 'Partitions', partitionName), { recursive: true, force: true }); } catch {}
+          try { rmSync(path.join(trimmedRoot, 'chrome-app-profiles', partitionHash.slice(0, 32)), { recursive: true, force: true }); } catch {}
+        }
+      }
+    }
+    return { purged: true, appId: rawApp, slots: [...targetSlots] };
   }
   function list() {
     const items = [];
@@ -399,8 +607,10 @@ export function createIsolatedBrowserHost({
     return Object.freeze(items);
   }
   async function open(input = {}) {
-    if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key => !['appId', 'instanceId', 'appShell', 'engine'].includes(key))
+    if (!input || typeof input !== 'object' || Array.isArray(input)
+      || Object.keys(input).some(key => !['appId', 'instanceId', 'accountSlot', 'appShell', 'engine', 'proxyUrl', 'exitGeo'].includes(key))
       || !entries.has(input.appId) || typeof input.instanceId !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(input.instanceId)
+      || (input.accountSlot !== undefined && (typeof input.accountSlot !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(input.accountSlot)))
       || (input.appShell !== undefined && typeof input.appShell !== 'boolean')
       || (input.engine !== undefined && !ALLOWED_BROWSER_ENGINES.has(input.engine))) throw inputError();
     const mode = currentMode();
@@ -414,17 +624,26 @@ export function createIsolatedBrowserHost({
     const appShell = input.appShell !== undefined ? input.appShell : Boolean(entry.defaultAppShell);
     const configuredDefault = typeof defaultEngineProvider === 'function' ? defaultEngineProvider() : 'electron';
     const effectiveEngine = input.engine || (ALLOWED_BROWSER_ENGINES.has(configuredDefault) ? configuredDefault : 'electron');
-    const partitionSlot = (
-      input.instanceId === 'default'
-      || input.instanceId === `${input.appId}-main`
-      || input.instanceId === `${input.appId}-default`
-    ) ? 'main' : input.instanceId;
+    // Canonicalize default aliases so 'default', 'main', and '<appId>-main'
+    // share the exact same persistent login partition.
+    const partitionSlot = normalizePartitionSlot(input.accountSlot || input.instanceId, input.appId);
+    const resolvedRoute = (input.proxyUrl === undefined && typeof exitRouteResolver === 'function')
+      ? await Promise.resolve(exitRouteResolver({ appId: input.appId, instanceId: input.instanceId, alias: partitionSlot }))
+      : null;
+    const tunnelActive = isTunnelEnvironmentMode(mode);
+    const targetProxyUrl = tunnelActive
+      ? (input.proxyUrl || resolvedRoute?.proxyUrl || LOCAL_PROXY.http)
+      : null;
+    if (tunnelActive && targetProxyUrl && !isAllowedDingtuProxyUrl(targetProxyUrl)) {
+      throw fail('LOCAL_PROXY_NOT_READY', '隔离浏览器代理地址不在允许的定途本机监听端口范围内。');
+    }
+    const targetExitGeo = null;
     const partitionHash = createHash('sha256').update(JSON.stringify([scope, input.appId, partitionSlot])).digest('hex');
 
     if (effectiveEngine === 'chrome_app') {
       const extKey = `${mode}:${partitionHash}`;
       const existingExt = chromeAppRecords.get(extKey);
-      if (existingExt && existingExt.valid && !existingExt.exited) {
+      if (existingExt && existingExt.valid && !existingExt.exited && existingExt.proxyUrl === targetProxyUrl) {
         return {
           appId: input.appId,
           instanceId: input.instanceId,
@@ -433,6 +652,11 @@ export function createIsolatedBrowserHost({
           ...(input.appShell !== undefined ? { appShell } : {}),
           status: 'opened',
         };
+      }
+      if (existingExt && existingExt.valid && !existingExt.exited && existingExt.proxyUrl !== targetProxyUrl) {
+        try { existingExt.child?.kill?.(); } catch {}
+        existingExt.valid = false;
+        chromeAppRecords.delete(extKey);
       }
       if (records.size + chromeAppRecords.size >= 16) throw fail('BROWSER_LIMIT_REACHED', '打开的隔离浏览器实例已达到上限。');
       const detected = findChromium();
@@ -449,6 +673,7 @@ export function createIsolatedBrowserHost({
         userDataDir,
         environmentMode: mode,
         proxyReady: isProxyReady() === true,
+        proxyUrl: targetProxyUrl,
       });
       let child;
       try {
@@ -468,8 +693,10 @@ export function createIsolatedBrowserHost({
         appId: input.appId,
         appName: entry.name,
         instanceId: input.instanceId,
+        partitionSlot,
         browser: detected.browser,
         userDataDir,
+        proxyUrl: targetProxyUrl,
         child,
         valid: true,
         exited: false,
@@ -501,22 +728,30 @@ export function createIsolatedBrowserHost({
       if (records.size + chromeAppRecords.size >= 16) throw fail('BROWSER_LIMIT_REACHED', '打开的隔离浏览器实例已达到上限。');
       const partitionName = 'dingtu-browser-' + partitionHash;
       record = {
-        scope, epoch, mode, appId: input.appId, appName: entry.name, instanceId: input.instanceId, appShell,
+        scope, epoch, mode, appId: input.appId, appName: entry.name, instanceId: input.instanceId, partitionSlot, appShell,
+        proxyUrl: targetProxyUrl, exitGeo: targetExitGeo,
         valid: true, ses: session.fromPartition('persist:' + partitionName),
-        windows: new Set(), main: null, pending: null,
+        windows: new Set(), captureCleanups: new Set(), main: null, pending: null,
         lastCapturedDigest: null, lastProbedCookieDigest: null, lastProfileCaptured: false, lastProbedUrl: null,
         observedBearerToken: null, pendingLocalStorageSeed: null, localStorageSeedApplied: false,
       };
       records.set(recordKey, record);
       record.ready = configureSession(record);
+    } else if (record.proxyUrl !== targetProxyUrl || Boolean(targetExitGeo) !== Boolean(record.exitGeo)
+      || (targetExitGeo && record.exitGeo && (targetExitGeo.timezone !== record.exitGeo.timezone || targetExitGeo.locale !== record.exitGeo.locale))) {
+      record.proxyUrl = targetProxyUrl;
+      record.exitGeo = targetExitGeo;
+      record.ready = configureSession(record);
     }
     try { await record.ready; } catch (error) { if (records.get(recordKey) === record) records.delete(recordKey); throw error; }
     assertActive(record);
+    const hasOpenWindow = Boolean(record.main && !record.main.isDestroyed?.());
     const seedInfo = await migrateOrSeedSessionCookies(record.ses, {
       appId: input.appId,
       partitionSlot,
       scope,
       officialUrl: entry.officialUrl,
+      hasOpenWindow,
     });
     if (seedInfo?.localStorageSeed && !record.localStorageSeedApplied) {
       record.pendingLocalStorageSeed = {
@@ -749,8 +984,16 @@ export function createIsolatedBrowserHost({
       targetWin.webContents.on?.('did-navigate-in-page', onNav);
       captureTimer = setInterval(() => { void probe({ fromNavigation: false }); }, 3000);
       captureTimer.unref?.();
-      targetWin.on?.('closed', () => {
+      const cleanupObserver = () => {
         if (captureTimer) { clearInterval(captureTimer); captureTimer = null; }
+        targetWin.webContents?.removeListener?.('did-navigate', onNav);
+        targetWin.webContents?.removeListener?.('did-finish-load', onNav);
+        targetWin.webContents?.removeListener?.('did-navigate-in-page', onNav);
+      };
+      record.captureCleanups?.add?.(cleanupObserver);
+      targetWin.on?.('closed', () => {
+        record.captureCleanups?.delete?.(cleanupObserver);
+        cleanupObserver();
       });
     }
     record.main = win; protectWindow(win, record);
@@ -838,7 +1081,7 @@ export function createIsolatedBrowserHost({
     if (typeof ses?.cookies?.get !== 'function') return null;
     const { cleanUa } = applySessionIdentity(ses);
     try {
-      const targetProxy = isTunnelEnvironmentMode(mode) ? safeTunnelProxyConfig : ownNetworkProxyConfig;
+      const targetProxy = isTunnelEnvironmentMode(mode) ? buildSafeTunnelProxyConfig(LOCAL_PROXY.http) : ownNetworkProxyConfig;
       await ses.setProxy?.({ ...targetProxy });
     } catch {}
 
@@ -1002,5 +1245,5 @@ export function createIsolatedBrowserHost({
     };
   }
 
-  return Object.freeze({ open, list, closeInstance, closeAll, probeAccountSession });
+  return Object.freeze({ open, list, closeInstance, closeAll, purgeSlot, probeAccountSession });
 }

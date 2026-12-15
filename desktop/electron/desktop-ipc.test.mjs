@@ -612,6 +612,7 @@ test('desktop-ipc exposes actionable launch/permission error codes instead of sw
     ['LAUNCH_FAILED', /未能启动/],
     ['AGENT_START_FAILED', /未能启动/],
     ['TEMPLATE_INVALID', /启动模板无效/],
+    ['SAFE_ENV_AUGMENTATION_INVALID', /安全沙箱启动环境变量/],
   ]) {
     const h = harness();
     h.host.agent = {
@@ -1743,4 +1744,248 @@ test('desktop-ipc wires agent path management, session-deduped agent_not_install
   assert.equal(recPurge.ok, true);
   assert.equal(recPurge.value.purgedCount, 1);
   assert.equal(recPurge.value.total, 0);
+});
+
+test('v1.56 §45.4 desktop IPC handles accounts.setExitBinding, accounts.exitPoolStatus, strictExitDensityCap, and sanitized multi-exit error codes', async () => {
+  const h = harness();
+  const allocUuid = '11111111-1111-4111-8111-111111111111';
+  const standbyUuid = '33333333-3333-4333-8333-333333333333';
+  const setBindingCalls = [];
+  const settingsCalls = [];
+  let failMode = null;
+
+  registerDesktopIpc({
+    ...h,
+    portalUrl: 'https://noyapi.cn/assistant/',
+    accounts: {
+      setExitBinding: args => {
+        setBindingCalls.push(args);
+        if (failMode === 'cap') {
+          const err = new Error('dense secret detail');
+          err.code = 'EXIT_DENSITY_CAP_REACHED';
+          throw err;
+        }
+        if (failMode === 'unavailable') {
+          const err = new Error('unhealthy primary');
+          err.code = 'PRIMARY_EXIT_UNAVAILABLE';
+          throw err;
+        }
+        if (args.allocationId === standbyUuid) {
+          const err = new Error('standby blocked');
+          err.code = 'EXIT_BINDING_INVALID';
+          throw err;
+        }
+        return { account: { id: args.accountId, boundAllocationId: args.allocationId }, poolStatus: { mode: 'multi_exit' } };
+      },
+      getExitPoolStatus: () => ({
+        mode: 'multi_exit',
+        standbyActive: false,
+        strictExitDensityCap: true,
+        densityThreshold: 3,
+        exits: [{ allocationId: allocUuid, role: 'primary', countryCode: 'US' }],
+      }),
+      settingsUpdate: args => {
+        settingsCalls.push(args);
+        return { strictExitDensityCap: args.strictExitDensityCap === true };
+      },
+    },
+  });
+
+  const invoke = h.handlers.get(DESKTOP_CHANNEL);
+  const okBind = await invoke(h.event(), {
+    operation: 'accounts.setExitBinding',
+    appId: 'antigravity',
+    accountId: 'main',
+    allocationId: allocUuid,
+  });
+  assert.equal(okBind.ok, true);
+  assert.equal(setBindingCalls[0].allocationId, allocUuid);
+
+  const okPool = await invoke(h.event(), { operation: 'accounts.exitPoolStatus' });
+  assert.equal(okPool.ok, true);
+  assert.equal(okPool.value.mode, 'multi_exit');
+
+  const okSettings = await invoke(h.event(), { operation: 'accounts.settingsUpdate', strictExitDensityCap: true });
+  assert.equal(okSettings.ok, true);
+  assert.equal(okSettings.value.strictExitDensityCap, true);
+
+  // Reject invalid allocationId format in request validation
+  const badFormat = await invoke(h.event(), {
+    operation: 'accounts.setExitBinding',
+    appId: 'antigravity',
+    accountId: 'main',
+    allocationId: 'not-a-uuid',
+  });
+  assert.equal(badFormat.ok, false);
+  assert.equal(badFormat.error.code, 'IPC_MESSAGE_INVALID');
+
+  // Expose classified error codes safely without leaking raw error strings
+  failMode = 'cap';
+  const capRes = await invoke(h.event(), {
+    operation: 'accounts.setExitBinding',
+    appId: 'antigravity',
+    accountId: 'main',
+    allocationId: allocUuid,
+  });
+  assert.equal(capRes.ok, false);
+  assert.equal(capRes.error.code, 'EXIT_DENSITY_CAP_REACHED');
+  assert.doesNotMatch(capRes.error.message, /dense secret detail/);
+
+  failMode = 'unavailable';
+  const unavailRes = await invoke(h.event(), {
+    operation: 'accounts.setExitBinding',
+    appId: 'antigravity',
+    accountId: 'main',
+    allocationId: allocUuid,
+  });
+  assert.equal(unavailRes.ok, false);
+  assert.equal(unavailRes.error.code, 'PRIMARY_EXIT_UNAVAILABLE');
+});
+
+test('v1.57 P0-3 desktop IPC accepts optional accountId on agent.start and rejects invalid accountId', async () => {
+  const h = harness();
+  const startCalls = [];
+  registerDesktopIpc({
+    ...h,
+    portalUrl: 'https://noyapi.cn/assistant/',
+    agents: {
+      list: () => [{ id: 'codex-cli-main', appId: 'codex-cli', status: 'stopped', activation: 'immediate', pid: null, error: null }],
+      start: (instanceId, opts) => {
+        startCalls.push({ instanceId, opts });
+        return { id: instanceId, appId: 'codex-cli', status: 'running', activation: 'immediate', pid: 123, error: null };
+      },
+    },
+  });
+
+  const invoke = h.handlers.get(DESKTOP_CHANNEL);
+  const okWithAccount = await invoke(h.event(), {
+    operation: 'agent.start',
+    instanceId: 'codex-cli-main',
+    accountId: 'work-acct',
+  });
+  assert.equal(okWithAccount.ok, true);
+  assert.deepEqual(startCalls[0], { instanceId: 'codex-cli-main', opts: { accountId: 'work-acct' } });
+
+  const okWithoutAccount = await invoke(h.event(), {
+    operation: 'agent.start',
+    instanceId: 'codex-cli-main',
+  });
+  assert.equal(okWithoutAccount.ok, true);
+  assert.deepEqual(startCalls[1], { instanceId: 'codex-cli-main', opts: undefined });
+
+  const badAccount = await invoke(h.event(), {
+    operation: 'agent.start',
+    instanceId: 'codex-cli-main',
+    accountId: 'INVALID ACCOUNT!',
+  });
+  assert.equal(badAccount.ok, false);
+  assert.equal(badAccount.error.code, 'IPC_MESSAGE_INVALID');
+});
+
+test('desktop-ipc waits for starting local proxy before accounts.openVerification', async () => {
+  const h = harness();
+  let statusReads = 0;
+  let verifyProxyState = null;
+  const proxy = {
+    status: () => {
+      statusReads += 1;
+      return statusReads <= 2 ? { state: 'starting', port: 17899 } : { state: 'running', port: 17899 };
+    },
+  };
+  registerDesktopIpc({
+    ...h,
+    portalUrl: 'https://noyapi.cn/assistant/',
+    environment: { getMode: () => 'safe_tunnel', getExitGeo: () => ({ countryCode: 'US', regionLabel: 'Los Angeles' }) },
+    proxy,
+    proxyStartingWaitMs: 500,
+    accounts: {
+      openVerification: async () => {
+        verifyProxyState = proxy.status().state;
+        return { opened: true, url: 'https://accounts.google.com/verify' };
+      },
+    },
+  });
+
+  const invoke = h.handlers.get(DESKTOP_CHANNEL);
+  const vRes = await invoke(h.event(), { operation: 'accounts.openVerification', appId: 'antigravity', accountId: 'main' });
+  assert.equal(vRes.ok, true);
+  assert.equal(verifyProxyState, 'running');
+});
+
+test('desktop-ipc exposes all SAFE_ENV_* error codes with specific Chinese messages instead of DESKTOP_OPERATION_FAILED', async () => {
+  const safeCodes = [
+    'SAFE_ENV_GEO_INVALID',
+    'SAFE_ENV_LOCALE_INVALID',
+    'SAFE_ENV_TIMEZONE_INVALID',
+    'SAFE_ENV_PROFILE_DIR_INVALID',
+    'SAFE_ENV_SCOPE_INVALID',
+    'SAFE_ENV_INSTANCE_INVALID',
+    'SAFE_ENV_MODE_INVALID',
+    'SAFE_ENV_RELAY_INVALID',
+  ];
+  for (const code of safeCodes) {
+    const h = harness();
+    registerDesktopIpc({
+      ...h,
+      portalUrl: 'https://noyapi.cn/assistant/',
+      agents: {
+        start: () => {
+          throw Object.assign(new Error('raw validation fail'), { code });
+        },
+      },
+    });
+    const res = await h.handlers.get(DESKTOP_CHANNEL)(h.event(), { operation: 'agent.start', instanceId: 'codex-cli-main' });
+    assert.equal(res.ok, false);
+    assert.equal(res.error.code, code);
+    assert.notEqual(res.error.message, '桌面操作未完成。');
+    assert.ok(res.error.message.length > 4);
+  }
+});
+
+test('v1.60 §48 desktop-ipc forwards browser.open accountSlot, awaits flushPendingPurges on account deletes, and triggers onSyncUnhealthyPool on unhealthy status reads', async () => {
+  const h = harness();
+  const openCalls = [];
+  const syncCalls = [];
+  let purgeFlushed = false;
+  registerDesktopIpc({
+    ...h,
+    portalUrl: 'https://noyapi.cn/assistant/',
+    onSyncUnhealthyPool: reason => syncCalls.push(reason),
+    browser: {
+      open: async args => {
+        openCalls.push(args);
+        return { appId: args.appId, instanceId: args.instanceId, engine: 'electron', status: 'opened' };
+      },
+    },
+    accounts: {
+      remove: () => ({ removed: true }),
+      batchRemove: () => ({ removedCount: 1 }),
+      recyclePurge: () => ({ purgedCount: 1 }),
+      flushPendingPurges: async () => {
+        await new Promise(resolve => setTimeout(resolve, 10));
+        purgeFlushed = true;
+      },
+      getExitPoolStatus: () => ({
+        mode: 'multi_exit',
+        standbyActive: false,
+        strictExitDensityCap: false,
+        densityThreshold: 3,
+        exits: [{ allocationId: '11111111-1111-4111-8111-111111111111', health: 'unhealthy', failoverActive: false }],
+      }),
+      refreshQuota: async () => ({ accounts: [], activeByApp: {}, groups: [] }),
+    },
+  });
+
+  const invoke = h.handlers.get(DESKTOP_CHANNEL);
+  const openRes = await invoke(h.event(), { operation: 'browser.open', appId: 'claude', instanceId: 'claude-2', accountSlot: 'claude-3', appShell: true });
+  assert.equal(openRes.ok, true);
+  assert.equal(openCalls[0].accountSlot, 'claude-3');
+
+  const rmRes = await invoke(h.event(), { operation: 'accounts.remove', appId: 'claude', accountId: 'main' });
+  assert.equal(rmRes.ok, true);
+  assert.equal(purgeFlushed, true, 'remove must await flushPendingPurges before resolving IPC');
+
+  await invoke(h.event(), { operation: 'accounts.exitPoolStatus' });
+  await invoke(h.event(), { operation: 'accounts.refreshQuota', appId: 'claude' });
+  assert.deepEqual(syncCalls, ['manual_sync_unhealthy', 'manual_sync_unhealthy']);
 });

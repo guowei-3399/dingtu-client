@@ -4,7 +4,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { Worker } from 'node:worker_threads';
 import { computeJitteredRefreshIntervalMs, createWorkbenchAccountManager, generateTotpCode, SUPPORTED_WORKBENCH_APPS } from './workbench-accounts.mjs';
+import { createExitPoolScheduler } from './exit-pool-scheduler.mjs';
 import {
   generateDeviceIdentity,
   normalizeDeviceIdentity,
@@ -89,7 +91,7 @@ test('workbench-accounts covers exact 17 retained Dingtu + Cockpit apps, drops 9
     });
     assert.throws(() => brokenMgr.add({ appId: 'cursor', alias: 'main', email: 'test@example.com' }), { code: 'SECURE_STORE_UNAVAILABLE' });
   } finally {
-    rmSync(tmp, { recursive: true, force: true });
+    try { rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
   }
 });
 
@@ -162,7 +164,7 @@ test('importLocal handles claude-code, cursor, gemini-cli, and atomic file switc
     assert.ok(listed.some(a => a.appId === 'gemini-cli' && a.email === 'gem@example.com'));
     assert.ok(listed.some(a => a.appId === 'cursor' && a.email === 'cur@example.com' && a.plan === 'pro'));
   } finally {
-    rmSync(tmp, { recursive: true, force: true });
+    try { rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
   }
 });
 
@@ -240,7 +242,7 @@ test('refreshQuota fetches real Anthropic & Codex usage when OAuth exists and de
     assert.equal(failedRefresh.refreshedCount, 0);
     assert.equal(failedRefresh.accounts[0].quotaState, 'refresh_failed');
   } finally {
-    rmSync(tmp, { recursive: true, force: true });
+    try { rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
   }
 });
 
@@ -346,7 +348,7 @@ test('antigravity switch writes Windows cred store, metadata/batchRemove/exportJ
     const removedBatch = mgr.batchRemove({ appId: 'antigravity', accountIds: ['ag-2'] });
     assert.equal(removedBatch.removedCount, 1);
   } finally {
-    rmSync(tmp, { recursive: true, force: true });
+    try { rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
   }
 });
 
@@ -603,7 +605,7 @@ test('workbench-accounts supports auto-reprobe, multi-app quota APIs, SQLite/dua
     assert.equal(hydList.accounts[0].email, 'hydrated@example.com');
     assert.equal(hydList.accounts[0].label, 'hydrated@example.com');
   } finally {
-    rmSync(tmp, { recursive: true, force: true });
+    try { rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
   }
 });
 
@@ -763,7 +765,7 @@ test('switchAccount blocks Codex & Antigravity cross-account snapshot contaminat
     await mgr.switchAccount({ appId: 'antigravity', accountId: 'ag-prev' });
     assert.equal(storedAgCred, null);
   } finally {
-    rmSync(tmp, { recursive: true, force: true });
+    try { rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
   }
 });
 
@@ -813,7 +815,7 @@ test('getSlotCookieSeed returns capturedCookies + localStorageSeed while project
     assert.equal(Object.prototype.hasOwnProperty.call(projected, 'capturedCookies'), false);
     assert.equal(Object.prototype.hasOwnProperty.call(projected, 'localStorageSeed'), false);
   } finally {
-    rmSync(tmp, { recursive: true, force: true });
+    try { rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
   }
 });
 
@@ -941,7 +943,7 @@ test('Meta Muse upgrades legacy #xxxxxx label to Meta Muse · ID <viewerId>, ded
     assert.equal(museHttp.quotaState, 'synced');
     assert.equal(museHttp.quotas.length, 2);
   } finally {
-    rmSync(tmp, { recursive: true, force: true });
+    try { rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
   }
 });
 
@@ -1050,7 +1052,7 @@ test('Antigravity refreshQuota skips token refresh on network failures, still re
     assert.ok(Date.parse(switched.account.switchHistory[0].at) > 0);
     assert.deepEqual(switched.account.switchHistory[1], { at: '2026-11-27T13:47:00.000Z', action: 'switch' });
   } finally {
-    rmSync(tmp, { recursive: true, force: true });
+    try { rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
   }
 });
 
@@ -1329,7 +1331,7 @@ test('Layer 1 Antigravity VALIDATION_REQUIRED extracts validationUrl, opens isol
     const rawAuditJson = JSON.stringify(auditLog);
     assert.doesNotMatch(rawAuditJson, /secret=no-leak|verify-user@gmail\.com|ag-verify-refresh-token|manual-verify-pass|v3\/signin\/continue|initial-fresh-token|fresh-live-token-2|fresh-live-token-3/);
   } finally {
-    rmSync(tmp, { recursive: true, force: true });
+    try { rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
   }
 });
 
@@ -1523,7 +1525,7 @@ test('unified canonical dedup merges same-app OAuth, importToken (refreshes by s
     assert.equal(mgr.list('gemini-cli').accounts.length, 1);
     assert.equal(mgr.list('gemini-cli').accounts[0].email, 'alice@gmail.com');
   } finally {
-    rmSync(tmp, { recursive: true, force: true });
+    try { rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
   }
 });
 
@@ -1751,7 +1753,7 @@ test('ensureLoaded and hydratePlaceholderIdentities deterministically compact hi
     assert.equal(diskState.accounts.find(a => a.appId === 'antigravity')?.refreshToken, '1//0rescued-refresh-token');
     assert.equal(diskState.accounts.filter(a => a.appId === 'claude-code').length, 1);
   } finally {
-    rmSync(tmp, { recursive: true, force: true });
+    try { rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
   }
 });
 
@@ -1993,7 +1995,7 @@ test('exportJson 3-mode (sanitized/credentials/cockpit) enforces confirmation ga
       { code: 'JSON_IMPORT_INVALID' },
     );
   } finally {
-    rmSync(tmp, { recursive: true, force: true });
+    try { rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
   }
 });
 
@@ -2111,7 +2113,7 @@ test('refreshQuota executes strictly serially (concurrency = 1) with isolated pe
     ]);
     assert.deepEqual(first.modelQuotas, []);
   } finally {
-    rmSync(tmp, { recursive: true, force: true });
+    try { rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
   }
 });
 
@@ -2431,7 +2433,7 @@ test('Cockpit multi-agent parity: Codex additional_rate_limits/spend_control, Cl
       ['kiro-overage', 80, '160/200'],
     ]);
   } finally {
-    rmSync(tmp, { recursive: true, force: true });
+    try { rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
   }
 });
 
@@ -2569,7 +2571,7 @@ test('Per-account isolated Keep-Alive agent lifecycle extends across multi-step 
       'create:4', 'kiro:refresh', 'kiro:usage', 'destroy:4',
     ]);
   } finally {
-    rmSync(tmp, { recursive: true, force: true });
+    try { rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
   }
 });
 
@@ -2677,7 +2679,7 @@ test('M2: macOS Claude Code switchAccount backs up Keychain, writes updated clau
     const fallbackFile = JSON.parse(readFileSync(path.join(homeDir, '.claude', '.credentials.json'), 'utf8'));
     assert.equal(fallbackFile.claudeAiOauth.accessToken, 'sk-ant-oat01-fallback-mac');
   } finally {
-    rmSync(tmp, { recursive: true, force: true });
+    try { rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
   }
 });
 
@@ -2776,7 +2778,7 @@ test('refreshQuota loadCodeAssist=200 + retrieveUserQuotaSummary=403 VALIDATION_
       'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary',
     ]);
   } finally {
-    rmSync(tmp, { recursive: true, force: true });
+    try { rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
   }
 });
 
@@ -2981,7 +2983,7 @@ test('Layer 1/2 Google Verify: lock-free Preferences & state detection, ServiceL
     const codexAuthDisk = JSON.parse(readFileSync(path.join(tmp, '.codex', 'auth.json'), 'utf8'));
     assert.equal(codexAuthDisk.tokens.refresh_token, 'rt-codex-fresh');
   } finally {
-    rmSync(tmp, { recursive: true, force: true });
+    try { rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
   }
 });
 
@@ -3119,6 +3121,806 @@ test('v1.55 governance & isolation: jitter bounds, verify circuit-breaker, activ
     assert.match(rawId.mediaDeviceIdSalt, /^[0-9A-F]{32}$/);
     syncAntigravityDeviceIdentity(rawId, { platform: 'windows', homeDir, appDataDir });
   } finally {
-    rmSync(tmp, { recursive: true, force: true });
+    try { rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
+  }
+});
+
+test('v1.56 §45.4 sticky primary allocation, platform-family balancing, strictExitDensityCap, standby failover, and cross-email alias overwrite guard', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-v156-acct-'));
+  const homeDir = path.join(tmp, 'home');
+  const appDataDir = path.join(tmp, 'appdata');
+  mkdirSync(homeDir, { recursive: true });
+  mkdirSync(appDataDir, { recursive: true });
+  let clock = 1_700_000_000_000;
+
+  try {
+    const ss = fakeSafeStorage(true);
+    const scheduler = createExitPoolScheduler({ now: () => clock });
+    const allocP1 = '11111111-1111-4111-8111-111111111111';
+    const allocP2 = '22222222-2222-4222-8222-222222222222';
+    const allocS1 = '33333333-3333-4333-8333-333333333333';
+    scheduler.updateExitPool([
+      {
+        allocationId: allocP1,
+        lineId: 'line-p1',
+        outboundTag: 'noya-exit-1',
+        localPort: 17901,
+        role: 'primary',
+        isDefault: true,
+        priority: 1,
+        countryCode: 'US',
+        regionLabel: 'US-West',
+        timezone: 'America/Los_Angeles',
+        locale: 'en-US',
+        egressIpMasked: '203.0.113.*',
+        health: 'healthy',
+      },
+      {
+        allocationId: allocP2,
+        lineId: 'line-p2',
+        outboundTag: 'noya-exit-2',
+        localPort: 17902,
+        role: 'primary',
+        isDefault: false,
+        priority: 2,
+        countryCode: 'JP',
+        regionLabel: 'JP-Tokyo',
+        timezone: 'Asia/Tokyo',
+        locale: 'ja-JP',
+        egressIpMasked: '198.51.100.*',
+        health: 'healthy',
+      },
+      {
+        allocationId: allocS1,
+        lineId: 'line-s1',
+        outboundTag: 'noya-exit-3',
+        localPort: 17903,
+        role: 'standby',
+        isDefault: false,
+        priority: 3,
+        countryCode: 'US',
+        regionLabel: 'US-East',
+        timezone: 'America/New_York',
+        locale: 'en-US',
+        egressIpMasked: '192.0.2.*',
+        health: 'healthy',
+      },
+    ]);
+
+    const seenRoutes = [];
+    const mgr = createWorkbenchAccountManager({
+      platform: 'windows',
+      homeDir,
+      appDataDir,
+      filePath: path.join(tmp, 'vault.enc'),
+      safeStorage: ss,
+      exitPoolScheduler: scheduler,
+      environmentModeProvider: () => 'safe_tunnel',
+      proxyUrlProvider: () => 'http://127.0.0.1:17899',
+      execWindowsCred: async () => ({ ok: true, found: false }),
+      fetchImpl: async (url, init) => {
+        seenRoutes.push({ url: String(url), proxy: init?.proxy || null });
+        return { ok: true, status: 200, json: async () => ({ quotas: [] }) };
+      },
+    });
+
+    // 1. Google platform family (antigravity + gemini-cli) balances across allocP1 and allocP2 ONLY (never standby allocS1)
+    const a1 = mgr.add({ appId: 'antigravity', alias: 'main', email: 'alice@example.com' });
+    // Coordinator cross-email alias overwrite guard: same alias 'main' with DIFFERENT email must allocate fresh slot!
+    const a2 = mgr.add({ appId: 'antigravity', alias: 'main', email: 'bob@example.com' });
+    assert.equal(a1.id, 'main');
+    assert.notEqual(a2.id, 'main');
+    const allAg = mgr.list('antigravity').accounts;
+    assert.equal(allAg.length, 2);
+    assert.equal(allAg.find(x => x.id === 'main').email, 'alice@example.com');
+    assert.equal(allAg.find(x => x.id === a2.id).email, 'bob@example.com');
+
+    // Same-email upsertAuthorizedAccount updates alice without duplicating, while different email on 'main' allocates fresh slot
+    const a1Updated = mgr.upsertAuthorizedAccount({
+      appId: 'antigravity',
+      alias: 'main',
+      email: 'alice@example.com',
+      oauthToken: 'at-alice',
+      refreshToken: '1//alice',
+    });
+    assert.equal(a1Updated.id, 'main');
+    const a3 = mgr.upsertAuthorizedAccount({
+      appId: 'antigravity',
+      alias: 'main',
+      email: 'carol@example.com',
+      oauthToken: 'at-carol',
+      refreshToken: '1//carol',
+    });
+    assert.notEqual(a3.id, 'main');
+    assert.equal(mgr.list('antigravity').accounts.length, 3);
+
+    // Sticky lowest-density assignment within Google family (antigravity + gemini-cli):
+    const r1 = mgr.resolveAccountExitRoute({ appId: 'antigravity', accountId: a1.id });
+    const r2 = mgr.resolveAccountExitRoute({ appId: 'antigravity', accountId: a2.id });
+    const gem1 = mgr.add({ appId: 'gemini-cli', alias: 'gem1', email: 'gem1@example.com' });
+    const rGem = mgr.resolveAccountExitRoute({ appId: 'gemini-cli', accountId: gem1.id });
+    assert.notEqual(r1.activeAllocationId, r2.activeAllocationId);
+    assert.notEqual(r1.activeAllocationId, allocS1);
+    assert.notEqual(r2.activeAllocationId, allocS1);
+    assert.notEqual(rGem.activeAllocationId, allocS1);
+
+    // Manual setExitBinding pins to primary and persists across reload; rejects standby
+    assert.throws(() => mgr.setExitBinding({ appId: 'antigravity', accountId: a1.id, allocationId: allocS1 }), { code: 'EXIT_BINDING_INVALID' });
+    mgr.setExitBinding({ appId: 'antigravity', accountId: a1.id, allocationId: allocP1 });
+    mgr.setExitBinding({ appId: 'antigravity', accountId: a2.id, allocationId: allocP1 });
+    mgr.setExitBinding({ appId: 'antigravity', accountId: a3.id, allocationId: allocP1 });
+    mgr.setExitBinding({ appId: 'gemini-cli', accountId: gem1.id, allocationId: allocP2 });
+    // Now allocP1 has 3 Google-family accounts -> densityWarning is true
+    const poolStatus = mgr.getExitPoolStatus();
+    assert.equal(poolStatus.mode, 'multi_exit');
+    assert.equal(poolStatus.exits.find(x => x.allocationId === allocP1)?.familyCounts?.google, 3);
+
+    const mgrReloaded = createWorkbenchAccountManager({
+      platform: 'windows',
+      homeDir,
+      appDataDir,
+      filePath: path.join(tmp, 'vault.enc'),
+      safeStorage: ss,
+      exitPoolScheduler: scheduler,
+      environmentModeProvider: () => 'safe_tunnel',
+      proxyUrlProvider: () => 'http://127.0.0.1:17899',
+      execWindowsCred: async () => ({ ok: true, found: false }),
+      fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ quotas: [] }) }),
+    });
+    assert.equal(mgrReloaded.list('antigravity').accounts.find(x => x.id === a1.id).boundAllocationId, allocP1);
+
+    // 2. strictExitDensityCap blocks adding/importing a 4th Google account when all primaries have >= 3
+    const g2 = mgrReloaded.add({ appId: 'gemini-cli', alias: 'gem2', email: 'gem2@example.com' });
+    const g3 = mgrReloaded.add({ appId: 'gemini-cli', alias: 'gem3', email: 'gem3@example.com' });
+    assert.equal(mgrReloaded.resolveAccountExitRoute({ appId: 'gemini-cli', accountId: g2.id }).activeAllocationId, allocP2);
+    assert.equal(mgrReloaded.resolveAccountExitRoute({ appId: 'gemini-cli', accountId: g3.id }).activeAllocationId, allocP2);
+    mgrReloaded.settingsUpdate({ strictExitDensityCap: true });
+    await assert.rejects(
+      mgrReloaded.importToken({ appId: 'antigravity', alias: 'ag4', token: '1//0ag4token' }),
+      { code: 'EXIT_DENSITY_CAP_REACHED' },
+    );
+
+    // 3. Transport failure 60s×3 fails over to standby, while AI upstream 401/403/429/503 No capacity never triggers failover
+    const p1Route = mgrReloaded.resolveAccountExitRoute({ appId: 'antigravity', accountId: a1.id });
+    for (const ignoredErr of [
+      { status: 401, message: 'invalid_grant' },
+      { status: 403, code: 'VALIDATION_REQUIRED', message: 'VERIFY' },
+      { status: 429, message: 'rate limit' },
+      { status: 503, message: 'No capacity available for model' },
+    ]) {
+      scheduler.recordTransportResult(p1Route.activeAllocationId, { ok: false, error: ignoredErr });
+    }
+    assert.equal(mgrReloaded.resolveAccountExitRoute({ appId: 'antigravity', accountId: a1.id }).failoverActive, false);
+
+    for (let i = 0; i < 3; i += 1) {
+      clock += 5_000;
+      scheduler.recordTransportResult(p1Route.activeAllocationId, { ok: false, error: { code: 'ECONNREFUSED', message: 'connect ECONNREFUSED' } });
+    }
+    const failedOverRoute = mgrReloaded.resolveAccountExitRoute({ appId: 'antigravity', accountId: a1.id });
+    assert.equal(failedOverRoute.failoverActive, true);
+    assert.equal(failedOverRoute.activeAllocationId, allocS1);
+    assert.equal(failedOverRoute.proxyUrl, 'http://127.0.0.1:17903');
+    assert.equal(failedOverRoute.exitGeo.countryCode, 'US');
+    // Persisted boundAllocationId on a1 remains allocP1
+    assert.equal(mgrReloaded.list('antigravity').accounts.find(x => x.id === a1.id).boundAllocationId, allocP1);
+
+    // 4. Primary unhealthy with NO healthy standby uses Tier 2 sibling healthy primary (allocP2),
+    // and only fails closed (PRIMARY_EXIT_UNAVAILABLE) when ALL primaries & standbys are unhealthy
+    scheduler.updateExitPool([
+      {
+        allocationId: allocP1,
+        lineId: 'line-p1',
+        outboundTag: 'noya-exit-1',
+        localPort: 17901,
+        role: 'primary',
+        isDefault: true,
+        priority: 1,
+        countryCode: 'US',
+        regionLabel: 'US-West',
+        timezone: 'America/Los_Angeles',
+        locale: 'en-US',
+        egressIpMasked: '203.0.113.*',
+        health: 'unhealthy',
+      },
+      {
+        allocationId: allocP2,
+        lineId: 'line-p2',
+        outboundTag: 'noya-exit-2',
+        localPort: 17902,
+        role: 'primary',
+        isDefault: false,
+        priority: 2,
+        countryCode: 'JP',
+        regionLabel: 'JP-Tokyo',
+        timezone: 'Asia/Tokyo',
+        locale: 'ja-JP',
+        egressIpMasked: '198.51.100.*',
+        health: 'healthy',
+      },
+      {
+        allocationId: allocS1,
+        lineId: 'line-s1',
+        outboundTag: 'noya-exit-3',
+        localPort: 17903,
+        role: 'standby',
+        isDefault: false,
+        priority: 3,
+        countryCode: 'US',
+        regionLabel: 'US-East',
+        timezone: 'America/New_York',
+        locale: 'en-US',
+        egressIpMasked: '192.0.2.*',
+        health: 'unhealthy',
+      },
+    ]);
+    const siblingFallbackRoute = mgrReloaded.resolveAccountExitRoute({ appId: 'antigravity', accountId: a1.id });
+    assert.equal(siblingFallbackRoute.failoverActive, true);
+    assert.equal(siblingFallbackRoute.activeAllocationId, allocP2);
+    assert.equal(siblingFallbackRoute.failoverRole, 'primary');
+    scheduler.updateExitPool([
+      {
+        allocationId: allocP1,
+        lineId: 'line-p1',
+        outboundTag: 'noya-exit-1',
+        localPort: 17901,
+        role: 'primary',
+        isDefault: true,
+        priority: 1,
+        countryCode: 'US',
+        regionLabel: 'US-West',
+        timezone: 'America/Los_Angeles',
+        locale: 'en-US',
+        egressIpMasked: '203.0.113.*',
+        health: 'unhealthy',
+      },
+      {
+        allocationId: allocP2,
+        lineId: 'line-p2',
+        outboundTag: 'noya-exit-2',
+        localPort: 17902,
+        role: 'primary',
+        isDefault: false,
+        priority: 2,
+        countryCode: 'JP',
+        regionLabel: 'JP-Tokyo',
+        timezone: 'Asia/Tokyo',
+        locale: 'ja-JP',
+        egressIpMasked: '198.51.100.*',
+        health: 'unhealthy',
+      },
+      {
+        allocationId: allocS1,
+        lineId: 'line-s1',
+        outboundTag: 'noya-exit-3',
+        localPort: 17903,
+        role: 'standby',
+        isDefault: false,
+        priority: 3,
+        countryCode: 'US',
+        regionLabel: 'US-East',
+        timezone: 'America/New_York',
+        locale: 'en-US',
+        egressIpMasked: '192.0.2.*',
+        health: 'unhealthy',
+      },
+    ]);
+    assert.throws(
+      () => mgrReloaded.resolveAccountExitRoute({ appId: 'antigravity', accountId: a1.id }),
+      { code: 'PRIMARY_EXIT_UNAVAILABLE' },
+    );
+  } finally {
+    try { rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
+  }
+});
+
+test('v1.57 P0-3: canonicalAppId handles muse-desktop/gemini, unknown app degrades cleanly, default alias falls back to active account, and auto-binding persists to vault', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-v157-p03-'));
+  const homeDir = path.join(tmp, 'home');
+  const appDataDir = path.join(tmp, 'appdata');
+  mkdirSync(homeDir, { recursive: true });
+  mkdirSync(appDataDir, { recursive: true });
+
+  try {
+    const ss = fakeSafeStorage(true);
+    const scheduler = createExitPoolScheduler({ now: () => 1_700_000_000_000 });
+    const allocP1 = '11111111-1111-4111-8111-111111111111';
+    const allocP2 = '22222222-2222-4222-8222-222222222222';
+    scheduler.updateExitPool([
+      {
+        allocationId: allocP1,
+        lineId: 'line-p1',
+        outboundTag: 'noya-exit-1',
+        localPort: 17901,
+        role: 'primary',
+        isDefault: true,
+        priority: 1,
+        countryCode: 'US',
+        regionLabel: 'US-West',
+        timezone: 'America/Los_Angeles',
+        locale: 'en-US',
+        egressIpMasked: '203.0.113.*',
+        health: 'healthy',
+      },
+      {
+        allocationId: allocP2,
+        lineId: 'line-p2',
+        outboundTag: 'noya-exit-2',
+        localPort: 17902,
+        role: 'primary',
+        isDefault: false,
+        priority: 2,
+        countryCode: 'JP',
+        regionLabel: 'JP-Tokyo',
+        timezone: 'Asia/Tokyo',
+        locale: 'ja-JP',
+        egressIpMasked: '198.51.100.*',
+        health: 'healthy',
+      },
+    ]);
+
+    const mgr = createWorkbenchAccountManager({
+      platform: 'macos',
+      homeDir,
+      appDataDir,
+      filePath: path.join(tmp, 'vault.enc'),
+      safeStorage: ss,
+      exitPoolScheduler: scheduler,
+      environmentModeProvider: () => 'safe_tunnel',
+      proxyUrlProvider: () => 'http://127.0.0.1:17899',
+      execWindowsCred: async () => ({ ok: true, found: false }),
+      fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ quotas: [] }) }),
+    });
+
+    const muse = mgr.add({ appId: 'metamuse', alias: 'muse-work', email: 'muse@example.com' });
+    const gem = mgr.add({ appId: 'gemini-web', alias: 'gem-work', email: 'gem@example.com' });
+    const cx1 = mgr.add({ appId: 'codex', alias: 'cx-one', email: 'cx1@example.com' });
+    const cx2 = mgr.add({ appId: 'codex', alias: 'cx-two', email: 'cx2@example.com' });
+    mgr.setExitBinding({ appId: 'codex', accountId: cx1.id, allocationId: allocP1 });
+    mgr.setExitBinding({ appId: 'codex', accountId: cx2.id, allocationId: allocP2 });
+    await mgr.switchAccount({ appId: 'codex', accountId: cx2.id });
+
+    // muse-desktop -> metamuse sole account & gemini -> gemini-web sole account, auto-persisted!
+    const museRoute = mgr.resolveAccountExitRoute({ appId: 'muse-desktop', accountId: 'main' });
+    assert.ok(museRoute.boundAllocationId);
+    const gemRoute = mgr.resolveAccountExitRoute({ appId: 'gemini', accountId: 'gemini-main' });
+    assert.ok(gemRoute.boundAllocationId);
+
+    // Default alias 'codex-cli-main' falls back to activeByApp ('cx-two' -> allocP2)
+    const cxDefaultRoute = mgr.resolveAccountExitRoute({ appId: 'codex-cli', accountId: 'codex-cli-main' });
+    assert.equal(cxDefaultRoute.activeAllocationId, allocP2);
+
+    // Unknown appId ('cursor') degrades gracefully to pool default instead of throwing ACCOUNT_APP_UNSUPPORTED
+    const unknownRoute = assert.doesNotThrow(() => mgr.resolveAccountExitRoute({ appId: 'cursor', accountId: 'cursor-main' }))
+      || mgr.resolveAccountExitRoute({ appId: 'cursor', accountId: 'cursor-main' });
+    assert.equal(unknownRoute.proxyUrl, 'http://127.0.0.1:17901');
+
+    // Vault persisted automatically for muse-work and gem-work when boundAllocationId was assigned
+    const mgrReloaded = createWorkbenchAccountManager({
+      platform: 'macos',
+      homeDir,
+      appDataDir,
+      filePath: path.join(tmp, 'vault.enc'),
+      safeStorage: ss,
+      exitPoolScheduler: scheduler,
+      environmentModeProvider: () => 'safe_tunnel',
+      proxyUrlProvider: () => 'http://127.0.0.1:17899',
+      execWindowsCred: async () => ({ ok: true, found: false }),
+      fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ quotas: [] }) }),
+    });
+    assert.equal(mgrReloaded.list('metamuse').accounts.find(a => a.id === muse.id).boundAllocationId, museRoute.boundAllocationId);
+    assert.equal(mgrReloaded.list('gemini-web').accounts.find(a => a.id === gem.id).boundAllocationId, gemRoute.boundAllocationId);
+  } finally {
+    try { rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
+  }
+});
+
+test('workbench-accounts normalizes uncoded importToken errors, rolls back activeByApp on saveVault error, and retries SQLITE_BUSY once', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-wb-hardening-'));
+  try {
+    const homeDir = path.join(tmp, 'home');
+    const appDataDir = path.join(tmp, 'appdata');
+    const vscdbDir = path.join(appDataDir, 'Cursor', 'User', 'globalStorage');
+    mkdirSync(vscdbDir, { recursive: true });
+    const dbPath = path.join(vscdbDir, 'state.vscdb');
+    const initDb = new DatabaseSync(dbPath);
+    initDb.exec('CREATE TABLE IF NOT EXISTS ItemTable (key TEXT PRIMARY KEY, value TEXT);');
+    initDb.prepare('INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)').run('cursorAuth/cachedEmail', 'c1@dingtu.test');
+    initDb.close();
+
+    let failEncrypt = false;
+    let encryptRawError = false;
+    const ss = {
+      isEncryptionAvailable: () => true,
+      encryptString: str => {
+        if (failEncrypt) {
+          throw encryptRawError ? new Error('vault busy transient') : Object.assign(new Error('secure store failed'), { code: 'SECURE_STORE_OPERATION_FAILED' });
+        }
+        return Buffer.from(String(str), 'utf8');
+      },
+      decryptString: buf => Buffer.from(buf).toString('utf8'),
+    };
+
+    const mgr = createWorkbenchAccountManager({
+      platform: 'windows',
+      homeDir,
+      appDataDir,
+      filePath: path.join(tmp, 'vault.enc'),
+      safeStorage: ss,
+      environmentModeProvider: () => 'own_network',
+      vscdbRetryDelayMs: 250,
+      fetchImpl: async () => {
+        throw Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+      },
+    });
+
+    const c1 = mgr.add({ appId: 'cursor', alias: 'c1', email: 'c1@dingtu.test', oauthToken: 'tok-c1' });
+    const c2 = mgr.add({ appId: 'cursor', alias: 'c2', email: 'c2@dingtu.test', oauthToken: 'tok-c2' });
+    await mgr.switchAccount({ appId: 'cursor', accountId: c1.id });
+    assert.equal(mgr.list('cursor').activeByApp.cursor, c1.id);
+
+    // 1. importToken normalizes malformed URIError without mutating activeByApp
+    await assert.rejects(
+      () => mgr.importToken({ appId: 'cursor', alias: 'bad-uri', token: 'user%3A%3A%ZZbad' }),
+      err => err?.code === 'TOKEN_INVALID',
+    );
+    // 2. importToken normalizes uncoded network error during refresh
+    await assert.rejects(
+      () => mgr.importToken({ appId: 'antigravity', alias: 'ag-net', token: '1//0g_refresh_fail' }),
+      err => err?.code === 'NETWORK_ERROR',
+    );
+    // 3. importToken normalizes uncoded vault write error
+    failEncrypt = true;
+    encryptRawError = true;
+    await assert.rejects(
+      () => mgr.importToken({ appId: 'codex', alias: 'cx-vault', token: 'tok-vault' }),
+      err => err?.code === 'CREDENTIAL_WRITE_FAILED',
+    );
+    assert.equal(mgr.list('cursor').activeByApp.cursor, c1.id);
+
+    // 4. switchAccount rolls back in-memory state.activeByApp when saveVault fails
+    failEncrypt = true;
+    encryptRawError = false;
+    assert.throws(
+      () => mgr.switchAccount({ appId: 'cursor', accountId: c2.id }),
+      err => err?.code === 'SECURE_STORE_OPERATION_FAILED',
+    );
+    assert.equal(mgr.list('cursor').activeByApp.cursor, c1.id);
+    failEncrypt = false;
+
+    // 5. writeVscdbKeys retries once when state.vscdb transiently throws SQLITE_BUSY
+    const lockWorkerCode = `
+      const { parentPort, workerData } = require('node:worker_threads');
+      const { DatabaseSync } = require('node:sqlite');
+      const lockDb = new DatabaseSync(workerData.dbPath);
+      lockDb.exec('BEGIN IMMEDIATE');
+      parentPort.postMessage('locked');
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 80);
+      lockDb.exec('COMMIT');
+      lockDb.close();
+    `;
+    const worker = new Worker(lockWorkerCode, { eval: true, workerData: { dbPath } });
+    await new Promise((resolve, reject) => {
+      worker.once('message', msg => (msg === 'locked' ? resolve() : reject(new Error(String(msg)))));
+      worker.once('error', reject);
+    });
+    const switched = mgr.switchAccount({ appId: 'cursor', accountId: c2.id });
+    assert.equal(switched.activeAccountId, c2.id);
+    assert.equal(switched.switchedLocalFile, true);
+    await new Promise(resolve => worker.once('exit', resolve));
+    const checkDb = new DatabaseSync(dbPath);
+    const row = checkDb.prepare("SELECT value FROM ItemTable WHERE key = 'cursorAuth/cachedEmail'").get();
+    checkDb.close();
+    assert.equal(row?.value, 'c2@dingtu.test');
+  } finally {
+    try { rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
+  }
+});
+
+test('v1.60 §48 retires deleted web container aliases, purges containers, isolates getSlotCookieSeed, and keeps sticky exit bindings stable', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-v160-sticky-purge-'));
+  const homeDir = path.join(tmp, 'home');
+  const appDataDir = path.join(tmp, 'appdata');
+  mkdirSync(homeDir, { recursive: true });
+  mkdirSync(appDataDir, { recursive: true });
+
+  try {
+    const ss = fakeSafeStorage(true);
+    const scheduler = createExitPoolScheduler({ now: () => 1_700_000_000_000 });
+    const allocP1 = '11111111-1111-4111-8111-111111111111';
+    const allocP2 = '22222222-2222-4222-8222-222222222222';
+    const allocS1 = '33333333-3333-4333-8333-333333333333';
+    const purgeCalls = [];
+    let releaseAsyncPurge = null;
+    const mgr = createWorkbenchAccountManager({
+      platform: 'windows',
+      homeDir,
+      appDataDir,
+      filePath: path.join(tmp, 'vault.enc'),
+      safeStorage: ss,
+      exitPoolScheduler: scheduler,
+      onPurgeAccountContainer: async info => {
+        purgeCalls.push(info);
+        await new Promise(resolve => { releaseAsyncPurge = resolve; });
+      },
+      execWindowsCred: async () => ({ ok: true, found: false }),
+      fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ quotas: [] }) }),
+    });
+
+    // 1. Add claude main with cookies and claude-2 empty -> getSlotCookieSeed never borrows main's cookies
+    mgr.add({ appId: 'claude', alias: 'main', email: 'seeded@dingtu.test' });
+    mgr.upsertAuthorizedAccount({
+      appId: 'claude',
+      alias: 'main',
+      email: 'seeded@dingtu.test',
+      extraMeta: { cookieName: 'sessionKey', sessionCookie: 'sk-ant-main-secret', cookieHeader: 'sessionKey=sk-ant-main-secret' },
+    });
+    mgr.add({ appId: 'claude', alias: 'claude-2', email: 'empty@dingtu.test' });
+    const seedMain = mgr.getSlotCookieSeed({ appId: 'claude', alias: 'main' });
+    const seedSecond = mgr.getSlotCookieSeed({ appId: 'claude', alias: 'claude-2' });
+    assert.equal(seedMain?.cookieValue, 'sk-ant-main-secret');
+    assert.equal(seedSecond?.slotState, 'empty_registered');
+    assert.equal(seedSecond?.seed, null);
+
+    // 2. Removing 'claude-2' fires onPurgeAccountContainer + retires 'claude-2' across reload
+    mgr.remove({ appId: 'claude', accountId: 'claude-2' });
+    await Promise.resolve();
+    assert.equal(purgeCalls.length, 1);
+    assert.equal(purgeCalls[0].appId, 'claude');
+    assert.equal(purgeCalls[0].accountSlot, 'claude-2');
+    releaseAsyncPurge();
+    await mgr.flushPendingPurges();
+
+    // Removing 'main' retires 'main' so adding with alias='main' advances to 'claude-3' and nextSlotByApp skips retired slots
+    mgr.remove({ appId: 'claude', accountId: 'main' });
+    await Promise.resolve();
+    releaseAsyncPurge();
+    await mgr.flushPendingPurges();
+    const mgrReloaded = createWorkbenchAccountManager({
+      platform: 'windows',
+      homeDir,
+      appDataDir,
+      filePath: path.join(tmp, 'vault.enc'),
+      safeStorage: ss,
+      exitPoolScheduler: scheduler,
+      execWindowsCred: async () => ({ ok: true, found: false }),
+    });
+    assert.equal(mgrReloaded.list('claude').nextSlotByApp.claude, 'claude-3');
+    const reAdded = mgrReloaded.add({ appId: 'claude', alias: 'main', email: 'fresh@dingtu.test' });
+    assert.equal(reAdded.id, 'claude-3');
+    assert.equal(mgrReloaded.getSlotCookieSeed({ appId: 'claude', alias: 'main' })?.slotState, 'empty_registered');
+
+    // 3. Strong sticky exit bindings persist & never flip sibling accounts when modifying one account or setting auto
+    const a1 = mgrReloaded.add({ appId: 'antigravity', alias: 'ag1', email: 'ag1@dingtu.test' });
+    const a2 = mgrReloaded.add({ appId: 'antigravity', alias: 'ag2', email: 'ag2@dingtu.test' });
+    scheduler.updateExitPool([
+      { allocationId: allocP1, lineId: 'p1', outboundTag: 'exit-1', localPort: 17901, role: 'primary', isDefault: true, priority: 1, countryCode: 'US', regionLabel: 'US-West', timezone: 'America/Los_Angeles', locale: 'en-US', egressIpMasked: '203.0.113.*', health: 'healthy' },
+      { allocationId: allocP2, lineId: 'p2', outboundTag: 'exit-2', localPort: 17902, role: 'primary', isDefault: false, priority: 2, countryCode: 'JP', regionLabel: 'JP-Tokyo', timezone: 'Asia/Tokyo', locale: 'ja-JP', egressIpMasked: '198.51.100.*', health: 'healthy' },
+      { allocationId: allocS1, lineId: 's1', outboundTag: 'exit-3', localPort: 17903, role: 'standby', isDefault: false, priority: 3, countryCode: 'US', regionLabel: 'US-East', timezone: 'America/New_York', locale: 'en-US', egressIpMasked: '192.0.2.*', health: 'healthy' },
+    ], { bindingRevision: 'b-1', configRevision: 'cfg-1', stopped: false });
+    mgrReloaded.onExitPoolUpdated();
+
+    const listedBefore = mgrReloaded.list('antigravity').accounts;
+    const b1Before = listedBefore.find(x => x.id === a1.id).boundAllocationId;
+    const b2Before = listedBefore.find(x => x.id === a2.id).boundAllocationId;
+    assert.ok(b1Before && b2Before);
+    assert.notEqual(b1Before, b2Before);
+
+    // Pin a2 explicitly and then trigger 'auto-balance' (null) on a1 -> must persist chosen UUID onto a1 while preserving a2's binding
+    mgrReloaded.setExitBinding({ appId: 'antigravity', accountId: a2.id, allocationId: allocP1 });
+    const a1Auto = mgrReloaded.setExitBinding({ appId: 'antigravity', accountId: a1.id, allocationId: null });
+    assert.equal(a1Auto.account.boundAllocationId, allocP2);
+    assert.equal(a1Auto.accounts.find(x => x.id === a2.id).boundAllocationId, allocP1);
+  } finally {
+    try { rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
+  }
+});
+
+test('codex rotated RT after refreshQuota merges into auth.json (preserving oauth_provenance & syncing active disk) and old disk auth.json never downgrades vault', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-codex-rt-sync-'));
+  const homeDir = path.join(tmp, 'home');
+  const appDataDir = path.join(tmp, 'appdata');
+  mkdirSync(path.join(homeDir, '.codex'), { recursive: true });
+  mkdirSync(path.join(homeDir, '.codex-cli'), { recursive: true });
+  mkdirSync(appDataDir, { recursive: true });
+
+  const makeJwt = payload => `${Buffer.from('{"alg":"RS256","typ":"JWT"}').toString('base64url')}.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.sig`;
+  const fixedNow = Date.parse('2026-12-05T15:30:00Z');
+  const oldExp = Math.floor(Date.parse('2026-11-28T10:37:03Z') / 1000);
+  const newExp = Math.floor(Date.parse('2026-12-15T10:37:03Z') / 1000);
+  const newerDiskExp = Math.floor(Date.parse('2026-12-20T10:37:03Z') / 1000);
+
+  const codexOldId = makeJwt({ email: 'mimix@reelshortfilm.com', 'https://api.openai.com/auth': { chatgpt_account_id: 'acct-mimix' }, sub: 'sub-mimix' });
+  const codexOldAt = makeJwt({ exp: oldExp, iat: oldExp - 864000, sub: 'sub-mimix' });
+  const codexNewId = makeJwt({ email: 'mimix@reelshortfilm.com', 'https://api.openai.com/auth': { chatgpt_account_id: 'acct-mimix' }, sub: 'sub-mimix' });
+  const codexNewAt = makeJwt({ exp: newExp, iat: Math.floor(fixedNow / 1000), sub: 'sub-mimix' });
+  const codexDiskNewerAt = makeJwt({ exp: newerDiskExp, iat: Math.floor(fixedNow / 1000) + 60, sub: 'sub-mimix' });
+
+  const bOldId = makeJwt({ email: 'other@reelshortfilm.com', 'https://api.openai.com/auth': { chatgpt_account_id: 'acct-other' }, sub: 'sub-other' });
+  const bNewAt = makeJwt({ exp: newExp, iat: Math.floor(fixedNow / 1000), sub: 'sub-other' });
+
+  const staleAuthObj = {
+    auth_mode: 'chatgpt',
+    OPENAI_API_KEY: null,
+    oauth_provenance: 'chatgpt_desktop',
+    login_owner_id: 'owner-mimix-1',
+    tokens: { id_token: codexOldId, access_token: codexOldAt, refresh_token: 'rt_old_20261118', account_id: 'acct-mimix' },
+    last_refresh: '2026-11-18T10:37:04.000Z',
+  };
+  const authPath = path.join(homeDir, '.codex', 'auth.json');
+  const cliAuthPath = path.join(homeDir, '.codex-cli', 'auth.json');
+  writeFileSync(authPath, JSON.stringify(staleAuthObj, null, 2), 'utf8');
+  writeFileSync(cliAuthPath, JSON.stringify(staleAuthObj, null, 2), 'utf8');
+
+  try {
+    const ss = fakeSafeStorage(true);
+    const fetchMock = async url => {
+      if (String(url).includes('oauth/token')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            access_token: codexNewAt,
+            refresh_token: 'rt_new_rotated',
+            id_token: codexNewId,
+            expires_in: 864000,
+          }),
+          json: async () => ({
+            access_token: codexNewAt,
+            refresh_token: 'rt_new_rotated',
+            id_token: codexNewId,
+            expires_in: 864000,
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ plan_type: 'pro', rate_limit: { primary_window: { used_percent: 12, reset_after_seconds: 3600 } } }),
+      };
+    };
+    const mgr = createWorkbenchAccountManager({
+      platform: 'windows',
+      homeDir,
+      appDataDir,
+      filePath: path.join(tmp, 'vault.enc'),
+      safeStorage: ss,
+      now: () => fixedNow,
+      environmentModeProvider: () => 'own_network',
+      execWindowsCred: async () => ({ ok: true, found: false }),
+      fetchImpl: fetchMock,
+    });
+
+    const impA = await mgr.importLocal({ appId: 'codex', all: false });
+    assert.equal(impA.addedCount, 1);
+    const idA = impA.account.id;
+    mgr.importToken({ appId: 'codex', alias: 'other', email: 'other@reelshortfilm.com', token: bNewAt, refreshToken: 'rt_other_valid', idToken: bOldId });
+    await mgr.switchAccount({ appId: 'codex', accountId: idA });
+
+    // Refresh quota rotates rt_old_20261118 -> rt_new_rotated and heals active disk auth.json + .codex-cli/auth.json
+    await mgr.refreshQuota({ appId: 'codex', accountId: idA });
+    const syncedMainDisk = JSON.parse(readFileSync(authPath, 'utf8'));
+    const syncedCliDisk = JSON.parse(readFileSync(cliAuthPath, 'utf8'));
+    assert.equal(syncedMainDisk.tokens.refresh_token, 'rt_new_rotated');
+    assert.equal(syncedMainDisk.tokens.access_token, codexNewAt);
+    assert.equal(syncedMainDisk.oauth_provenance, 'chatgpt_desktop');
+    assert.equal(syncedCliDisk.tokens.refresh_token, 'rt_new_rotated');
+
+    // Simulate stale 2026-11-18 file still sitting on disk before switching to 'other', then back to 'idA':
+    // old disk must NOT overwrite vault's rt_new_rotated!
+    writeFileSync(authPath, JSON.stringify(staleAuthObj, null, 2), 'utf8');
+    await mgr.switchAccount({ appId: 'codex', accountId: 'other' });
+    await mgr.switchAccount({ appId: 'codex', accountId: idA });
+    const afterSwitchBack = JSON.parse(readFileSync(authPath, 'utf8'));
+    assert.equal(afterSwitchBack.tokens.refresh_token, 'rt_new_rotated');
+    assert.equal(afterSwitchBack.tokens.access_token, codexNewAt);
+    assert.equal(afterSwitchBack.oauth_provenance, 'chatgpt_desktop');
+
+    // Conversely, if Codex CLI independently rotates to a strictly newer RT on disk, switching away promotes it into vault
+    writeFileSync(authPath, JSON.stringify({
+      ...staleAuthObj,
+      tokens: { id_token: codexNewId, access_token: codexDiskNewerAt, refresh_token: 'rt_disk_promoted', account_id: 'acct-mimix' },
+      last_refresh: '2026-12-06T00:00:00.000Z',
+    }, null, 2), 'utf8');
+    await mgr.switchAccount({ appId: 'codex', accountId: 'other' });
+    await mgr.switchAccount({ appId: 'codex', accountId: idA });
+    const afterDiskPromote = JSON.parse(readFileSync(authPath, 'utf8'));
+    assert.equal(afterDiskPromote.tokens.refresh_token, 'rt_disk_promoted');
+    assert.equal(afterDiskPromote.tokens.access_token, codexDiskNewerAt);
+  } finally {
+    try { rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
+  }
+});
+
+test('claude-code and kiro rotated RT after refreshQuota merges into snapshots and writes fresh tokens on switchAccount', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-cc-kiro-rt-'));
+  const homeDir = path.join(tmp, 'home');
+  const appDataDir = path.join(tmp, 'appdata');
+  mkdirSync(path.join(homeDir, '.claude'), { recursive: true });
+  mkdirSync(path.join(homeDir, '.aws', 'sso', 'cache'), { recursive: true });
+  mkdirSync(appDataDir, { recursive: true });
+
+  const fixedNow = Date.parse('2026-12-05T15:30:00Z');
+  const oldMs = fixedNow - 3_600_000;
+  const ccCredPath = path.join(homeDir, '.claude', '.credentials.json');
+  const ccCfgPath = path.join(homeDir, '.claude.json');
+  const kiroPath = path.join(homeDir, '.aws', 'sso', 'cache', 'kiro-auth-token.json');
+
+  writeFileSync(ccCredPath, JSON.stringify({
+    claudeAiOauth: { accessToken: 'cc-at-old', refreshToken: 'cc-rt-old', expiresAt: oldMs, scopes: ['user:inference'] },
+  }, null, 2), 'utf8');
+  writeFileSync(ccCfgPath, JSON.stringify({ oauthAccount: { emailAddress: 'cc@dingtu.test' } }, null, 2), 'utf8');
+
+  writeFileSync(kiroPath, JSON.stringify({
+    accessToken: 'kiro-at-old',
+    refreshToken: 'kiro-rt-old',
+    expiresAt: new Date(oldMs).toISOString(),
+    email: 'kiro@dingtu.test',
+    profileArn: 'arn:aws:codewhisperer:us-east-1:123:profile/p1',
+    nativeCustomFlag: 'keep-me',
+  }, null, 2), 'utf8');
+
+  try {
+    const ss = fakeSafeStorage(true);
+    const mgr = createWorkbenchAccountManager({
+      platform: 'windows',
+      homeDir,
+      appDataDir,
+      filePath: path.join(tmp, 'vault.enc'),
+      safeStorage: ss,
+      now: () => fixedNow,
+      environmentModeProvider: () => 'own_network',
+      execWindowsCred: async () => ({ ok: true, found: false }),
+      fetchImpl: async url => {
+        const u = String(url);
+        if (u.includes('console.anthropic.com/v1/oauth/token')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ access_token: 'cc-at-new', refresh_token: 'cc-rt-new', expires_in: 3600 }),
+            json: async () => ({ access_token: 'cc-at-new', refresh_token: 'cc-rt-new', expires_in: 3600 }),
+          };
+        }
+        if (u.includes('api.anthropic.com/api/oauth/usage')) {
+          return { ok: true, status: 200, json: async () => ({ five_hour: { utilization: 10, resets_at: '2026-12-06T00:00:00Z' } }) };
+        }
+        if (u.includes('oidc.us-east-1.amazonaws.com/token') || u.includes('auth.desktop.kiro.dev/refreshToken')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ accessToken: 'kiro-at-new', refreshToken: 'kiro-rt-new', expiresIn: 3600 }),
+            json: async () => ({ accessToken: 'kiro-at-new', refreshToken: 'kiro-rt-new', expiresIn: 3600 }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ usageBreakdownList: [{ resourceType: 'CREDIT', usageLimitWithPrecision: 100, currentUsageWithPrecision: 20 }] }),
+        };
+      },
+    });
+
+    const impCc = await mgr.importLocal({ appId: 'claude-code', all: false });
+    const impKiro = await mgr.importLocal({ appId: 'kiro', all: false });
+    mgr.importToken({ appId: 'claude-code', alias: 'cc2', email: 'cc2@dingtu.test', token: 'cc2-at', refreshToken: 'cc2-rt' });
+    mgr.importToken({ appId: 'kiro', alias: 'kiro2', email: 'kiro2@dingtu.test', token: 'k2-at', refreshToken: 'k2-rt' });
+
+    await mgr.refreshQuota({ appId: 'claude-code', accountId: impCc.account.id });
+    await mgr.refreshQuota({ appId: 'kiro', accountId: impKiro.account.id });
+
+    await mgr.switchAccount({ appId: 'claude-code', accountId: 'cc2' });
+    await mgr.switchAccount({ appId: 'claude-code', accountId: impCc.account.id });
+    const writtenCc = JSON.parse(readFileSync(ccCredPath, 'utf8'));
+    assert.equal(writtenCc.claudeAiOauth.accessToken, 'cc-at-new');
+    assert.equal(writtenCc.claudeAiOauth.refreshToken, 'cc-rt-new');
+    assert.deepEqual(writtenCc.claudeAiOauth.scopes, ['user:inference']);
+
+    await mgr.switchAccount({ appId: 'kiro', accountId: 'kiro2' });
+    await mgr.switchAccount({ appId: 'kiro', accountId: impKiro.account.id });
+    const writtenKiro = JSON.parse(readFileSync(kiroPath, 'utf8'));
+    assert.equal(writtenKiro.accessToken, 'kiro-at-new');
+    assert.equal(writtenKiro.refreshToken, 'kiro-rt-new');
+    assert.equal(writtenKiro.nativeCustomFlag, 'keep-me');
+  } finally {
+    try { rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
   }
 });

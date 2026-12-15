@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createAgentInstanceHost, resolveDefaultElectronUserDataDirs, seedSecondaryIdeStateDb } from './agent-instance-host.mjs';
+import { createExitPoolScheduler } from './exit-pool-scheduler.mjs';
 
 function child() { const listeners = {}; return { pid: 77, once(event, fn) { listeners[event] = fn; }, emit(event, ...args) { listeners[event]?.(...args); } }; }
 
@@ -324,4 +325,146 @@ test('agent-instance-host resolves default Electron & MSIX userDataDirs and laun
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('v1.56 §45.4 agent-instance-host injects per-account synchronous exitRouteResolver proxy & geo into launched env', () => {
+  const launched = [];
+  const resolveCalls = [];
+  const host = createAgentInstanceHost({
+    platform: 'linux',
+    scopeProvider: () => 'scope-v156',
+    isAuthenticated: () => true,
+    isProxyReady: () => true,
+    environmentModeProvider: () => 'safe_tunnel',
+    exitRouteResolver: ({ appId, accountId }) => {
+      resolveCalls.push({ appId, accountId });
+      return {
+        mode: 'multi_exit',
+        proxyUrl: 'http://127.0.0.1:17902',
+        exitGeo: { countryCode: 'JP', timezone: 'Asia/Tokyo', locale: 'ja-JP' },
+      };
+    },
+    launcher: {
+      plan: app => ({ appId: app.id, adapter: app.template.adapter, activation: 'immediate', command: app.template.launch.argv[0] }),
+      launch: () => child(),
+      launchWithSafeContext: (app, aug) => {
+        launched.push({ app, aug });
+        return child();
+      },
+    },
+  });
+
+  host.create({ alias: 'cx-jp', appId: 'codex-cli' });
+  host.start('cx-jp');
+  assert.equal(resolveCalls.length, 1);
+  assert.equal(launched.length, 1);
+  assert.equal(launched[0].aug.envPatch.HTTP_PROXY, 'http://127.0.0.1:17902');
+  assert.equal(launched[0].aug.envPatch.HTTPS_PROXY, 'http://127.0.0.1:17902');
+  assert.equal(launched[0].aug.envPatch.ALL_PROXY, 'socks5h://127.0.0.1:17902');
+  assert.equal(launched[0].aug.envPatch.TZ, undefined);
+  assert.equal(launched[0].aug.envPatch.LANG, undefined);
+
+  // v1.57 P0-3 & P2-3: launchOptions.accountId and proxyLabel forward cleanly into resolver & augmentation
+  const routeCalls = [];
+  const hostWithLabel = createAgentInstanceHost({
+    platform: 'linux',
+    scopeProvider: () => 'scope-v157',
+    isAuthenticated: () => true,
+    isProxyReady: () => true,
+    environmentModeProvider: () => 'safe_tunnel',
+    exitRouteResolver: opts => {
+      routeCalls.push(opts);
+      return {
+        mode: 'multi_exit',
+        proxyUrl: 'http://127.0.0.1:17902',
+        proxyLabel: 'JP-Tokyo',
+        exitGeo: { countryCode: 'JP', timezone: 'Asia/Tokyo', locale: 'ja-JP' },
+      };
+    },
+    launcher: {
+      plan: app => ({ appId: app.id, adapter: app.template.adapter, activation: 'immediate', command: app.template.launch.argv[0] }),
+      launch: () => child(),
+      launchWithSafeContext: (app, aug) => {
+        launched.push({ app, aug });
+        return child();
+      },
+    },
+  });
+  hostWithLabel.create({ alias: 'codex-cli-main', appId: 'codex-cli' });
+  hostWithLabel.start('codex-cli-main', { accountId: 'team-jp' });
+  assert.equal(routeCalls[0].accountId, 'team-jp');
+  assert.equal(launched.at(-1).aug.proxyLabel, 'JP-Tokyo');
+});
+
+test('agent-instance-host integrates with real exit-pool-scheduler in multi-exit mode and starts codex-cli + codex-desktop without SAFE_ENV_GEO_INVALID', () => {
+  const scheduler = createExitPoolScheduler();
+  scheduler.updateExitPool([
+      {
+        allocationId: '11111111-1111-4111-8111-111111111101',
+        lineId: 'line-us-1',
+        outboundTag: 'noya-exit-1',
+        localPort: 17901,
+        role: 'primary',
+        isDefault: true,
+        priority: 1,
+        countryCode: 'US',
+        regionLabel: 'Los Angeles',
+        timezone: 'America/Los_Angeles',
+        locale: 'en-US',
+        egressIpMasked: '203.0.113.*',
+        egressRelayRegion: 'us-lax-relay',
+        health: 'healthy',
+      },
+      {
+        allocationId: '22222222-2222-4222-8222-222222222201',
+        lineId: 'line-jp-2',
+        outboundTag: 'noya-exit-2',
+        localPort: 17902,
+        role: 'primary',
+        isDefault: false,
+        priority: 2,
+        countryCode: 'JP',
+        regionLabel: 'Tokyo',
+        timezone: 'Asia/Tokyo',
+        locale: 'ja-JP',
+        egressIpMasked: '198.51.100.*',
+        egressRelayRegion: 'jp-tyo-relay',
+        health: 'healthy',
+      },
+    ], {
+    bindingRevision: 1,
+    configRevision: 'cfg-1',
+    stopped: false,
+  });
+
+  const launches = [];
+  const host = createAgentInstanceHost({
+    platform: 'windows',
+    scopeProvider: () => 'scope-multi-codex',
+    isAuthenticated: () => true,
+    isProxyReady: () => true,
+    environmentModeProvider: () => 'safe_tunnel',
+    exitRouteResolver: ({ appId, accountId }) => scheduler.resolveAccountExitRoute({
+      provider: appId,
+      account: { id: accountId || 'acct-1', boundAllocationId: '11111111-1111-4111-8111-111111111101' },
+    }),
+    launcher: {
+      plan: app => ({ appId: app.id, adapter: app.template.adapter, activation: 'immediate', command: app.template.launch.argv[0] }),
+      launch: () => child(),
+      launchWithSafeContext: (app, aug) => {
+        launches.push({ appId: app.id, aug });
+        return child();
+      },
+    },
+  });
+
+  host.create({ alias: 'cx-cli-1', appId: 'codex-cli' });
+  host.create({ alias: 'cx-desk-1', appId: 'codex-desktop' });
+  assert.doesNotThrow(() => host.start('cx-cli-1', { accountId: 'acct-1' }));
+  assert.doesNotThrow(() => host.start('cx-desk-1', { accountId: 'acct-1' }));
+  assert.equal(launches.length, 2);
+  assert.equal(launches[0].aug.envPatch.TZ, undefined);
+  assert.equal(launches[0].aug.envPatch.HTTP_PROXY, 'http://127.0.0.1:17901');
+  assert.equal(launches[1].aug.envPatch.TZ, undefined);
+  assert.equal(launches[1].aug.extraArgs.includes('--proxy-server=http://127.0.0.1:17901'), true);
 });

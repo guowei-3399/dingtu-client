@@ -30,6 +30,7 @@ export const CLIENT_PATHS = Object.freeze({
   tunnelConfig: '/api/v1/client/tunnel/config',
   tunnelAuthorization: '/api/v1/client/tunnel/authorizations',
   tunnelHeartbeat: '/api/v1/client/tunnel/heartbeat',
+  tunnelFailover: '/api/v1/client/tunnel/failover',
   tunnelStatus: '/api/v1/client/tunnel/status',
   telemetrySync: '/api/v1/client/telemetry/sync',
   tickets: '/api/v1/client/tickets',
@@ -103,6 +104,7 @@ const id = (value, label) => { if (typeof value !== 'string' || !ID.test(value))
 const platforms = new Set(['windows', 'macos', 'linux', 'ios', 'android']);
 const heartbeatStates = new Set(['unknown', 'stopped', 'starting', 'running', 'degraded', 'failed', 'error']);
 const tunnelAuthModes = new Set(['safe_tunnel']);
+const tunnelCapabilities = new Set(['multi_exit_v1']);
 const heartbeatEnvironmentModes = new Set(['safe_tunnel', 'own_network']);
 const heartbeatError = value => value === null || (typeof value === 'string' && /^[A-Z0-9_]{1,64}$/.test(value));
 const validConfigRevision = value => value === null || (Number.isSafeInteger(value) && value >= 0)
@@ -302,7 +304,15 @@ export function createControlClient({ baseUrl, fetch: fetchImpl = directFetch, t
   if (typeof now !== 'function') fail('CONFIGURATION_INVALID', '系统时钟读取能力无效。');
   if (onClockSkew !== undefined && typeof onClockSkew !== 'function') fail('CONFIGURATION_INVALID', '时钟偏移审计回调无效。');
 
-  async function request(path, { method = 'GET', body, authenticated = true, expectedStatus, timeoutMs: requestTimeoutMs } = {}) {
+  let lastExitPoolDigest = null;
+  const parseExitPoolDigest = headers => {
+    const raw = headers?.get?.('X-Noya-Exit-Pool-Digest') ?? headers?.get?.('x-noya-exit-pool-digest');
+    if (typeof raw !== 'string') return null;
+    const clean = raw.trim().toLowerCase();
+    return /^[a-f0-9]{64}$/.test(clean) ? clean : null;
+  };
+
+  async function request(path, { method = 'GET', body, authenticated = true, expectedStatus, timeoutMs: requestTimeoutMs, returnMeta = false } = {}) {
     if (!allowedPath(path)) fail('PATH_NOT_ALLOWED', '客户端路径不在合同内。');
     const effectiveTimeoutMs = requestTimeoutMs === undefined ? timeoutMs : requestTimeoutMs;
     if (!Number.isSafeInteger(effectiveTimeoutMs) || effectiveTimeoutMs < 1 || effectiveTimeoutMs > 60000) fail('VALIDATION_ERROR', '控制面请求超时无效。');
@@ -333,13 +343,24 @@ export function createControlClient({ baseUrl, fetch: fetchImpl = directFetch, t
       const dateHeader = response.headers?.get?.('Date') ?? response.headers?.get?.('date');
       observeServerDateHeader(dateHeader, { t0, t1, onClockSkew });
       const requestId = response.headers?.get?.('X-Request-Id');
-      try { onResponse?.({ path, method, status: response.status, requestId: safeRequestId(requestId) ? requestId : null }); } catch {}
+      const exitPoolDigest = parseExitPoolDigest(response.headers);
+      if (exitPoolDigest) lastExitPoolDigest = exitPoolDigest;
+      try {
+        onResponse?.({
+          path,
+          method,
+          status: response.status,
+          requestId: safeRequestId(requestId) ? requestId : null,
+          ...(exitPoolDigest ? { exitPoolDigest } : {}),
+        });
+      } catch {}
       if (response.redirected || response.status >= 300 && response.status < 400) fail('INVALID_RESPONSE', '控制面重定向已被拒绝。');
       let payload = null;
       try { payload = response.status === 204 ? null : await response.json(); } catch { fail('INVALID_RESPONSE', '服务返回格式无效。', { status: response.status }); }
       if (!response.ok) { const problem = readProblem(payload, response.status, response.headers?.get?.('X-Request-Id')); fail(problem.code, problem.message, { status: response.status, requestId: problem.requestId, details: problem.details }); }
       if (expectedStatus !== undefined && response.status !== expectedStatus) fail('INVALID_RESPONSE', '服务响应状态无效。', { status: response.status });
-      return payload === null ? null : safeResponse(payload, response.status);
+      const projected = payload === null ? null : safeResponse(payload, response.status);
+      return returnMeta ? { data: projected, exitPoolDigest } : projected;
     };
     try { return await Promise.race([operation(), deadline]); }
     finally { clearTimeout(timer); controller.abort(); }
@@ -401,12 +422,22 @@ export function createControlClient({ baseUrl, fetch: fetchImpl = directFetch, t
     async createTunnelAuthorization(options) {
       let body = {};
       if (options !== undefined) {
-        if (!object(options) || Object.keys(options).some(key => key !== 'environmentMode')) {
+        if (!object(options) || Object.keys(options).some(key => !['environmentMode', 'capabilities'].includes(key))) {
           fail('VALIDATION_ERROR', '连接授权参数无效。');
         }
         if (options.environmentMode !== undefined) {
           if (typeof options.environmentMode !== 'string' || !tunnelAuthModes.has(options.environmentMode)) {
             fail('VALIDATION_ERROR', '连接环境模式无效。');
+          }
+        }
+        if (options.capabilities !== undefined) {
+          if (!Array.isArray(options.capabilities) || options.capabilities.length > 8
+              || options.capabilities.some(cap => typeof cap !== 'string' || !tunnelCapabilities.has(cap))) {
+            fail('VALIDATION_ERROR', '连接能力声明无效。');
+          }
+          const uniq = [...new Set(options.capabilities)];
+          if (uniq.length > 0) {
+            body.capabilities = uniq;
           }
         }
       }
@@ -423,6 +454,7 @@ export function createControlClient({ baseUrl, fetch: fetchImpl = directFetch, t
       return result;
     },
     async getTunnelConfig() { return request(CLIENT_PATHS.tunnelConfig); },
+    getLastExitPoolDigest() { return lastExitPoolDigest; },
     async heartbeat({ deviceId, clientVersion, configRevision = null, localProxyState = 'unknown', errorCode = null, environmentMode, timeoutMs: requestTimeoutMs } = {}) {
       id(deviceId, '设备编号');
       if (typeof clientVersion !== 'string' || !/^[0-9A-Za-z.+_-]{1,64}$/.test(clientVersion)) fail('VALIDATION_ERROR', '客户端版本无效。');
@@ -433,12 +465,40 @@ export function createControlClient({ baseUrl, fetch: fetchImpl = directFetch, t
           fail('VALIDATION_ERROR', '连接环境模式无效。');
         }
       }
-      return request(CLIENT_PATHS.tunnelHeartbeat, { method: 'POST', timeoutMs: requestTimeoutMs, body: {
+      const res = await request(CLIENT_PATHS.tunnelHeartbeat, { method: 'POST', timeoutMs: requestTimeoutMs, returnMeta: true, body: {
         deviceId, clientVersion: clientVersion.trim(), configRevision,
         localProxy: { host: LOCAL_PROXY.host, port: LOCAL_PROXY.port, state: localProxyState },
         errorCode: errorCode ?? null,
         ...(typeof environmentMode === 'string' ? { environmentMode } : {}),
       } });
+      if (res && typeof res === 'object' && 'data' in res) {
+        if (res.exitPoolDigest) {
+          return res.data && typeof res.data === 'object'
+            ? { ...res.data, exitPoolDigest: res.exitPoolDigest }
+            : { exitPoolDigest: res.exitPoolDigest };
+        }
+        return res.data;
+      }
+      return res;
+    },
+    async requestTunnelFailover({ deviceId, failedAllocationId = null, reason } = {}) {
+      id(deviceId, '设备编号');
+      if (failedAllocationId !== null && failedAllocationId !== undefined) {
+        if (typeof failedAllocationId !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(failedAllocationId)) {
+          fail('VALIDATION_ERROR', '故障出口标识无效。');
+        }
+      }
+      if (typeof reason !== 'string' || !['all_exits_unavailable', 'exit_probe_failed', 'primary_unavailable'].includes(reason)) {
+        fail('VALIDATION_ERROR', '应急切换原因无效。');
+      }
+      return request(CLIENT_PATHS.tunnelFailover, {
+        method: 'POST',
+        body: {
+          deviceId,
+          failedAllocationId: failedAllocationId ? failedAllocationId.toLowerCase() : null,
+          reason,
+        },
+      });
     },
     async getTunnelStatus() { return request(CLIENT_PATHS.tunnelStatus); },
     async syncTelemetry({ reportedAt, usageBuckets = [], events = [], latencySamples } = {}) {

@@ -167,7 +167,7 @@ export const WEB_LOGIN_TARGETS = Object.freeze({
   }),
   claude: Object.freeze({
     url: 'https://claude.ai/login',
-    origins: ['https://claude.ai', 'https://claude.com'],
+    origins: ['https://claude.ai', 'https://claude.com', 'https://anthropic.com'],
     cookieNames: ['sessionKey'],
     labelPrefix: 'Claude Web',
   }),
@@ -1398,12 +1398,30 @@ function openProxyTunnelSocket({
 
   const onRawSocketErr = err => finish(err);
   const onTlsHandshakeErr = err => finish(err);
+  let rawPostErrAttached = false;
+  let tlsPostErrAttached = false;
+  const onPostHandshakeSocketErr = () => {
+    // Absorb delayed ECONNRESET/EPIPE on idle pooled or torn-down tunnel sockets instead of crashing main process.
+    try { if (tlsSocket && !tlsSocket.destroyed) tlsSocket.destroy(); } catch {}
+    try { if (rawSocket && !rawSocket.destroyed) rawSocket.destroy(); } catch {}
+  };
 
-  const clearHandshakeListeners = () => {
+  const attachSafeSocketError = (sock, alreadyAttached) => {
+    if (!sock || alreadyAttached) return true;
+    const existing = typeof sock.listeners === 'function' ? sock.listeners('error') : [];
+    if (!existing.includes(onPostHandshakeSocketErr)) {
+      try { sock.on('error', onPostHandshakeSocketErr); } catch {}
+    }
+    return true;
+  };
+
+  const transitionToPostHandshakeListeners = () => {
     if (rawSocket) {
+      rawPostErrAttached = attachSafeSocketError(rawSocket, rawPostErrAttached);
       try { rawSocket.removeListener('error', onRawSocketErr); } catch {}
     }
     if (tlsSocket) {
+      tlsPostErrAttached = attachSafeSocketError(tlsSocket, tlsPostErrAttached);
       try { tlsSocket.removeListener('error', onTlsHandshakeErr); } catch {}
     }
   };
@@ -1416,7 +1434,7 @@ function openProxyTunnelSocket({
       handshakeTimer = null;
     }
     pendingConnects?.delete(connectReq);
-    clearHandshakeListeners();
+    transitionToPostHandshakeListeners();
     if (err) {
       try { tlsSocket?.destroy(); } catch {}
       try { rawSocket?.destroy(); } catch {}
@@ -1432,7 +1450,13 @@ function openProxyTunnelSocket({
   }, Math.max(200, Number(connectTimeoutMs) || 9_000));
 
   connectReq.once('connect', (res, socket) => {
+    if (done) {
+      try { socket.on('error', onPostHandshakeSocketErr); } catch {}
+      try { socket.destroy(); } catch {}
+      return;
+    }
     rawSocket = socket;
+    socket.on('error', onRawSocketErr);
     // Clear any inherited socket timeout so reused keep-alive sockets are never killed mid-request.
     if (typeof socket.setTimeout === 'function') socket.setTimeout(0);
     if (res.statusCode !== 200) {
@@ -1443,7 +1467,6 @@ function openProxyTunnelSocket({
       finish(null, socket);
       return;
     }
-    socket.once('error', onRawSocketErr);
     try {
       tlsSocket = tlsConnectImpl({
         socket,
@@ -1454,12 +1477,12 @@ function openProxyTunnelSocket({
       finish(err);
       return;
     }
-    tlsSocket.once('error', onTlsHandshakeErr);
+    tlsSocket.on('error', onTlsHandshakeErr);
     tlsSocket.once('secureConnect', () => {
       finish(null, tlsSocket);
     });
   });
-  connectReq.once('error', err => finish(err));
+  connectReq.on('error', err => finish(err));
   connectReq.end();
   return connectReq;
 }
@@ -3606,6 +3629,8 @@ export function createOAuthAccountFlowManager({
   proxyUrlProvider = () => null,
   environmentModeProvider = () => 'safe_tunnel',
   exitGeoProvider = () => null,
+  exitRouteResolver = null,
+  recordExitTransport = null,
   resolveOAuthProfile = null,
   verifyProfileRootDir = null,
   onAccountAuthorized = async () => null,
@@ -3649,6 +3674,8 @@ export function createOAuthAccountFlowManager({
         title,
         allowedLoopbackOrigins,
         allowSystemFallback: false,
+        ...(flow.proxyUrl ? { proxyUrl: flow.proxyUrl } : {}),
+        ...(flow.exitGeo ? { exitGeo: flow.exitGeo } : {}),
         ...(flow.verifyProfileDir ? { persistentUserDataDir: flow.verifyProfileDir } : {}),
         onClosed: () => {
           if (flow.status === 'pending' && !flow.completing) {
@@ -3671,21 +3698,31 @@ export function createOAuthAccountFlowManager({
     await openExternal(url);
   }
 
-  function effectiveProxyUrl() {
-    return isTunnelEnvironmentMode(environmentModeProvider()) ? proxyUrlProvider() : null;
+  function effectiveProxyUrl(flow = null) {
+    return isTunnelEnvironmentMode(environmentModeProvider())
+      ? (flow?.proxyUrl ?? proxyUrlProvider())
+      : null;
   }
 
   function effectiveAllowDirect() {
     return !isTunnelEnvironmentMode(environmentModeProvider());
   }
 
-  function effectiveExitGeo() {
+  function effectiveExitGeo(flow = null) {
     if (effectiveAllowDirect()) return null;
+    if (flow?.exitGeo) return flow.exitGeo;
     try {
       return exitGeoProvider?.() || null;
     } catch {
       return null;
     }
+  }
+
+  function reportFlowTransport(flow, { ok = true, error = null } = {}) {
+    if (typeof recordExitTransport !== 'function' || !flow?.activeAllocationId || effectiveAllowDirect()) return;
+    try {
+      recordExitTransport(flow.activeAllocationId, { ok, error });
+    } catch {}
   }
 
   function sanitizeFlow(flow) {
@@ -3733,9 +3770,9 @@ export function createOAuthAccountFlowManager({
     if (flow.status !== 'pending' || flow.completing) return;
     flow.completing = true;
     try {
-      const proxyUrl = effectiveProxyUrl();
+      const proxyUrl = effectiveProxyUrl(flow);
       const allowDirect = effectiveAllowDirect();
-      const exitGeo = effectiveExitGeo();
+      const exitGeo = effectiveExitGeo(flow);
       const isGeminiCli = flow.appId === 'gemini-cli';
       const tokens = isGeminiCli
         ? await exchangeGeminiCliCode({
@@ -3804,11 +3841,13 @@ export function createOAuthAccountFlowManager({
           lastError: `${isGeminiCli ? 'Gemini CLI' : 'Antigravity'} 账号需要完成验证（Verify）后才能继续使用，请在定途隔离浏览器中完成核验`,
         } : {}),
         ...(flow.verifyProfileKey ? { verifyProfileKey: flow.verifyProfileKey } : {}),
+        ...(flow.boundAllocationId ? { boundAllocationId: flow.boundAllocationId } : {}),
         source: 'oauth',
         extraMeta: isGeminiCli
           ? { clientId: GEMINI_CLI_OAUTH_CLIENT_ID, clientSecret: GEMINI_CLI_OAUTH_CLIENT_SECRET }
           : undefined,
       });
+      reportFlowTransport(flow, { ok: true });
       flow.profileBound = true;
       if (flow.verifyProfileDir) {
         writeProfileGoogleWebSessionState(flow.verifyProfileDir);
@@ -3817,6 +3856,7 @@ export function createOAuthAccountFlowManager({
       flow.account = account;
       flow.error = null;
     } catch (err) {
+      reportFlowTransport(flow, { ok: false, error: err });
       flow.status = 'failed';
       flow.error = err?.message || 'Google OAuth 授权完成失败。';
     } finally {
@@ -3829,9 +3869,9 @@ export function createOAuthAccountFlowManager({
     if (flow.status !== 'pending' || flow.completing) return;
     flow.completing = true;
     try {
-      const proxyUrl = effectiveProxyUrl();
+      const proxyUrl = effectiveProxyUrl(flow);
       const allowDirect = effectiveAllowDirect();
-      const exitGeo = effectiveExitGeo();
+      const exitGeo = effectiveExitGeo(flow);
       const tokens = await exchangeCodexCode({
         code,
         redirectUri: flow.redirectUri,
@@ -3858,13 +3898,16 @@ export function createOAuthAccountFlowManager({
         idToken: tokens.idToken,
         tokenExpiry: tokens.expiry,
         quotaState: 'local_detected',
+        ...(flow.boundAllocationId ? { boundAllocationId: flow.boundAllocationId } : {}),
         source: 'oauth',
         extraMeta: accountId ? { accountId } : {},
       });
+      reportFlowTransport(flow, { ok: true });
       flow.status = 'completed';
       flow.account = account;
       flow.error = null;
     } catch (err) {
+      reportFlowTransport(flow, { ok: false, error: err });
       flow.status = 'failed';
       flow.error = err?.message || 'Codex OpenAI OAuth 授权失败。';
     } finally {
@@ -3873,9 +3916,18 @@ export function createOAuthAccountFlowManager({
     }
   }
 
-  async function start({ appId, alias = 'main' }) {
+  async function start({ appId, alias = 'main', accountId = null, allocationId = null }) {
     const flowId = crypto.randomBytes(12).toString('hex');
     const expiresAt = new Date(Date.now() + 5 * 60_000).toISOString();
+    const resolvedRoute = typeof exitRouteResolver === 'function'
+      ? await Promise.resolve(exitRouteResolver({ appId, alias, accountId, allocationId }))
+      : null;
+    const flowExitProps = {
+      proxyUrl: resolvedRoute?.proxyUrl ?? null,
+      exitGeo: resolvedRoute?.exitGeo ?? null,
+      boundAllocationId: resolvedRoute?.boundAllocationId ?? null,
+      activeAllocationId: resolvedRoute?.activeAllocationId ?? null,
+    };
 
     if (appId === 'antigravity' || appId === 'gemini-cli') {
       const stateToken = crypto.randomBytes(16).toString('hex');
@@ -3904,6 +3956,7 @@ export function createOAuthAccountFlowManager({
         ? resolvedProfile.dir.trim()
         : null;
       const flow = {
+        ...flowExitProps,
         flowId,
         appId,
         alias,
@@ -4008,6 +4061,7 @@ export function createOAuthAccountFlowManager({
       const codeVerifier = crypto.randomBytes(32).toString('base64url');
       const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
       const flow = {
+        ...flowExitProps,
         flowId,
         appId,
         alias,
@@ -4110,9 +4164,10 @@ export function createOAuthAccountFlowManager({
     }
 
     if (appId === 'copilot') {
-      const proxyUrl = effectiveProxyUrl();
+      const flowStub = flowExitProps;
+      const proxyUrl = effectiveProxyUrl(flowStub);
       const allowDirect = effectiveAllowDirect();
-      const exitGeo = effectiveExitGeo();
+      const exitGeo = effectiveExitGeo(flowStub);
       const form = new URLSearchParams({
         client_id: COPILOT_VSCODE_CLIENT_ID,
         scope: 'read:user',
@@ -4132,12 +4187,14 @@ export function createOAuthAccountFlowManager({
         fetchImpl,
       });
       if (!devRes.ok || !devRes.data?.device_code || !devRes.data?.user_code) {
+        if (!devRes.ok) reportFlowTransport(flowStub, { ok: false, error: Object.assign(new Error('github device_code failed'), { status: devRes.status || 0, isProxyTransport: !devRes.status }) });
         throw fail('OAUTH_TOKEN_EXCHANGE_FAILED', '无法向 GitHub 申请设备授权码，请检查网络环境。');
       }
 
       const intervalMs = Math.max(5000, (Number(devRes.data.interval) || 5) * 1000);
       const expiresSec = Number(devRes.data.expires_in) || 600;
       const flow = {
+        ...flowExitProps,
         flowId,
         appId,
         alias,
@@ -4173,17 +4230,17 @@ export function createOAuthAccountFlowManager({
               'User-Agent': GITHUB_COPILOT_USER_AGENT,
             },
             body: tokForm.toString(),
-            proxyUrl: effectiveProxyUrl(),
+            proxyUrl: effectiveProxyUrl(flow),
             allowDirect: effectiveAllowDirect(),
-            exitGeo: effectiveExitGeo(),
+            exitGeo: effectiveExitGeo(flow),
             fetchImpl,
           });
           if (flow.status !== 'pending') return;
           if (tokRes.data?.access_token) {
             const accessToken = tokRes.data.access_token;
-            const curProxy = effectiveProxyUrl();
+            const curProxy = effectiveProxyUrl(flow);
             const curAllowDirect = effectiveAllowDirect();
-            const curExitGeo = effectiveExitGeo();
+            const curExitGeo = effectiveExitGeo(flow);
             const userRes = await httpRequestWithProxy({
               url: GITHUB_USER_URL,
               method: 'GET',
@@ -4209,8 +4266,10 @@ export function createOAuthAccountFlowManager({
               oauthToken: accessToken,
               quotas: quotaMeta?.quotas || [],
               quotaState: quotaMeta?.quotas?.length ? 'synced' : 'local_detected',
+              ...(flow.boundAllocationId ? { boundAllocationId: flow.boundAllocationId } : {}),
               source: 'oauth',
             });
+            reportFlowTransport(flow, { ok: true });
             flow.status = 'completed';
             flow.account = account;
             closeFlowHandles(flow);
@@ -4251,9 +4310,10 @@ export function createOAuthAccountFlowManager({
     }
 
     if (appId === 'kiro') {
-      const proxyUrl = effectiveProxyUrl();
+      const flowStub = flowExitProps;
+      const proxyUrl = effectiveProxyUrl(flowStub);
       const allowDirect = effectiveAllowDirect();
-      const exitGeo = effectiveExitGeo();
+      const exitGeo = effectiveExitGeo(flowStub);
       const oidcBase = `https://oidc.${KIRO_DEFAULT_REGION}.amazonaws.com`;
       const regRes = await httpRequestWithProxy({
         url: `${oidcBase}/client/register`,
@@ -4297,6 +4357,7 @@ export function createOAuthAccountFlowManager({
       const expiresSec = Number(devRes.data.expiresIn) || 600;
       const verifyUrl = devRes.data.verificationUriComplete || devRes.data.verificationUri || KIRO_START_URL;
       const flow = {
+        ...flowExitProps,
         flowId,
         appId: 'kiro',
         alias,
@@ -4330,9 +4391,9 @@ export function createOAuthAccountFlowManager({
               deviceCode: flow.deviceCode,
               grantType: 'urn:ietf:params:oauth:grant-type:device_code',
             },
-            proxyUrl: effectiveProxyUrl(),
+            proxyUrl: effectiveProxyUrl(flow),
             allowDirect: effectiveAllowDirect(),
-            exitGeo: effectiveExitGeo(),
+            exitGeo: effectiveExitGeo(flow),
             fetchImpl,
           });
           if (flow.status !== 'pending') return;
@@ -4349,6 +4410,7 @@ export function createOAuthAccountFlowManager({
               refreshToken: tokRes.data.refreshToken || null,
               tokenExpiry: expiryIso,
               quotaState: 'local_detected',
+              ...(flow.boundAllocationId ? { boundAllocationId: flow.boundAllocationId } : {}),
               source: 'oauth',
               extraMeta: {
                 authMethod: 'IdC',
@@ -4400,6 +4462,7 @@ export function createOAuthAccountFlowManager({
     const webSpec = WEB_LOGIN_TARGETS[appId];
     if (webSpec && typeof openWebLoginWindow === 'function') {
       const flow = {
+        ...flowExitProps,
         flowId,
         appId,
         alias,
@@ -4435,6 +4498,8 @@ export function createOAuthAccountFlowManager({
           url: webSpec.url,
           origins: webSpec.origins,
           cookieNames: webSpec.cookieNames,
+          ...(flow.proxyUrl ? { proxyUrl: flow.proxyUrl } : {}),
+          ...(flow.exitGeo ? { exitGeo: flow.exitGeo } : {}),
           onCaptured: async captured => {
             if (flow.status !== 'pending') return;
             try {
@@ -4467,6 +4532,7 @@ export function createOAuthAccountFlowManager({
                   : (captured?.accessToken || null),
                 refreshToken: captured?.refreshToken || null,
                 quotaState: (captured?.usageData && (!museParsed || museParsed.quotas.length)) ? 'synced' : (appId === 'metamuse' ? 'container_ready' : 'local_detected'),
+                ...(flow.boundAllocationId ? { boundAllocationId: flow.boundAllocationId } : {}),
                 source: 'oauth',
                 extraMeta: {
                   sessionCookie: cookieValue || null,

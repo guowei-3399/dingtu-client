@@ -6,6 +6,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { isTunnelEnvironmentMode } from './environment-mode.mjs';
 import { isAllowedAuthNavigation } from './oauth-browser-window.mjs';
+import { LOCAL_PROXY, isAllowedDingtuProxyUrl } from './runtime-contract.mjs';
 import { isDingtuProxyEnvValue } from './safe-environment.mjs';
 
 const execFileAsync = promisify(defaultExecFile);
@@ -13,8 +14,16 @@ const fail = (code, message) => Object.assign(new Error(message), { code });
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 export const MANAGED_SESSION_META_FILE = '.dingtu-browser-session.json';
-const ALLOWED_PROXY_SERVER = 'http://127.0.0.1:17899';
+const ALLOWED_PROXY_SERVER = LOCAL_PROXY.http;
 const CHROMIUM_PROCESS_NAME_PATTERN = /(chrome|msedge|chromium|brave)/i;
+
+function resolveAllowedProxyServer(proxyUrl = null) {
+  if (!proxyUrl || (typeof proxyUrl === 'string' && !proxyUrl.trim())) return ALLOWED_PROXY_SERVER;
+  if (!isAllowedDingtuProxyUrl(proxyUrl)) {
+    throw fail('LOCAL_PROXY_NOT_READY', '代理地址不在允许的定途本机监听端口范围内，已拒绝启动浏览器。');
+  }
+  return new URL(proxyUrl.trim()).origin;
+}
 
 export const STRIP_PROXY_ENV_KEYS = Object.freeze([
   'HTTP_PROXY',
@@ -184,6 +193,7 @@ export function buildExternalOAuthLaunchSpec({
   userDataDir,
   environmentMode = 'safe_tunnel',
   proxyReady = false,
+  proxyUrl = null,
   baseEnv = process.env,
 } = {}) {
   if (!isAllowedAuthNavigation(url, [])) {
@@ -198,6 +208,7 @@ export function buildExternalOAuthLaunchSpec({
     throw fail('LOCAL_PROXY_NOT_READY', '本机 17899 安全代理尚未就绪，请先开启定途连接后再打开隔离授权浏览器。');
   }
   const proxied = requiresTunnel && proxyReady === true;
+  const effectiveProxyServer = proxied ? resolveAllowedProxyServer(proxyUrl) : null;
 
   const args = [
     `--user-data-dir=${userDataDir}`,
@@ -211,7 +222,7 @@ export function buildExternalOAuthLaunchSpec({
 
   if (proxied) {
     args.push(
-      '--proxy-server=http://127.0.0.1:17899',
+      `--proxy-server=${effectiveProxyServer}`,
       '--proxy-bypass-list=127.0.0.1;localhost;[::1]',
       '--disable-quic',
     );
@@ -225,6 +236,7 @@ export function buildExternalOAuthLaunchSpec({
     args: Object.freeze(args),
     env,
     proxied,
+    proxyServer: effectiveProxyServer,
     geo: null,
   });
 }
@@ -239,6 +251,7 @@ export function buildIsolatedChromeAppLaunchSpec({
   userDataDir,
   environmentMode = 'safe_tunnel',
   proxyReady = false,
+  proxyUrl = null,
   baseEnv = process.env,
 } = {}) {
   if (!isAllowedAuthNavigation(url, [])) {
@@ -253,6 +266,7 @@ export function buildIsolatedChromeAppLaunchSpec({
     throw fail('LOCAL_PROXY_NOT_READY', '本机 17899 安全代理尚未就绪，请先开启定途连接后再打开隔离应用窗口。');
   }
   const proxied = requiresTunnel && proxyReady === true;
+  const effectiveProxyServer = proxied ? resolveAllowedProxyServer(proxyUrl) : null;
 
   const args = [
     `--app=${url.trim()}`,
@@ -265,7 +279,7 @@ export function buildIsolatedChromeAppLaunchSpec({
 
   if (proxied) {
     args.push(
-      '--proxy-server=http://127.0.0.1:17899',
+      `--proxy-server=${effectiveProxyServer}`,
       '--proxy-bypass-list=<-loopback>',
       '--disable-quic',
     );
@@ -277,6 +291,7 @@ export function buildIsolatedChromeAppLaunchSpec({
     args: Object.freeze(args),
     env,
     proxied,
+    proxyServer: effectiveProxyServer,
     geo: null,
   });
 }
@@ -303,7 +318,7 @@ async function readManagedSessionMeta(fsApi, dirPath) {
     if (parsed.version !== 1 || !Number.isInteger(parsed.pid) || parsed.pid <= 0) return null;
     if (typeof parsed.proxied !== 'boolean') return null;
     const proxyServer = parsed.proxied
-      ? (parsed.proxyServer === ALLOWED_PROXY_SERVER ? ALLOWED_PROXY_SERVER : null)
+      ? (isAllowedDingtuProxyUrl(parsed.proxyServer) ? new URL(parsed.proxyServer.trim()).origin : null)
       : null;
     if (parsed.proxied && !proxyServer) return null;
     return Object.freeze({
@@ -322,12 +337,15 @@ async function readManagedSessionMeta(fsApi, dirPath) {
 async function writeManagedSessionMeta(fsApi, dirPath, meta) {
   if (!dirPath || typeof fsApi?.writeFile !== 'function') return;
   if (!Number.isInteger(meta?.pid) || meta.pid <= 0) return;
+  const resolvedServer = meta.proxied
+    ? (isAllowedDingtuProxyUrl(meta.proxyServer) ? new URL(meta.proxyServer.trim()).origin : ALLOWED_PROXY_SERVER)
+    : null;
   const sanitized = {
     version: 1,
     pid: meta.pid,
     browser: ['chrome', 'edge', 'chromium', 'brave'].includes(meta.browser) ? meta.browser : 'chrome',
     proxied: Boolean(meta.proxied),
-    proxyServer: meta.proxied ? ALLOWED_PROXY_SERVER : null,
+    proxyServer: resolvedServer,
     startedAt: typeof meta.startedAt === 'string' ? meta.startedAt : new Date().toISOString(),
   };
   try {
@@ -542,6 +560,8 @@ export function createExternalOAuthBrowser({
     isHandoffLaunch = false,
     environmentMode,
     proxyReady,
+    proxyUrl = null,
+    exitGeo = null,
     onClosed,
     observeHandoffMs,
     expectedCloseEpoch = closeEpoch,
@@ -553,6 +573,7 @@ export function createExternalOAuthBrowser({
         userDataDir,
         environmentMode,
         proxyReady,
+        proxyUrl,
         baseEnv: env,
       });
     } catch (error) {
@@ -594,7 +615,7 @@ export function createExternalOAuthBrowser({
 
     const dirKey = normalizeDirKey(userDataDir, platform);
     const pid = Number.isInteger(child?.pid) && child.pid > 0 ? child.pid : null;
-    const proxyServer = launchSpec.proxied ? ALLOWED_PROXY_SERVER : null;
+    const proxyServer = launchSpec.proxied ? (launchSpec.proxyServer || ALLOWED_PROXY_SERVER) : null;
     let closedByCaller = false;
     let exited = false;
     let exitedEarlyAtMs = null;
@@ -749,6 +770,8 @@ export function createExternalOAuthBrowser({
     onClosed = null,
     persistentUserDataDir = null,
     allowSystemFallback = false,
+    proxyUrl = null,
+    exitGeo = null,
   } = {}) {
     const startedEpoch = closeEpoch;
     const environmentMode = environmentModeProvider() || 'safe_tunnel';
@@ -847,7 +870,7 @@ export function createExternalOAuthBrowser({
       && persistentUserDataDir.trim().length > 0
       && !/[\u0000\r\n]/.test(persistentUserDataDir);
     const desiredProxied = requiresTunnel && proxyReady;
-    const desiredProxyServer = desiredProxied ? ALLOWED_PROXY_SERVER : null;
+    const desiredProxyServer = desiredProxied ? resolveAllowedProxyServer(proxyUrl) : null;
     const baseTemp = typeof tmpdir === 'function' ? tmpdir() : tmpdir;
 
     if (requestedPersistent) {
@@ -905,6 +928,8 @@ export function createExternalOAuthBrowser({
           isHandoffLaunch: true,
           environmentMode,
           proxyReady,
+          proxyUrl: desiredProxyServer,
+          exitGeo,
           onClosed,
           observeHandoffMs: observeMs,
           expectedCloseEpoch: startedEpoch,
@@ -992,6 +1017,8 @@ export function createExternalOAuthBrowser({
         isHandoffLaunch: false,
         environmentMode,
         proxyReady,
+        proxyUrl: desiredProxyServer,
+        exitGeo,
         onClosed,
         observeHandoffMs: observeMs,
         expectedCloseEpoch: startedEpoch,
@@ -1012,6 +1039,8 @@ export function createExternalOAuthBrowser({
           isHandoffLaunch: false,
           environmentMode,
           proxyReady,
+          proxyUrl: desiredProxyServer,
+          exitGeo,
           onClosed,
           observeHandoffMs: 0,
           expectedCloseEpoch: startedEpoch,
@@ -1078,6 +1107,8 @@ export function createExternalOAuthBrowser({
       isHandoffLaunch: false,
       environmentMode,
       proxyReady,
+      proxyUrl: desiredProxyServer,
+      exitGeo,
       onClosed,
       observeHandoffMs: 0,
       expectedCloseEpoch: startedEpoch,

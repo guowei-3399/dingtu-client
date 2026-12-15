@@ -2188,3 +2188,196 @@ test('httpRequestWithProxy preserves explicit Accept-Language and defaults witho
 
   assert.deepEqual(seenLangs, ['en-US,en;q=0.9', 'en-US,en;q=0.9', null, 'fr-FR']);
 });
+
+test('v1.56 §45.4 OAuth flow routes browser launch and token exchange through resolved 17901..17916 exit and records transport health', async () => {
+  const seenResolveArgs = [];
+  const seenBrowserSpecs = [];
+  const seenExchanges = [];
+  const recordedTransports = [];
+  const authorizedPayloads = [];
+  let flowMgr;
+  try {
+    flowMgr = createOAuthAccountFlowManager({
+      environmentModeProvider: () => 'safe_tunnel',
+      proxyUrlProvider: () => 'http://127.0.0.1:17899',
+      exitRouteResolver: args => {
+        seenResolveArgs.push(args);
+        return {
+          mode: 'multi_exit',
+          proxyUrl: 'http://127.0.0.1:17902',
+          boundAllocationId: '22222222-2222-4222-8222-222222222222',
+          activeAllocationId: '22222222-2222-4222-8222-222222222222',
+          exitGeo: { countryCode: 'JP', timezone: 'Asia/Tokyo', locale: 'ja-JP', regionLabel: 'Tokyo' },
+        };
+      },
+      recordExitTransport: (allocationId, result) => {
+        recordedTransports.push({ allocationId, result });
+      },
+      openOAuthWindow: async spec => {
+        seenBrowserSpecs.push(spec);
+        return { ok: true, close: () => {}, focus: () => true };
+      },
+      onAccountAuthorized: async payload => {
+        authorizedPayloads.push(payload);
+        return { id: payload.alias, email: payload.email };
+      },
+      fetchImpl: async (url, init) => {
+        seenExchanges.push({ url: String(url), proxy: init?.proxy || null, headers: init?.headers || {} });
+        const idHeader = Buffer.from(JSON.stringify({ alg: 'RS256' })).toString('base64url');
+        const idBody = Buffer.from(JSON.stringify({ email: 'tokyo-oauth@example.com' })).toString('base64url');
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            access_token: 'at-tokyo-1',
+            refresh_token: '1//tokyo-rt',
+            expires_in: 3600,
+            id_token: `${idHeader}.${idBody}.sig`,
+          }),
+        };
+      },
+    });
+
+    const started = await flowMgr.start({ appId: 'codex', alias: 'tokyo-1' });
+    assert.equal(seenResolveArgs.length, 1);
+    assert.equal(seenResolveArgs[0].appId, 'codex');
+    assert.equal(seenBrowserSpecs[0].proxyUrl, 'http://127.0.0.1:17902');
+    assert.equal(seenBrowserSpecs[0].exitGeo?.timezone, 'Asia/Tokyo');
+
+    const redirectUri = started.redirectUri || new URL(started.authUrl).searchParams.get('redirect_uri');
+    const state = new URL(started.authUrl).searchParams.get('state');
+    const cbRes = await flowMgr.submitCallback({
+      flowId: started.flowId,
+      callbackUrl: `${redirectUri}?code=authcode123&state=${encodeURIComponent(state)}`,
+    });
+    assert.equal(cbRes.status, 'completed');
+    assert.equal(seenExchanges[0].headers['Accept-Language'], 'en-US,en;q=0.9');
+    assert.equal(authorizedPayloads[0].boundAllocationId, '22222222-2222-4222-8222-222222222222');
+    assert.equal(recordedTransports[0].allocationId, '22222222-2222-4222-8222-222222222222');
+    assert.equal(recordedTransports[0].result.ok, true);
+  } finally {
+    flowMgr?.dispose?.();
+  }
+});
+
+test('v0.2.7 Copilot device_code polling builds tokForm cleanly without ReferenceError and authorizes account', async () => {
+  const tokenPollBodies = [];
+  const authorized = [];
+  const origSetTimeout = globalThis.setTimeout;
+  const fastTimers = [];
+  globalThis.setTimeout = (fn, delay, ...args) => {
+    if (delay >= 5000 && delay < 60_000) {
+      const h = origSetTimeout(() => fn(...args), 5);
+      fastTimers.push(h);
+      return h;
+    }
+    return origSetTimeout(fn, delay, ...args);
+  };
+
+  let flowMgr;
+  try {
+    flowMgr = createOAuthAccountFlowManager({
+      environmentModeProvider: () => 'safe_tunnel',
+      proxyUrlProvider: () => 'http://127.0.0.1:17899',
+      openOAuthWindow: async () => ({ ok: true, close: () => {}, focus: () => true }),
+      onAccountAuthorized: async payload => {
+        authorized.push(payload);
+        return { id: payload.alias, email: payload.email, label: payload.label };
+      },
+      fetchImpl: async (url, init = {}) => {
+        const target = String(url);
+        if (target.includes('github.com/login/device/code')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({
+              device_code: 'dev-code-v027',
+              user_code: 'TEST-027',
+              verification_uri: 'https://github.com/login/device',
+              expires_in: 600,
+              interval: 5,
+            }),
+          };
+        }
+        if (target.includes('github.com/login/oauth/access_token')) {
+          tokenPollBodies.push(String(init.body || ''));
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ access_token: 'ghu_v027_ok' }),
+          };
+        }
+        if (target.includes('api.github.com/user')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ login: 'octo-v027', email: 'octo@example.com' }),
+          };
+        }
+        if (target.includes('api.github.com/copilot_internal/user')) {
+          return { ok: true, status: 200, text: async () => JSON.stringify({ copilot_plan: 'individual', quota_snapshots: {} }) };
+        }
+        throw new Error(`Unexpected URL ${target}`);
+      },
+    });
+
+    const flow = await flowMgr.start({ appId: 'copilot', alias: 'cp-v027' });
+    assert.equal(flow.mode, 'device_code');
+    for (let i = 0; i < 40; i += 1) {
+      if (flowMgr.status({ flowId: flow.flowId }).status === 'completed') break;
+      await new Promise(r => origSetTimeout(r, 15));
+    }
+    assert.equal(flowMgr.status({ flowId: flow.flowId }).status, 'completed');
+    assert.equal(tokenPollBodies.length >= 1, true);
+    const params = new URLSearchParams(tokenPollBodies[0]);
+    assert.equal(params.get('device_code'), 'dev-code-v027');
+    assert.equal(params.get('grant_type'), 'urn:ietf:params:oauth:grant-type:device_code');
+    assert.ok(params.get('client_id'));
+    assert.equal(authorized[0].oauthToken, 'ghu_v027_ok');
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    for (const h of fastTimers) clearTimeout(h);
+    flowMgr?.dispose?.();
+  }
+});
+
+test('createProxyKeepAliveAgent keeps persistent post-handshake error guards on pooled raw and TLS tunnel sockets', async () => {
+  const serverSockets = new Set();
+  const server = http.createServer((_req, res) => res.end('ok'));
+  server.on('connect', (_req, socket) => {
+    serverSockets.add(socket);
+    socket.on('close', () => serverSockets.delete(socket));
+    socket.on('end', () => { try { socket.destroy(); } catch {} });
+    socket.on('error', () => {});
+    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  const tlsAgent = createProxyKeepAliveAgent(`http://127.0.0.1:${port}`, {
+    connectTimeoutMs: 1000,
+    tlsConnectImpl: ({ socket }) => {
+      const ee = new EventEmitter();
+      ee.destroyed = false;
+      ee.underlyingSocket = socket;
+      ee.destroy = () => { ee.destroyed = true; try { socket.destroy(); } catch {} };
+      setTimeout(() => ee.emit('secureConnect'), 10);
+      return ee;
+    },
+  });
+  try {
+    const tlsSock = await new Promise((resolve, reject) => {
+      tlsAgent.createConnection({ host: 'target.example.test', port: 443, servername: 'target.example.test' }, (err, sock) => (err ? reject(err) : resolve(sock)));
+    });
+    assert.equal(tlsSock.listenerCount('error') >= 1, true);
+    assert.equal(tlsSock.underlyingSocket.listenerCount('error') >= 1, true);
+    assert.doesNotThrow(() => tlsSock.underlyingSocket.emit('error', Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' })));
+    assert.equal(tlsSock.destroyed, true);
+  } finally {
+    tlsAgent.destroy();
+    for (const s of serverSockets) {
+      try { s.destroy(); } catch {}
+    }
+    try { server.closeAllConnections?.(); } catch {}
+    await new Promise(resolve => server.close(resolve));
+  }
+});

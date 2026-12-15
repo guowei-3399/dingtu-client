@@ -163,3 +163,39 @@ test('Hysteria2 realm cannot introduce independent discovery, STUN or port mappi
       stun_servers: ['stun.example.invalid:3478'], port_mapping: { enabled: true } } };
   assert.throws(() => validateProductionConfigPolicy(value), { code: 'PROXY_CONFIG_INVALID' });
 });
+
+test('v1.56 §45.4 multi-exit inbounds allow 17899 + sequential 17901..17916 and reject duplicate/unknown inbound tags', () => {
+  const valid = {
+    inbounds: [
+      { type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: 17899 },
+      { type: 'mixed', tag: 'mixed-exit-1', listen: '127.0.0.1', listen_port: 17901 },
+      { type: 'mixed', tag: 'mixed-exit-2', listen: '127.0.0.1', listen_port: 17902 },
+    ],
+    outbounds: [
+      { ...tunnel(), tag: 'noya-exit-1' },
+      { ...tunnel(), tag: 'noya-exit-2', server: 'egress2.example.invalid' },
+      { type: 'block', tag: 'block' },
+    ],
+    route: {
+      final: 'noya-exit-1',
+      rules: [
+        { inbound: ['mixed-exit-1'], outbound: 'noya-exit-1' },
+        { inbound: ['mixed-exit-2'], outbound: 'noya-exit-2' },
+        { inbound: ['mixed-in'], outbound: 'noya-exit-1' },
+      ],
+    },
+  };
+  assert.equal(validateProductionConfigPolicy(valid), valid);
+
+  const dupInboundTag = structuredClone(valid);
+  dupInboundTag.inbounds[2].tag = 'mixed-exit-1';
+  assert.throws(() => validateProductionConfigPolicy(dupInboundTag), { code: 'PROXY_CONFIG_INVALID' });
+
+  const unknownInboundRef = structuredClone(valid);
+  unknownInboundRef.route.rules[1].inbound = ['mixed-exit-missing'];
+  assert.throws(() => validateProductionConfigPolicy(unknownInboundRef), { code: 'PROXY_CONFIG_INVALID' });
+
+  const unknownOutboundRef = structuredClone(valid);
+  unknownOutboundRef.route.rules[1].outbound = 'direct';
+  assert.throws(() => validateProductionConfigPolicy(unknownOutboundRef), { code: 'PROXY_CONFIG_INVALID' });
+});

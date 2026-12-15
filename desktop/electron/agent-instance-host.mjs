@@ -190,6 +190,7 @@ export function createAgentInstanceHost({
   isAuthenticated = () => false,
   isProxyReady = () => false,
   environmentModeProvider = () => 'safe_tunnel',
+  exitRouteResolver = null,
   relayResolver = () => null,
   scopeProvider = () => null,
   onManagedExecutable = null,
@@ -315,6 +316,15 @@ export function createAgentInstanceHost({
     const plan = materializeAgentProfile(profile, adapter);
 
     let childOrPromise;
+    const resolvedRoute = (tunnelMode && typeof exitRouteResolver === 'function')
+      ? exitRouteResolver({
+        appId: profile.appId,
+        instanceId: profile.id,
+        accountId: launchOptions?.accountId || profile.id,
+      })
+      : null;
+    const proxyUrl = tunnelMode ? (launchOptions?.proxyUrl ?? resolvedRoute?.proxyUrl ?? null) : null;
+    const proxyLabel = tunnelMode ? (launchOptions?.proxyLabel ?? resolvedRoute?.proxyLabel ?? null) : null;
     const scope = scopeProvider();
     let relayEndpoint = null;
     if (profile.relayId) {
@@ -338,6 +348,8 @@ export function createAgentInstanceHost({
         mode,
         adapter: adapter.template.adapter,
         appId: profile.appId,
+        ...(proxyUrl ? { proxyUrl } : {}),
+        ...(proxyLabel ? { proxyLabel } : {}),
         profileDir,
         relayEndpoint,
       });

@@ -35,7 +35,7 @@ const readArgs = (kind, args) => {
  * factory must be the fixed-path control client; no renderer object is passed
  * into this module. The store is an OS-backed device-session store.
  */
-export function createDeviceAuthHost({ platform, appVersion = '0.2.6', deviceName = '定途桌面端', store, createClient, openExternal, onSessionInvalid, onSessionRefreshed, onAudit, onTelemetryEvent = null, onLatencySample = null, startLoopback = startPkceLoopback, now = Date.now, keyPair, callbackTimeoutMs, tunnelMinAccessTtlMs = 180_000 } = {}) {
+export function createDeviceAuthHost({ platform, appVersion = '0.2.7', deviceName = '定途桌面端', store, createClient, openExternal, onSessionInvalid, onSessionRefreshed, onAudit, onTelemetryEvent = null, onLatencySample = null, startLoopback = startPkceLoopback, now = Date.now, keyPair, callbackTimeoutMs, tunnelMinAccessTtlMs = 180_000 } = {}) {
   if (!platforms.has(platform) || typeof appVersion !== 'string' || !appVersion || typeof deviceName !== 'string' || !deviceName.trim() || !store || typeof store.load !== 'function' || typeof store.save !== 'function' || typeof store.clear !== 'function' || typeof store.available !== 'function' || typeof createClient !== 'function' || typeof openExternal !== 'function') throw fail('DEVICE_AUTH_CONFIGURATION_INVALID');
   if ((onSessionInvalid !== undefined && typeof onSessionInvalid !== 'function')
       || (onSessionRefreshed !== undefined && typeof onSessionRefreshed !== 'function')
@@ -54,8 +54,12 @@ export function createDeviceAuthHost({ platform, appVersion = '0.2.6', deviceNam
     diagEntries.unshift({ code: cleanCode, requestId: cleanReq });
     if (diagEntries.length > 20) diagEntries.length = 20;
   };
+  let lastObservedExitPoolDigest = null;
   const observeResponse = result => {
     pushDiag({ requestId: result?.requestId || null });
+    if (typeof result?.exitPoolDigest === 'string' && /^[a-f0-9]{64}$/.test(result.exitPoolDigest)) {
+      lastObservedExitPoolDigest = result.exitPoolDigest;
+    }
     const events = {
       '/api/v1/client/device/sessions': 'device_session_response',
       '/api/v1/me': 'account_response',
@@ -323,12 +327,17 @@ export function createDeviceAuthHost({ platform, appVersion = '0.2.6', deviceNam
     if (kind === 'me') audit('account_read_succeeded');
     return clone(value);
   }
-  async function productionConfig(transport, { stageOverride = null, environmentMode = undefined } = {}) {
+  async function productionConfig(transport, { stageOverride = null, environmentMode = undefined, capabilities = undefined } = {}) {
     if(!transport||typeof transport.getConfig!=='function')throw fail('PROXY_CONFIG_UNAVAILABLE','生产配置入口尚未就绪。');
     await refreshIfExpiringWithin(tunnelMinAccessTtlMs);
     const startedEpoch=epoch;
     const current=clone(record);
-    const authOptions = environmentMode !== undefined ? { environmentMode } : undefined;
+    const authOptions = (environmentMode !== undefined || capabilities !== undefined)
+      ? {
+          ...(environmentMode !== undefined ? { environmentMode } : {}),
+          ...(capabilities !== undefined ? { capabilities } : {}),
+        }
+      : undefined;
 
     async function acquireAuthorizationGrant() {
       const usedToken = record?.session?.accessToken;
@@ -596,8 +605,17 @@ export function createDeviceAuthHost({ platform, appVersion = '0.2.6', deviceNam
       return { ok: false, invalidated: false, errorCode: errCode, status: err?.status ?? 0, retryable: true };
     };
     try {
-      await invokeHeartbeat(firstProbe);
-      return { ok: true, state: localProxyState, clientVersion, configRevision: safeRevision };
+      const hbResult = await invokeHeartbeat(firstProbe);
+      const digest = (typeof hbResult?.exitPoolDigest === 'string' && /^[a-f0-9]{64}$/.test(hbResult.exitPoolDigest))
+        ? hbResult.exitPoolDigest
+        : (firstProbe?.getLastExitPoolDigest?.() || null);
+      return {
+        ok: true,
+        state: localProxyState,
+        clientVersion,
+        configRevision: safeRevision,
+        ...(digest ? { exitPoolDigest: digest } : {}),
+      };
     } catch (error) {
       if (!skipRefresh && error?.status === 401 && refreshPromise) {
         try { await refreshPromise; } catch {}
@@ -606,13 +624,43 @@ export function createDeviceAuthHost({ platform, appVersion = '0.2.6', deviceNam
           && record?.session?.accessToken && record.session.accessToken !== usedToken) {
         const rotatedToken = record.session.accessToken;
         try {
-          await invokeHeartbeat(client(rotatedToken));
-          return { ok: true, state: localProxyState, clientVersion, configRevision: safeRevision };
+          const rotatedClient = client(rotatedToken);
+          const hbResult = await invokeHeartbeat(rotatedClient);
+          const digest = (typeof hbResult?.exitPoolDigest === 'string' && /^[a-f0-9]{64}$/.test(hbResult.exitPoolDigest))
+            ? hbResult.exitPoolDigest
+            : (rotatedClient?.getLastExitPoolDigest?.() || null);
+          return {
+            ok: true,
+            state: localProxyState,
+            clientVersion,
+            configRevision: safeRevision,
+            ...(digest ? { exitPoolDigest: digest } : {}),
+          };
         } catch (retryError) {
           return handleHeartbeatFailure(retryError, rotatedToken);
         }
       }
       return handleHeartbeatFailure(error, usedToken);
+    }
+  }
+  async function requestEmergencyExitFailover({ failedAllocationId = null, reason = 'exit_probe_failed' } = {}) {
+    if (closed) return { ok: false, skipped: true, reason: 'closed' };
+    try {
+      await ready;
+      if (closed || !record) return { ok: false, skipped: true, reason: 'signed_out' };
+      const res = await callAuthenticatedClient((api, devId) => {
+        if (typeof api?.requestTunnelFailover !== 'function') {
+          return { ok: false, skipped: true, reason: 'unsupported' };
+        }
+        return api.requestTunnelFailover({ deviceId: devId, failedAllocationId, reason });
+      });
+      return res || { ok: true };
+    } catch (error) {
+      return {
+        ok: false,
+        errorCode: error?.code || 'FAILOVER_REQUEST_FAILED',
+        status: error?.status ?? 0,
+      };
     }
   }
   function interruptLogin() { ++epoch; try { receiverRef.value?.cancel?.(); } catch {} }
@@ -626,7 +674,7 @@ export function createDeviceAuthHost({ platform, appVersion = '0.2.6', deviceNam
     ready, login, logout, cancelLogin, read,
     refresh: () => refreshSession({ notifyTunnel: true }),
     refreshIfExpiringWithin,
-    snapshot: status, productionConfig, sendTunnelHeartbeat, close,
+    snapshot: status, productionConfig, sendTunnelHeartbeat, requestEmergencyExitFailover, getLastExitPoolDigest: () => lastObservedExitPoolDigest, close,
     recentDiagnostics,
     syncTelemetry: payload => callAuthenticatedClient(api => api.syncTelemetry(payload)),
     listTickets: options => callAuthenticatedClient(api => api.listTickets(options)),

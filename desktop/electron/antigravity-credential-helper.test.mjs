@@ -360,6 +360,54 @@ $wProbe = $DingtuNative::WriteWithErr([IntPtr]::Zero)
       assert.equal(Object.hasOwn(writesSeen[0], 'id_token'), true);
       assert.equal(Object.hasOwn(writesSeen[1], 'id_token'), false);
     }
+
+    // 8. writeAntigravityCredential retries once after 200ms (overridden here to 5ms) on transient Windows cred contention
+    let transientAttempts = 0;
+    await writeAntigravityCredential(
+      {
+        accessToken: 'ya29.retry',
+        refreshToken: '1//0g_retry',
+        idToken: 'eyJ.id_token_retry',
+        expiry: '2026-12-03T12:00:00Z',
+        email: 'transient@example.com',
+      },
+      {
+        platform: 'win32',
+        homeDir: tmpRetry,
+        appDataDir: tmpRetry,
+        retryDelayMs: 5,
+        execWindowsCred: async req => {
+          if (req.operation !== 'write') return { ok: true, found: false };
+          transientAttempts += 1;
+          if (transientAttempts === 1) {
+            return { ok: false, errorCode: 'CREDENTIAL_WRITE_FAILED', details: { win32Code: 5, nativeCode: 5 } };
+          }
+          return { ok: true };
+        },
+      },
+    );
+    assert.equal(transientAttempts, 2);
+
+    await assert.rejects(
+      () => writeAntigravityCredential(
+        {
+          accessToken: 'ya29.fail',
+          refreshToken: '1//0g_fail',
+          expiry: '2026-12-03T12:00:00Z',
+          email: 'fail@example.com',
+        },
+        {
+          platform: 'win32',
+          homeDir: tmpRetry,
+          appDataDir: tmpRetry,
+          retryDelayMs: 1,
+          execWindowsCred: async () => {
+            throw new Error('wincred locked');
+          },
+        },
+      ),
+      err => err?.code === 'CREDENTIAL_WRITE_FAILED',
+    );
   } finally {
     rmSync(tmpRetry, { recursive: true, force: true });
   }
