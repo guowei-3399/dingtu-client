@@ -897,12 +897,52 @@ test('Codex composer capsule uses inline toolbar gap in wide/fullscreen layouts 
     viewportHeight: 800,
   });
   assert.equal(widePlaced.strategy, 'toolbar_inline');
-  assert.equal(widePlaced.left, 820 - 164 - 10);
+  assert.equal(widePlaced.compact, false);
+  assert.equal(widePlaced.left, Math.round((60 + 820 - 164) / 2));
   assert.equal(widePlaced.top, 758 - 12);
   const wideCapsuleBox = { left: widePlaced.left, top: widePlaced.top, right: widePlaced.left + 164, bottom: widePlaced.top + 24 };
   for (const r of [...wideControls, wideEditor]) {
     assert.equal(overlaps(wideCapsuleBox, r), false, `wide inline capsule must never overlap ${JSON.stringify(r)}`);
   }
+
+  // 1b. Real Codex Desktop DOM edge cases: overlapping ProseMirror bottom padding, wide wrapper [role="button"], compact mid-width fallback, and top header bar avoidance
+  const overlappingEditor = { left: 32, top: 690, right: 1068, bottom: 778, width: 1036, height: 88 };
+  const wideWrapperControl = { left: 24, top: 738, right: 1040, bottom: 776, width: 1016, height: 38 };
+  const realShapePlaced = resolveCodexCapsulePlacement({
+    shellRect: wideShell,
+    toolbarControls: [wideWrapperControl, ...wideControls, { left: 64, top: 744, right: 174, bottom: 772, width: 110, height: 28 }],
+    obstacles: [overlappingEditor],
+    headerObstacles: [{ left: 32, top: 642, right: 260, bottom: 672, width: 228, height: 30 }],
+    capsuleWidth: 184,
+    compactCapsuleWidth: 112,
+    capsuleHeight: 24,
+    viewportWidth: 1280,
+    viewportHeight: 800,
+  });
+  assert.equal(realShapePlaced.strategy, 'toolbar_inline');
+  assert.equal(realShapePlaced.left, Math.round((174 + 820 - 184) / 2));
+  assert.equal(realShapePlaced.top, 758 - 12);
+
+  // Medium gap (between 174 and 360 = 186px, minus 16px margin = 170px) fits compact 112px instead of full 200px without jumping above composer
+  const mediumControls = [
+    { left: 32, top: 744, right: 60, bottom: 772, width: 28, height: 28 },
+    { left: 64, top: 744, right: 174, bottom: 772, width: 110, height: 28 },
+    { left: 360, top: 744, right: 470, bottom: 772, width: 110, height: 28 },
+    { left: 478, top: 744, right: 512, bottom: 772, width: 34, height: 28 },
+  ];
+  const mediumPlaced = resolveCodexCapsulePlacement({
+    shellRect: { left: 20, top: 680, right: 524, bottom: 784, width: 504, height: 104 },
+    toolbarControls: mediumControls,
+    obstacles: [],
+    capsuleWidth: 200,
+    compactCapsuleWidth: 112,
+    capsuleHeight: 24,
+    viewportWidth: 640,
+    viewportHeight: 800,
+  });
+  assert.equal(mediumPlaced.strategy, 'toolbar_inline');
+  assert.equal(mediumPlaced.compact, true);
+  assert.equal(mediumPlaced.left, Math.round((174 + 360 - 112) / 2));
 
   // 2. Narrow window fallback above outer shellRect
   const narrowShell = { left: 16, top: 610, right: 344, bottom: 760, width: 328, height: 150 };
@@ -971,13 +1011,34 @@ test('Codex composer capsule uses inline toolbar gap in wide/fullscreen layouts 
   const modelBtn = makeDomNode('button', () => ctlModelRect);
   const micBtn = makeDomNode('button', () => ctlMicRect);
   const sendBtn = makeDomNode('button', () => ctlSendRect);
+  const ctrlSel = 'button, [role="button"], [role="combobox"], [aria-haspopup]';
   const shellEl = makeDomNode('div', () => shellRect, {
-    'button, [role="button"], [role="combobox"]': [plusBtn, modelBtn, micBtn, sendBtn],
+    [ctrlSel]: [plusBtn, modelBtn, micBtn, sendBtn],
     'textarea, [contenteditable="true"], [role="textbox"], input': [editorEl],
   });
   shellEl.append(innerWrapEl, plusBtn, modelBtn, micBtn, sendBtn);
+  const headerProjectBtn = makeDomNode('button', () => ({
+    left: shellRect.left + 12,
+    top: shellRect.top - 36,
+    right: shellRect.right - 8,
+    bottom: shellRect.top - 4,
+    width: Math.max(80, shellRect.width - 20),
+    height: 32,
+  }));
+  const outerWrapEl = makeDomNode('div', () => ({
+    left: shellRect.left,
+    top: shellRect.top - 40,
+    right: shellRect.right,
+    bottom: shellRect.bottom,
+    width: shellRect.width,
+    height: shellRect.height + 40,
+  }), {
+    [ctrlSel]: [headerProjectBtn, plusBtn, modelBtn, micBtn, sendBtn],
+    'textarea, [contenteditable="true"], [role="textbox"], input': [editorEl],
+  });
+  outerWrapEl.append(headerProjectBtn, shellEl);
   const mainEl = makeDomNode('main', () => ({ left: 0, top: 0, right: viewportW, bottom: viewportH, width: viewportW, height: viewportH }));
-  mainEl.append(shellEl);
+  mainEl.append(outerWrapEl);
   const bodyEl = makeDomNode('body', () => ({ left: 0, top: 0, right: viewportW, bottom: viewportH, width: viewportW, height: viewportH }));
   bodyEl.append(mainEl);
   const headEl = makeDomNode('head', () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }));
@@ -1036,7 +1097,7 @@ test('Codex composer capsule uses inline toolbar gap in wide/fullscreen layouts 
   assert.ok(cxCapsule);
   const wideCssLeft = parseFloat(cxCapsule.style.left);
   const wideCssTop = parseFloat(cxCapsule.style.top);
-  assert.equal(wideCssLeft, 820 - 164 - 10);
+  assert.equal(wideCssLeft, Math.round((60 + 820 - 164) / 2));
   assert.equal(wideCssTop, 754 - 12);
 
   // Switch to narrow window -> fire fullscreenchange/resize -> must climb to shellEl and move above outer shell
@@ -1052,6 +1113,6 @@ test('Codex composer capsule uses inline toolbar gap in wide/fullscreen layouts 
 
   docListeners.get('fullscreenchange')?.();
   const narrowCssTop = parseFloat(cxCapsule.style.top);
-  assert.equal(narrowCssTop, 610 - 24 - 6);
+  assert.equal(narrowCssTop, (610 - 36) - 24 - 6, 'narrow above_composer fallback avoids top header project bar');
   winObj[CODEX_COMPOSER_CAPSULE_GLOBAL_KEY].dispose();
 });

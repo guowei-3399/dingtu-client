@@ -5,6 +5,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import os from 'node:os';
 import path from 'node:path';
 import {
+  MSIX_FORBIDDEN_CAGE_ENV_KEYS,
+  MSIX_JOB_SAFE_ENV_KEYS,
   MSIX_LAUNCH_JOB_ARG_PREFIX,
   extractMsixLaunchJobArg,
   filterMsixSafeArgs,
@@ -13,6 +15,7 @@ import {
   isAllowedMsixArg,
   isAllowedMsixExecutable,
   runMsixLaunchHelperFromArgv,
+  stripForbiddenMsixEnv,
   writeMsixLaunchJob,
 } from './msix-launch-helper.mjs';
 import { SAFE_LAUNCH_GEO_ENV_KEYS, buildSafeLaunchAugmentation } from './safe-environment.mjs';
@@ -123,9 +126,8 @@ test('msix launch helper rejects arbitrary jobPath, non-UUID filenames, non-MSIX
     let spawned = 0;
     const mockSpawn = () => { spawned += 1; return { pid: 999, unref() {} }; };
 
-    // 1. Default job dir lives cleanly under os.tmpdir()/dingtu-msix-jobs
-    assert.equal(path.basename(getDefaultMsixJobDir()), 'dingtu-msix-jobs');
-    assert.equal(path.dirname(getDefaultMsixJobDir()), os.tmpdir());
+    // 1. Default job dir lives under host ~/.dingtu-runtime/msix-jobs (avoids AppX TEMP VFS redirection)
+    assert.equal(getDefaultMsixJobDir(), path.join(os.homedir(), '.dingtu-runtime', 'msix-jobs'));
 
     // 2. Rejects jobPath outside allowedJobDir and traversal / non-UUID filenames
     const outsideJob = path.join(outsideDir, 'msix-job-11111111-1111-4111-8111-111111111111.json');
@@ -316,6 +318,26 @@ test('msix launch helper handles 8.3 short paths, family subdir aliases, missing
     assert.equal(noPidRes.ok, false);
     assert.equal(noPidRes.errorCode, 'MSIX_SPAWN_NO_PID');
     assert.equal(JSON.parse(readFileSync(noPidJob.receiptPath, 'utf8')).errorCode, 'MSIX_SPAWN_NO_PID');
+
+    // 5. MSIX_FORBIDDEN_CAGE_ENV_KEYS excluded from MSIX_JOB_SAFE_ENV_KEYS, filterMsixSafeEnv, and stripForbiddenMsixEnv
+    for (const forbidden of ['USERPROFILE', 'HOME', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'TMPDIR', 'USERNAME', 'USER', 'COMPUTERNAME', 'HOSTNAME', 'KEYCHAIN_PATH']) {
+      assert.equal(MSIX_FORBIDDEN_CAGE_ENV_KEYS.has(forbidden), true);
+      assert.equal(MSIX_JOB_SAFE_ENV_KEYS.includes(forbidden), false);
+    }
+    const stripped = stripForbiddenMsixEnv({
+      AppData: 'C:\\cage\\appdata',
+      LocalAppData: 'C:\\cage\\localappdata',
+      userprofile: 'C:\\cage\\home',
+      Temp: 'C:\\cage\\temp',
+      CODEX_HOME: 'C:\\cage\\home\\.codex',
+      HTTP_PROXY: 'http://127.0.0.1:17901',
+    });
+    assert.equal(stripped.AppData, undefined);
+    assert.equal(stripped.LocalAppData, undefined);
+    assert.equal(stripped.userprofile, undefined);
+    assert.equal(stripped.Temp, undefined);
+    assert.equal(stripped.CODEX_HOME, 'C:\\cage\\home\\.codex');
+    assert.equal(stripped.HTTP_PROXY, 'http://127.0.0.1:17901');
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

@@ -179,6 +179,8 @@ export function createProductionProxyController({
   let lastLeaseExpiredStopAtMs = null;
   let queuedImmediateRenew = false;
   let queuedForceNewBackend = false;
+  let fastRenewDeferredTimer = null;
+  let emergencyFailoverDeferredTimer = null;
   let renewTimer = null;
   let hardDeadlineTimer = null;
   let watchdogTimer = null;
@@ -343,6 +345,8 @@ export function createProductionProxyController({
   function clearHeartbeatTimers() {
     if (heartbeatTimer !== null) { cancelInterval(heartbeatTimer); heartbeatTimer = null; }
     if (heartbeatDebounceTimer !== null) { cancelSchedule(heartbeatDebounceTimer); heartbeatDebounceTimer = null; }
+    if (fastRenewDeferredTimer !== null) { cancelSchedule(fastRenewDeferredTimer); fastRenewDeferredTimer = null; }
+    if (emergencyFailoverDeferredTimer !== null) { cancelSchedule(emergencyFailoverDeferredTimer); emergencyFailoverDeferredTimer = null; }
     activeHeartbeatIntervalMs = null;
   }
 
@@ -391,7 +395,21 @@ export function createProductionProxyController({
       ? emergencyFailoverCooldownMs
       : 30_000;
     if (t - lastEmergencyFailoverAtMs < cooldown) {
-      return Promise.resolve({ requested: false, reason: 'cooldown' });
+      if (emergencyFailoverDeferredTimer === null) {
+        const waitMs = Math.max(50, cooldown - (t - lastEmergencyFailoverAtMs));
+        emergencyFailoverDeferredTimer = schedule(() => {
+          emergencyFailoverDeferredTimer = null;
+          if (!shuttingDown && proxy.isRunning()) {
+            void requestEmergencyFailover({ failedAllocationId, reason, skipFastRenew });
+          }
+        }, waitMs);
+        emergencyFailoverDeferredTimer?.unref?.();
+      }
+      return Promise.resolve({ requested: false, queued: true, reason: 'cooldown' });
+    }
+    if (emergencyFailoverDeferredTimer !== null) {
+      cancelSchedule(emergencyFailoverDeferredTimer);
+      emergencyFailoverDeferredTimer = null;
     }
     lastEmergencyFailoverAtMs = t;
     const safeReason = typeof reason === 'string' && reason ? reason : 'all_exits_unavailable';
@@ -459,11 +477,12 @@ export function createProductionProxyController({
             ? result.exitPoolDigest
             : (auth?.getLastExitPoolDigest?.() || null);
           if (observedDigest) {
-            if (lastObservedExitPoolDigest && lastObservedExitPoolDigest !== observedDigest) {
+            if (!lastObservedExitPoolDigest) {
               lastObservedExitPoolDigest = observedDigest;
+            } else if (lastObservedExitPoolDigest !== observedDigest) {
+              // Do not advance lastObservedExitPoolDigest until renew() succeeds so failed/coalesced
+              // fast-renews still re-trigger cleanly on the next heartbeat.
               triggerFastRenew('exit_pool_digest_changed');
-            } else {
-              lastObservedExitPoolDigest = observedDigest;
             }
           }
           refreshHeartbeatCadence();
@@ -489,6 +508,8 @@ export function createProductionProxyController({
     if (heartbeatInFlight) return;
     if (!allowDuplicate && Number.isFinite(heartbeatDebounceMs) && heartbeatDebounceMs > 0) {
       if (heartbeatDebounceTimer !== null) { cancelSchedule(heartbeatDebounceTimer); heartbeatDebounceTimer = null; }
+    if (fastRenewDeferredTimer !== null) { cancelSchedule(fastRenewDeferredTimer); fastRenewDeferredTimer = null; }
+    if (emergencyFailoverDeferredTimer !== null) { cancelSchedule(emergencyFailoverDeferredTimer); emergencyFailoverDeferredTimer = null; }
       heartbeatDebounceTimer = schedule(() => {
         heartbeatDebounceTimer = null;
         drainHeartbeatQueue();
@@ -497,6 +518,8 @@ export function createProductionProxyController({
       return;
     }
     if (heartbeatDebounceTimer !== null) { cancelSchedule(heartbeatDebounceTimer); heartbeatDebounceTimer = null; }
+    if (fastRenewDeferredTimer !== null) { cancelSchedule(fastRenewDeferredTimer); fastRenewDeferredTimer = null; }
+    if (emergencyFailoverDeferredTimer !== null) { cancelSchedule(emergencyFailoverDeferredTimer); emergencyFailoverDeferredTimer = null; }
     drainHeartbeatQueue();
   }
 
@@ -552,7 +575,7 @@ export function createProductionProxyController({
     return proxy.stop();
   }
 
-  async function stopAndWait(timeoutMs = 2500, { keepResumeReconnect = false } = {}) {
+  async function stopAndWait(timeoutMs = 3200, { keepResumeReconnect = false } = {}) {
     epoch++;
     if (!keepResumeReconnect) resumeReconnecting = false;
     lastLeaseExpiredStopAtMs = null;
@@ -674,7 +697,7 @@ export function createProductionProxyController({
           clearTimers();
           return;
         }
-        if (!proxy.isRunning()) {
+        if (!proxy.isRunning() && proxy.status?.()?.state !== 'reloading') {
           clearTimers();
           currentExpiresAtMs = null;
           renewAtMs = null;
@@ -790,7 +813,14 @@ export function createProductionProxyController({
   }
 
   function triggerFastRenew(reason = 'upstream_slot_dead') {
-    if (pending || renewing || !proxy.isRunning()) {
+    const st = proxy.status?.()?.state;
+    const canQueueWhileBusy = (pending || renewing || st === 'reloading') && st !== 'stopped' && st !== 'failed';
+    if (canQueueWhileBusy) {
+      queuedImmediateRenew = true;
+      queuedForceNewBackend = true;
+      return { triggered: true, queued: true, reason };
+    }
+    if (!proxy.isRunning()) {
       return { triggered: false, reason: 'busy_or_stopped' };
     }
     if (typeof proxy.reloadConfig !== 'function') {
@@ -798,7 +828,17 @@ export function createProductionProxyController({
     }
     const t = now();
     if (lastFastRenewAtMs > 0 && Number.isFinite(fastRenewCooldownMs) && t - lastFastRenewAtMs < fastRenewCooldownMs) {
-      return { triggered: false, reason: 'cooldown' };
+      if (fastRenewDeferredTimer === null) {
+        const waitMs = Math.max(50, fastRenewCooldownMs - (t - lastFastRenewAtMs));
+        fastRenewDeferredTimer = schedule(() => {
+          fastRenewDeferredTimer = null;
+          if (!shuttingDown && proxy.isRunning()) {
+            triggerFastRenew(reason);
+          }
+        }, waitMs);
+        fastRenewDeferredTimer?.unref?.();
+      }
+      return { triggered: false, queued: true, reason: 'cooldown' };
     }
     const budgetWindowMs = Number.isFinite(fastRenewWindowMs) && fastRenewWindowMs > 0 ? fastRenewWindowMs : 120_000;
     const budgetMax = Number.isInteger(fastRenewMaxPerWindow) && fastRenewMaxPerWindow >= 1 ? fastRenewMaxPerWindow : 2;
@@ -807,6 +847,10 @@ export function createProductionProxyController({
     }
     if (fastRenewTimestamps.length >= budgetMax) {
       return { triggered: false, reason: 'rate_limited' };
+    }
+    if (fastRenewDeferredTimer !== null) {
+      cancelSchedule(fastRenewDeferredTimer);
+      fastRenewDeferredTimer = null;
     }
     lastFastRenewAtMs = t;
     fastRenewTimestamps.push(t);
@@ -1044,7 +1088,6 @@ export function createProductionProxyController({
       const envDigest = (typeof envelope?.exitPoolDigest === 'string' && /^[a-f0-9]{64}$/.test(envelope.exitPoolDigest))
         ? envelope.exitPoolDigest
         : (auth?.getLastExitPoolDigest?.() || null);
-      if (envDigest) lastObservedExitPoolDigest = envDigest;
       audit('production_config_verified', {
         requestId: envelope.requestId, configRevision: envelope.configRevision,
         bindingRevision: envelope.bindingRevision,
@@ -1065,6 +1108,7 @@ export function createProductionProxyController({
         stop();
         return;
       }
+      if (envDigest) lastObservedExitPoolDigest = envDigest;
       try {
         onExitPoolUpdated?.(envelope.exitPool || [], {
           bindingRevision: envelope.bindingRevision,
@@ -1306,7 +1350,9 @@ export function createProductionProxyController({
   }
 
   async function start() {
-    if (pending || proxy.isRunning()) throw fail('PROXY_ALREADY_RUNNING', '连接已在进行中。');
+    if (pending || proxy.isRunning() || proxy.status?.()?.state === 'reloading') {
+      throw fail('PROXY_ALREADY_RUNNING', '连接已在进行中。');
+    }
     const activeBinary = resolveActiveBinary();
     if (!activeBinary || !hasBinary(activeBinary)) {
       const unavailable = fail('PROXY_BINARY_UNAVAILABLE', '本机内核不可用。');
@@ -1348,7 +1394,6 @@ export function createProductionProxyController({
       const envDigest = (typeof envelope?.exitPoolDigest === 'string' && /^[a-f0-9]{64}$/.test(envelope.exitPoolDigest))
         ? envelope.exitPoolDigest
         : (auth?.getLastExitPoolDigest?.() || null);
-      if (envDigest) lastObservedExitPoolDigest = envDigest;
       audit('production_config_verified', {
         requestId: envelope.requestId, configRevision: envelope.configRevision,
         bindingRevision: envelope.bindingRevision,
@@ -1362,6 +1407,7 @@ export function createProductionProxyController({
         configPath,
         expiresAt: envelope.expiresAt,
       });
+      if (envDigest) lastObservedExitPoolDigest = envDigest;
       try {
         onExitPoolUpdated?.(envelope.exitPool || [], {
           bindingRevision: envelope.bindingRevision,

@@ -27,27 +27,60 @@ const MSIX_EXECUTION_ALIAS_RE = /^[A-Za-z]:\\Users\\[^\\/:*?"<>|]+\\AppData\\Loc
 const MSIX_PACKAGE_FAMILY_SUBDIR_RE = /^(?:openai\.codex|claude)_[^\\/:*?"<>|]+$/i;
 const MSIX_ALLOWED_ALIAS_NAMES = new Set(['chatgpt-desktop.exe', 'codex-desktop.exe', 'claude-desktop.exe']);
 
+export const MSIX_FORBIDDEN_CAGE_ENV_KEYS = Object.freeze(new Set([
+  'USERPROFILE',
+  'HOME',
+  'APPDATA',
+  'LOCALAPPDATA',
+  'TEMP',
+  'TMP',
+  'TMPDIR',
+  'USERNAME',
+  'USER',
+  'COMPUTERNAME',
+  'HOSTNAME',
+  'KEYCHAIN_PATH',
+]));
+
 // Strictly non-secret environment variables that may be forwarded to the packaged
 // MSIX helper child process. Credentials/tokens must NEVER be persisted here.
 export const MSIX_JOB_SAFE_ENV_KEYS = Object.freeze([
-  ...SAFE_LAUNCH_PROXY_ENV_KEYS,
-  ...SAFE_LAUNCH_GEO_ENV_KEYS,
-  'CODEX_HOME',
-  'CLAUDE_CONFIG_DIR',
+  ...new Set([
+    ...SAFE_LAUNCH_PROXY_ENV_KEYS,
+    ...SAFE_LAUNCH_GEO_ENV_KEYS,
+    'CODEX_HOME',
+    'CLAUDE_CONFIG_DIR',
+    'XDG_CONFIG_HOME',
+    'XDG_DATA_HOME',
+    'XDG_CACHE_HOME',
+    'GIT_CONFIG_GLOBAL',
+  ]),
 ]);
 
 const safeEnvKeySet = new Set(MSIX_JOB_SAFE_ENV_KEYS);
 const fail = (code, message) => Object.assign(new Error(message), { code });
+
+export function stripForbiddenMsixEnv(rawEnv = {}) {
+  const out = {};
+  if (!rawEnv || typeof rawEnv !== 'object' || Array.isArray(rawEnv)) return out;
+  for (const [key, value] of Object.entries(rawEnv)) {
+    if (typeof key !== 'string' || !key) continue;
+    if (MSIX_FORBIDDEN_CAGE_ENV_KEYS.has(key.toUpperCase())) continue;
+    if (typeof value !== 'string') continue;
+    out[key] = value;
+  }
+  return out;
+}
 
 function hasControlChars(value) {
   return typeof value !== 'string' || /[\u0000\r\n]/.test(value);
 }
 
 /**
- * Returns the fixed ASCII temporary directory for MSIX launch jobs.
+ * Returns the fixed non-VFS ASCII directory under host HOME for MSIX launch jobs.
  */
 export function getDefaultMsixJobDir() {
-  return path.join(os.tmpdir(), 'dingtu-msix-jobs');
+  return path.join(os.homedir(), '.dingtu-runtime', 'msix-jobs');
 }
 
 /**
@@ -118,6 +151,10 @@ export function isAllowedMsixArg(arg) {
     const dirVal = arg.slice('--user-data-dir='.length).trim();
     return dirVal.length > 0 && !/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(dirVal);
   }
+  if (arg.startsWith('--extensions-dir=')) {
+    const dirVal = arg.slice('--extensions-dir='.length).trim();
+    return dirVal.length > 0 && !/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(dirVal);
+  }
   return false;
 }
 
@@ -150,6 +187,7 @@ export function filterMsixSafeEnv(rawEnv = {}) {
   const out = {};
   if (!rawEnv || typeof rawEnv !== 'object' || Array.isArray(rawEnv)) return out;
   for (const [key, value] of Object.entries(rawEnv)) {
+    if (MSIX_FORBIDDEN_CAGE_ENV_KEYS.has(key.toUpperCase())) continue;
     if (!safeEnvKeySet.has(key)) continue;
     if (typeof value !== 'string' || hasControlChars(value)) continue;
     out[key] = value;

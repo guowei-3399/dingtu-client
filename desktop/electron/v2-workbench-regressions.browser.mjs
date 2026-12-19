@@ -1579,7 +1579,7 @@ try {
     return {
       mainWidth: mainEl ? Math.round(mainEl.getBoundingClientRect().width) : 0,
       noOverflow: document.documentElement.scrollWidth <= window.innerWidth,
-      aboutVersion: document.body.innerText.includes('v0.2.7'),
+      aboutVersion: document.body.innerText.includes('v0.2.8'),
       hasTwoColumnsSideBySide: Boolean(leftRect && rightRect && rightRect.left > leftRect.left + 100 && Math.abs(leftRect.top - rightRect.top) < 40),
       metricCards,
       copyBtns,
@@ -3032,7 +3032,7 @@ try {
   assert.ok((await v156Page.locator('.exit-binding-pill.is-standby').count()) >= 1, 'failover standby pill must appear even with 1 primary');
   assert.equal(await v156Page.locator('[data-action="change-exit-binding"]').count(), 0, '1 primary + 1 standby failover still hides manual primary selector');
 
-  // v0.2.7 regression: US-US prefix dedup + 4-tier quota sorting across desc and asc
+  // v0.2.8 regression: US-US prefix dedup + 4-tier quota sorting across desc and asc
   await v156Page.evaluate(async () => {
     const twoPrimariesPool = {
       mode: 'multi_exit',

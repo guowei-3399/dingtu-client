@@ -159,6 +159,19 @@ async function createWindow() {
     webPreferences: { preload: path.join(here, 'preload.cjs'), additionalArguments: [...preloadArguments], contextIsolation: true, sandbox: true, nodeIntegration: false, webSecurity: true },
   });
   mainWindow = win;
+  if (!globalThis.__dingtuMainCspInstalled && session?.defaultSession?.webRequest?.onHeadersReceived) {
+    globalThis.__dingtuMainCspInstalled = true;
+    const MAIN_WINDOW_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none';";
+    session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+      if (!mainWindow || mainWindow.isDestroyed() || details.webContentsId !== mainWindow.webContents?.id) {
+        callback({ cancel: false });
+        return;
+      }
+      const nextHeaders = { ...(details.responseHeaders || {}) };
+      nextHeaders['Content-Security-Policy'] = [MAIN_WINDOW_CSP];
+      callback({ responseHeaders: nextHeaders });
+    });
+  }
   win.once('ready-to-show', () => win.show());
   win.on('closed', () => { if (mainWindow === win) mainWindow = null; });
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));

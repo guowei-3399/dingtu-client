@@ -35,7 +35,7 @@ const readArgs = (kind, args) => {
  * factory must be the fixed-path control client; no renderer object is passed
  * into this module. The store is an OS-backed device-session store.
  */
-export function createDeviceAuthHost({ platform, appVersion = '0.2.7', deviceName = '定途桌面端', store, createClient, openExternal, onSessionInvalid, onSessionRefreshed, onAudit, onTelemetryEvent = null, onLatencySample = null, startLoopback = startPkceLoopback, now = Date.now, keyPair, callbackTimeoutMs, tunnelMinAccessTtlMs = 180_000 } = {}) {
+export function createDeviceAuthHost({ platform, appVersion = '0.2.8', deviceName = '定途桌面端', store, createClient, openExternal, onSessionInvalid, onSessionRefreshed, onAudit, onTelemetryEvent = null, onLatencySample = null, startLoopback = startPkceLoopback, now = Date.now, keyPair, callbackTimeoutMs, tunnelMinAccessTtlMs = 180_000 } = {}) {
   if (!platforms.has(platform) || typeof appVersion !== 'string' || !appVersion || typeof deviceName !== 'string' || !deviceName.trim() || !store || typeof store.load !== 'function' || typeof store.save !== 'function' || typeof store.clear !== 'function' || typeof store.available !== 'function' || typeof createClient !== 'function' || typeof openExternal !== 'function') throw fail('DEVICE_AUTH_CONFIGURATION_INVALID');
   if ((onSessionInvalid !== undefined && typeof onSessionInvalid !== 'function')
       || (onSessionRefreshed !== undefined && typeof onSessionRefreshed !== 'function')
@@ -293,7 +293,7 @@ export function createDeviceAuthHost({ platform, appVersion = '0.2.7', deviceNam
     try { await ensureSession(); } catch (error) { if (kind === 'me') audit('account_read_failed', { status: error?.status, code: error?.code, requestId: error?.requestId }); throw error; }
     const readEpoch = epoch, deviceId = record?.device?.id, usedToken = record?.session?.accessToken;
     const options = readArgs(kind, args);
-    const methods = { me: 'getMe', entitlements: 'getEntitlements', members: 'getMembers', identities: 'getIdentities', overview: 'getOverview', catalog: 'getCatalog', relays: 'getRelays', devices: 'listDevices', tunnelStatus: 'getTunnelStatus', tunnelConfig: 'getTunnelConfig' };
+    const methods = { me: 'getMe', entitlements: 'getEntitlements', members: 'getMembers', identities: 'getIdentities', overview: 'getOverview', marketingHub: 'getMarketingHub', catalog: 'getCatalog', relays: 'getRelays', devices: 'listDevices', tunnelStatus: 'getTunnelStatus', tunnelConfig: 'getTunnelConfig' };
     const method = methods[kind]; if (!method || typeof client()[method] !== 'function') throw fail('READ_NOT_ALLOWED', '读取类型不在允许范围内。');
     const execRead = tok => {
       const api = client(tok);

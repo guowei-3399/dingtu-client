@@ -165,7 +165,7 @@ contextBridge.exposeInMainWorld('NoyaDesktop', Object.freeze({
   } }),
   portal: Object.freeze({
     open(target) {
-      if (typeof target !== 'string' || !['recharge', 'pricing', 'console', 'register', 'renew', 'topup'].includes(target)) {
+      if (typeof target !== 'string' || !['recharge', 'pricing', 'console', 'register', 'renew', 'topup', 'community', 'socialBounty'].includes(target)) {
         throw new Error('Invalid Noya desktop portal target');
       }
       return ipcRenderer.invoke('noya:desktop', { operation: 'portal.open', target });
@@ -203,7 +203,7 @@ contextBridge.exposeInMainWorld('NoyaDesktop', Object.freeze({
     },
   }),
   read(kind, args = {}) {
-    if (typeof kind !== 'string' || !/^(?:me|entitlements|members|identities|overview|catalog|relays|devices|tunnelStatus)$/.test(kind)) throw new Error('Invalid Noya desktop read');
+    if (typeof kind !== 'string' || !/^(?:me|entitlements|members|identities|overview|marketingHub|catalog|relays|devices|tunnelStatus)$/.test(kind)) throw new Error('Invalid Noya desktop read');
     return ipcRenderer.invoke('noya:desktop', { operation: 'read', kind, args });
   },
 }));

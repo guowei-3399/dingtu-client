@@ -332,3 +332,37 @@ test('all third-party TUN interface names remain non-physical without exempting 
   assert.equal(conflictMac.thirdPartyTun.detected, true);
   assert.deepEqual(conflictMac.thirdPartyTun.interfaces, ['utun4']);
 });
+
+test('DESK-NET-P2-4: detector sets routeProbeFailed: true when OS route probe fails and false on success', async () => {
+  const failing = createHostNetworkTopologyDetector({
+    platform: 'win32',
+    cacheTtlMs: 0,
+    networkInterfaces: () => ({
+      '以太网': [{ family: 'IPv4', address: '192.168.1.4', internal: false }],
+    }),
+    execFileAsync: async cmd => {
+      if (/route\.exe$/i.test(cmd)) throw new Error('route access denied');
+      return { stdout: '' };
+    },
+  });
+  const failedSnap = await failing.probe({ forceRefresh: true });
+  assert.equal(failedSnap.routeProbeFailed, true);
+  assert.equal(failedSnap.physicalSource, 'none');
+
+  const succeeding = createHostNetworkTopologyDetector({
+    platform: 'win32',
+    cacheTtlMs: 0,
+    networkInterfaces: () => ({
+      '以太网': [{ family: 'IPv4', address: '192.168.1.4', internal: false }],
+    }),
+    execFileAsync: async cmd => {
+      if (/route\.exe$/i.test(cmd)) {
+        return { stdout: 'Active Routes:\n  0.0.0.0 0.0.0.0 192.168.1.1 192.168.1.4 25\n' };
+      }
+      return { stdout: '' };
+    },
+  });
+  const okSnap = await succeeding.probe({ forceRefresh: true });
+  assert.equal(okSnap.routeProbeFailed, false);
+  assert.equal(okSnap.physicalInterface, '以太网');
+});

@@ -22,6 +22,7 @@ export const CLIENT_PATHS = Object.freeze({
   members: '/api/v1/tenants/me/members',
   identities: '/api/v1/tenants/me/identities',
   overview: '/api/v1/assistant/overview',
+  marketingHub: '/api/v1/client/marketing-hub',
   catalog: '/api/v1/client/catalog',
   relays: '/api/v1/client/relays',
   authorize: '/api/v1/client/authorize',
@@ -356,7 +357,14 @@ export function createControlClient({ baseUrl, fetch: fetchImpl = directFetch, t
       } catch {}
       if (response.redirected || response.status >= 300 && response.status < 400) fail('INVALID_RESPONSE', '控制面重定向已被拒绝。');
       let payload = null;
-      try { payload = response.status === 204 ? null : await response.json(); } catch { fail('INVALID_RESPONSE', '服务返回格式无效。', { status: response.status }); }
+      try {
+        payload = response.status === 204 ? null : await response.json();
+      } catch {
+        if (response.status === 502 || response.status === 503 || response.status === 504) {
+          fail('SERVICE_UNAVAILABLE', '服务暂时不可用，请稍后重试。', { status: response.status });
+        }
+        fail('INVALID_RESPONSE', '服务返回格式无效。', { status: response.status });
+      }
       if (!response.ok) { const problem = readProblem(payload, response.status, response.headers?.get?.('X-Request-Id')); fail(problem.code, problem.message, { status: response.status, requestId: problem.requestId, details: problem.details }); }
       if (expectedStatus !== undefined && response.status !== expectedStatus) fail('INVALID_RESPONSE', '服务响应状态无效。', { status: response.status });
       const projected = payload === null ? null : safeResponse(payload, response.status);
@@ -400,6 +408,7 @@ export function createControlClient({ baseUrl, fetch: fetchImpl = directFetch, t
     async getEntitlements() { return request(CLIENT_PATHS.entitlements); },
     async getMembers() { return request(CLIENT_PATHS.members); },
     async getOverview() { return request(CLIENT_PATHS.overview); },
+    async getMarketingHub() { return request(CLIENT_PATHS.marketingHub); },
     async getIdentities(options = {}) {
       if (!object(options) || Object.keys(options).some(key => !['limit', 'cursor'].includes(key))) fail('VALIDATION_ERROR', '身份目录参数无效。');
       const query = new URLSearchParams();

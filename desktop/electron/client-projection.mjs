@@ -393,6 +393,7 @@ export function projectClientRead(kind, payload) {
     case 'catalog': return projectCatalog(payload);
     case 'relays': return projectRelayDirectory(payload);
     case 'overview': return projectOverview(payload);
+    case 'marketingHub': return projectMarketingHub(payload);
     case 'devices':
       ownKeys(payload, ['devices']); if (!Array.isArray(payload.devices) || payload.devices.length > 200) projectionError();
       return { devices: payload.devices.map(device => {
@@ -739,6 +740,212 @@ export function projectPublicSiteConfig(payload) {
       minimumVersion,
       updatedAt,
       platforms,
+    },
+  };
+}
+
+
+const marketingForbiddenKeyRe = /token|secret|cookie|password/i;
+const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/i;
+
+function assertNoMarketingSecrets(value, depth = 0) {
+  if (depth > 12 || value === null || value === undefined || typeof value !== 'object') return;
+  if (Array.isArray(value)) {
+    for (const item of value) assertNoMarketingSecrets(item, depth + 1);
+    return;
+  }
+  for (const [k, v] of Object.entries(value)) {
+    if (marketingForbiddenKeyRe.test(k)) projectionError();
+    assertNoMarketingSecrets(v, depth + 1);
+  }
+}
+
+function sanitizeMarketingHttpsUrl(raw) {
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (!text(raw, 2048)) return null;
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeMarketingQrUrl(raw) {
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  if (trimmed.length <= 262144 && SAFE_DATA_IMAGE_RE.test(trimmed)) {
+    return trimmed;
+  }
+  if (trimmed.length <= 2048 && trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+    return trimmed;
+  }
+  return sanitizeMarketingHttpsUrl(trimmed);
+}
+
+/**
+ * Defensive renderer projection for `/api/v1/client/marketing-hub` (§52.2 item 5).
+ * Rejects unauthorized secret/token/cookie/password keys while ignoring unknown
+ * forward-compatible fields and validating image/join URLs.
+ */
+export function projectMarketingHub(payload) {
+  if (!object(payload) || (payload.data_source !== undefined && payload.data_source !== 'real')) {
+    projectionError();
+  }
+  assertNoMarketingSecrets(payload);
+
+  const optTextOrNull = (val, max = 256) => {
+    if (val === undefined || val === null) return null;
+    if (!text(val, max, true)) projectionError();
+    const trimmed = val.trim();
+    return trimmed || null;
+  };
+  const nonNegIntOrZero = val => {
+    if (val === undefined || val === null) return 0;
+    if (!integer(val) || val < 0) projectionError();
+    return val;
+  };
+  const nonNegNumOrZero = val => {
+    if (val === undefined || val === null) return 0;
+    if (typeof val !== 'number' || !Number.isFinite(val) || val < 0) projectionError();
+    return val;
+  };
+  const optNullableNonNegNum = val => {
+    if (val === undefined || val === null) return null;
+    if (typeof val !== 'number' || !Number.isFinite(val) || val < 0) projectionError();
+    return val;
+  };
+
+  let referralCode = '';
+  if (payload.referralCode !== undefined && payload.referralCode !== null) {
+    if (!text(payload.referralCode, 64, true)) projectionError();
+    referralCode = payload.referralCode.trim();
+  }
+  const pendingRewardDays = nonNegNumOrZero(payload.pendingRewardDays);
+
+  let referralConfig = {
+    enabled: false,
+    friendDiscountPercent: 0,
+    inviterRewardDays: 0,
+    inviterRewardTrafficGib: 0,
+  };
+  if (payload.referralConfig !== undefined && payload.referralConfig !== null) {
+    if (!object(payload.referralConfig)) projectionError();
+    const rc = payload.referralConfig;
+    if (rc.enabled !== undefined && typeof rc.enabled !== 'boolean') projectionError();
+    const pct = rc.friendDiscountPercent === undefined || rc.friendDiscountPercent === null
+      ? 0
+      : (integer(rc.friendDiscountPercent) && rc.friendDiscountPercent >= 0 && rc.friendDiscountPercent <= 99
+        ? rc.friendDiscountPercent
+        : projectionError());
+    referralConfig = {
+      enabled: Boolean(rc.enabled),
+      friendDiscountPercent: pct,
+      inviterRewardDays: nonNegIntOrZero(rc.inviterRewardDays),
+      inviterRewardTrafficGib: nonNegNumOrZero(rc.inviterRewardTrafficGib),
+    };
+  }
+
+  let stats = {
+    totalInvited: 0,
+    pendingCount: 0,
+    rewardedCount: 0,
+    totalRewardedDays: 0,
+    totalRewardedBytes: 0,
+  };
+  if (payload.stats !== undefined && payload.stats !== null) {
+    if (!object(payload.stats)) projectionError();
+    const st = payload.stats;
+    stats = {
+      totalInvited: nonNegIntOrZero(st.totalInvited),
+      pendingCount: nonNegIntOrZero(st.pendingCount),
+      rewardedCount: nonNegIntOrZero(st.rewardedCount),
+      totalRewardedDays: nonNegNumOrZero(st.totalRewardedDays),
+      totalRewardedBytes: nonNegNumOrZero(st.totalRewardedBytes),
+    };
+  }
+
+  let bountyCampaigns = [];
+  if (payload.bountyCampaigns !== undefined && payload.bountyCampaigns !== null) {
+    if (!Array.isArray(payload.bountyCampaigns) || payload.bountyCampaigns.length > 32) projectionError();
+    bountyCampaigns = payload.bountyCampaigns.map(camp => {
+      if (!object(camp) || !text(camp.id, 128) || !text(camp.title, 200) || !text(camp.status, 32) || !text(camp.rewardKind, 64)) {
+        projectionError();
+      }
+      if (!Array.isArray(camp.allowedPlatforms) || camp.allowedPlatforms.length > 32
+        || !camp.allowedPlatforms.every(p => text(p, 64))) {
+        projectionError();
+      }
+      if (camp.eligibleForCustomer !== undefined && typeof camp.eligibleForCustomer !== 'boolean') {
+        projectionError();
+      }
+      return {
+        id: camp.id.trim(),
+        slug: optTextOrNull(camp.slug, 128) || '',
+        title: camp.title.trim(),
+        status: camp.status.trim(),
+        allowedPlatforms: camp.allowedPlatforms.map(p => p.trim()),
+        approvalMode: optTextOrNull(camp.approvalMode, 32) || 'manual',
+        rewardKind: camp.rewardKind.trim(),
+        rewardPlanCode: optTextOrNull(camp.rewardPlanCode, 64),
+        rewardPlanDisplayName: optTextOrNull(camp.rewardPlanDisplayName, 120),
+        rewardDays: optNullableNonNegNum(camp.rewardDays),
+        rewardTrafficGib: optNullableNonNegNum(camp.rewardTrafficGib),
+        rewardTrafficValidDays: optNullableNonNegNum(camp.rewardTrafficValidDays),
+        maxClaimsPerCustomer: nonNegIntOrZero(camp.maxClaimsPerCustomer),
+        utmCampaign: optTextOrNull(camp.utmCampaign, 128) || '',
+        myUsedClaims: nonNegIntOrZero(camp.myUsedClaims),
+        eligibleForCustomer: camp.eligibleForCustomer !== false,
+      };
+    });
+  }
+
+  let qqGroup = null;
+  let wechatGroup = null;
+  if (payload.communities !== undefined && payload.communities !== null) {
+    if (!object(payload.communities)) projectionError();
+    const rawQq = payload.communities.qqGroup;
+    if (rawQq !== undefined && rawQq !== null) {
+      if (!object(rawQq)) projectionError();
+      if (rawQq.enabled !== undefined && typeof rawQq.enabled !== 'boolean') projectionError();
+      qqGroup = {
+        enabled: Boolean(rawQq.enabled),
+        groupName: optTextOrNull(rawQq.groupName, 120),
+        groupNumber: optTextOrNull(rawQq.groupNumber, 64),
+        joinUrl: sanitizeMarketingHttpsUrl(rawQq.joinUrl),
+        qrImageUrl: sanitizeMarketingQrUrl(rawQq.qrImageUrl),
+        verifyTip: optTextOrNull(rawQq.verifyTip, 256),
+        perkTitle: optTextOrNull(rawQq.perkTitle, 120),
+        perkPromoCode: optTextOrNull(rawQq.perkPromoCode, 64),
+      };
+    }
+    const rawWx = payload.communities.wechatGroup;
+    if (rawWx !== undefined && rawWx !== null) {
+      if (!object(rawWx)) projectionError();
+      if (rawWx.enabled !== undefined && typeof rawWx.enabled !== 'boolean') projectionError();
+      wechatGroup = {
+        enabled: Boolean(rawWx.enabled),
+        groupName: optTextOrNull(rawWx.groupName, 120),
+        qrImageUrl: sanitizeMarketingQrUrl(rawWx.qrImageUrl),
+        fallbackId: optTextOrNull(rawWx.fallbackId, 64),
+        qrExpiresNote: optTextOrNull(rawWx.qrExpiresNote, 200),
+      };
+    }
+  }
+
+  return {
+    data_source: 'real',
+    referralCode,
+    pendingRewardDays,
+    referralConfig,
+    stats,
+    bountyCampaigns,
+    communities: {
+      qqGroup,
+      wechatGroup,
     },
   };
 }

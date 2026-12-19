@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   projectClientRead,
+  projectMarketingHub,
   projectTelemetrySyncResult,
   projectTicketDetail,
   projectTicketList,
@@ -515,6 +516,102 @@ test('projectTicketList accepts null, omitted, and valid nextCursor while reject
   ]) {
     assert.throws(
       () => projectTicketList({ data_source: 'real', tickets: [], nextCursor: badCursor }),
+      { code: 'INVALID_RESPONSE' },
+    );
+  }
+});
+
+test('projectMarketingHub / projectClientRead("marketingHub") rejects secret keys, sanitizes URLs, and ignores forward-compatible fields', () => {
+  const projected = projectClientRead('marketingHub', {
+    data_source: 'real',
+    latestVersions: { windows: '0.2.8' },
+    referralCode: 'DINGTU9X',
+    pendingRewardDays: 7,
+    futureServerBadge: 'ignored-forward-compat',
+    referralConfig: {
+      enabled: true,
+      friendDiscountPercent: 10,
+      inviterRewardDays: 7,
+      inviterRewardTrafficGib: 30,
+      futurePolicyFlag: true,
+    },
+    stats: {
+      totalInvited: 4,
+      pendingCount: 1,
+      rewardedCount: 3,
+      totalRewardedDays: 21,
+      totalRewardedBytes: 32212254720,
+    },
+    bountyCampaigns: [{
+      id: 'bounty-1',
+      slug: 'share-v164',
+      title: '全网实测种草有礼',
+      status: 'active',
+      allowedPlatforms: ['xiaohongshu', 'bilibili'],
+      approvalMode: 'auto_agent',
+      rewardKind: 'subscription_extend',
+      rewardPlanCode: null,
+      rewardPlanDisplayName: null,
+      rewardDays: 7,
+      rewardTrafficGib: null,
+      rewardTrafficValidDays: null,
+      maxClaimsPerCustomer: 3,
+      utmCampaign: 'share_v164',
+      myUsedClaims: 1,
+      eligibleForCustomer: true,
+      extraServerField: 'ok',
+    }],
+    communities: {
+      qqGroup: {
+        enabled: true,
+        groupName: '定途交流群',
+        groupNumber: '12345678',
+        joinUrl: 'https://qm.qq.com/q/valid',
+        qrImageUrl: '/assets/branding/qq-qr.png',
+        verifyTip: '备注注册邮箱',
+        perkTitle: '首单优惠券',
+        perkPromoCode: 'DT888',
+      },
+      wechatGroup: {
+        enabled: true,
+        groupName: '微信交流群',
+        qrImageUrl: 'data:image/png;base64,iVBORw0KGgo=',
+        fallbackId: 'dingtu-helper',
+        qrExpiresNote: '7天有效',
+      },
+    },
+  });
+  assert.equal(projected.referralCode, 'DINGTU9X');
+  assert.equal(projected.referralConfig.friendDiscountPercent, 10);
+  assert.equal(projected.bountyCampaigns[0].title, '全网实测种草有礼');
+  assert.equal(projected.communities.qqGroup.qrImageUrl, '/assets/branding/qq-qr.png');
+  assert.equal(projected.communities.qqGroup.joinUrl, 'https://qm.qq.com/q/valid');
+  assert.equal(projected.communities.wechatGroup.qrImageUrl, 'data:image/png;base64,iVBORw0KGgo=');
+  assert.equal(projected.futureServerBadge, undefined);
+
+  // Unsafe URL schemes in qrImageUrl / joinUrl are sanitized to null
+  const sanitized = projectMarketingHub({
+    data_source: 'real',
+    communities: {
+      qqGroup: {
+        enabled: true,
+        joinUrl: 'javascript:alert(1)',
+        qrImageUrl: 'data:image/svg+xml;base64,PHN2Zz4=',
+      },
+      wechatGroup: {
+        enabled: true,
+        qrImageUrl: 'http://insecure.example/qr.png',
+      },
+    },
+  });
+  assert.equal(sanitized.communities.qqGroup.joinUrl, null);
+  assert.equal(sanitized.communities.qqGroup.qrImageUrl, null);
+  assert.equal(sanitized.communities.wechatGroup.qrImageUrl, null);
+
+  // Secret keys anywhere in payload reject with INVALID_RESPONSE
+  for (const keyName of ['token', 'secret', 'cookie', 'password']) {
+    assert.throws(
+      () => projectMarketingHub({ data_source: 'real', communities: { nested: { [keyName]: 'leak' } } }),
       { code: 'INVALID_RESPONSE' },
     );
   }

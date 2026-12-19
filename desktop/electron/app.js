@@ -54,7 +54,7 @@ function saveAccountPageSize(size){
   try{localStorageHandle?.setItem(ACCOUNT_PAGE_SIZE_KEY,String(valid));}catch{}
   return valid;
 }
-let state={page:'connection',platform:'windows',permissionGranted:false,selectedApp:'codex',scenario:'normal',status:'disconnected',hasConnectionAction:false,step:0,adopted:false,connectedAt:null,settings:{startup:false,autoConnect:true,notify:true},theme:'light',appCategory:'全部',appSearch:'',libraryExpanded:false,activeWorkspaceApp:null,workspaceTab:'accounts',accountViewMode:'cards',accountSearch:'',accountFilter:'all',accountTierFilter:'all',accountTagFilter:'all',accountGroupFilter:'all',accountSort:'quota',accountSortDir:'desc',selectedAccountIds:[],accountPage:1,accountPageSize:loadAccountPageSize(),infoCalloutCollapsed:false,fingerprintCollapsed:false,privacyMask:false,platformDropdownOpen:false,expandedSwitchHistory:{},overviewSpareIndexByApp:{},usageRange:'30d',usageGranularity:'day',usageType:'all',usageModel:'all',usageWorkspace:'all',usageTrendMetric:'totalTokens',usageSearch:'',autoRefreshMinutes:0,ticketStatusFilter:'all',selectedTicketId:null,totpTab:'saved',totpSearch:'',totpInputDraft:'',totpNameDraft:'',totpSelectedIds:[],oauthFlow:null,addModalAppId:null,addModalTab:'oauth',pinnedApps:loadPinnedApps()};
+let state={page:'connection',platform:'windows',permissionGranted:false,selectedApp:'codex',scenario:'normal',status:'disconnected',hasConnectionAction:false,step:0,adopted:false,connectedAt:null,settings:{startup:false,autoConnect:true,notify:true},theme:'light',appCategory:'全部',appSearch:'',libraryExpanded:false,activeWorkspaceApp:null,workspaceTab:'accounts',accountViewMode:'cards',accountSearch:'',accountFilter:'all',accountTierFilter:'all',accountTagFilter:'all',accountGroupFilter:'all',accountSort:'quota',accountSortDir:'desc',selectedAccountIds:[],accountPage:1,accountPageSize:loadAccountPageSize(),infoCalloutCollapsed:false,fingerprintCollapsed:false,privacyMask:false,platformDropdownOpen:false,cockpitBannerSlide:0,cockpitBannerQrOpen:false,cockpitBannerCopiedKey:'',expandedSwitchHistory:{},overviewSpareIndexByApp:{},usageRange:'30d',usageGranularity:'day',usageType:'all',usageModel:'all',usageWorkspace:'all',usageTrendMetric:'totalTokens',usageSearch:'',autoRefreshMinutes:0,ticketStatusFilter:'all',selectedTicketId:null,totpTab:'saved',totpSearch:'',totpInputDraft:'',totpNameDraft:'',totpSelectedIds:[],oauthFlow:null,addModalAppId:null,addModalTab:'oauth',pinnedApps:loadPinnedApps()};
 let connectionToken=0,toastTimer;
 if(!data.mainSite&&catalogApi?.previewApps)localTools.configureAppDirectory(catalogApi.previewApps());
 const preferenceStore=localTools.createPreferences(localStorageHandle);
@@ -162,13 +162,13 @@ async function copyDiagnostic(){const generation=authGeneration;const json=diagn
 function downloadDiagnostic(){const blob=new Blob([diagnosticJSON()],{type:'application/json;charset=utf-8'});const url=URL.createObjectURL(blob);const anchor=document.createElement('a');anchor.href=url;anchor.download='dingtu-assistant-diagnostic.json';document.body.append(anchor);anchor.click();anchor.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);notify('已生成本地诊断文件，未上传数据。')}
 
 const interactions=globalThis.DingtuInteractions||{};
-const DESKTOP_CLIENT_VERSION='0.2.7';
+const DESKTOP_CLIENT_VERSION='0.2.8';
 const DISMISSED_ANN_KEY='dingtu-dismissed-announcement-v1';
 const DISMISSED_UPD_KEY='dingtu-dismissed-update-v1';
 let desktopAuthBusy=false;
 const isMainSite=data.mainSite;const allowSettingsAuthPrompt=isMainSite&&(['','4174'].includes(location.port));
 const authState={phase:isMainSite?'loading':'preview',user:null,csrfToken:null,expiresAt:null,error:'',syncError:'',logoutBusy:false};
-const accountOverview={phase:'idle',data:null,error:'',entitlement:null,entitlementError:'',identityDirectory:null,identityDirectoryError:'',identityDirectoryLoading:false};
+const accountOverview={phase:'idle',data:null,error:'',entitlement:null,entitlementError:'',identityDirectory:null,identityDirectoryError:'',identityDirectoryLoading:false,marketingHub:null};
 const workbench={envMode:'safe_tunnel',webContainerEngine:'electron',switchingWebEngine:false,antigravityComposerCapsule:false,togglingComposerCapsule:false,codexComposerCapsule:false,togglingCodexCapsule:false,floatingQuotaCard:false,togglingFloatingCard:false,strictExitDensityCap:false,togglingExitDensityCap:false,exitPoolStatus:null,launchPaths:{},recycleItems:[],exitGeo:null,localConflictHint:null,dismissedConflictHintKey:'',hostConflict:null,dismissedHostConflictKey:'',switchingMode:false,launchingApp:null,switchingAndLaunching:null,agentProfiles:[],browserInstances:[],relays:[],relaysPhase:'idle',relaysError:'',accounts:[],activeByApp:{},nextSlotByApp:{},detectedApps:{},groups:[],refreshingQuota:false,refreshingAccountKey:null,verifyingAccountKey:null,manualVerifyExpanded:{},manualVerifyInputs:{},importingApp:null,switchingAccount:null,useManagedAcceleration:true,usageByApp:{},usageLoading:false,wakeupTasks:[],wakeupHistory:[],telemetryStatus:null,telemetrySyncing:false,tickets:[],ticketsLoading:false,activeTicketDetail:null,totpSaved:[],totpHistory:[],totpLiveResult:null};
 let pendingNotInstalledContext=null;
 let pendingMsixRetryContext=null;
@@ -192,7 +192,7 @@ function resetInboxAndPrefs(){
   Object.assign(notificationPrefsState,{loading:false,savingKey:null,preferences:{emailTicketUpdates:true,emailSubscriptionNotices:true,emailQuotaWarnings:true,emailEnterpriseNotices:true},lockedCategories:['device_security','exit_ip','account_security','subscription_expired'],loaded:false,error:''});
   bindingChangeNotice=null;
 }
-function resetAccountOverview(){++accountBoundary;++overviewRequest;Object.assign(accountOverview,{phase:'idle',data:null,error:'',entitlement:null,entitlementError:'',identityDirectory:null,identityDirectoryError:'',identityDirectoryLoading:false});Object.assign(workbench,{exitGeo:null,exitPoolStatus:null,launchingApp:null,switchingAndLaunching:null,agentProfiles:[],browserInstances:[],relays:[],relaysPhase:'idle',relaysError:'',accounts:[],activeByApp:{},nextSlotByApp:{},groups:[],refreshingQuota:false,refreshingAccountKey:null,verifyingAccountKey:null,manualVerifyExpanded:{},manualVerifyInputs:{},importingApp:null,switchingAccount:null,usageByApp:{},usageLoading:false,wakeupTasks:[],wakeupHistory:[],telemetryStatus:null,telemetrySyncing:false,tickets:[],ticketsLoading:false,activeTicketDetail:null});resetInboxAndPrefs();credentialPool.bindScope(null);credentialPoolAvailable=false;}
+function resetAccountOverview(){++accountBoundary;++overviewRequest;Object.assign(accountOverview,{phase:'idle',data:null,error:'',entitlement:null,entitlementError:'',identityDirectory:null,identityDirectoryError:'',identityDirectoryLoading:false,marketingHub:null});Object.assign(workbench,{exitGeo:null,exitPoolStatus:null,launchingApp:null,switchingAndLaunching:null,agentProfiles:[],browserInstances:[],relays:[],relaysPhase:'idle',relaysError:'',accounts:[],activeByApp:{},nextSlotByApp:{},groups:[],refreshingQuota:false,refreshingAccountKey:null,verifyingAccountKey:null,manualVerifyExpanded:{},manualVerifyInputs:{},importingApp:null,switchingAccount:null,usageByApp:{},usageLoading:false,wakeupTasks:[],wakeupHistory:[],telemetryStatus:null,telemetrySyncing:false,tickets:[],ticketsLoading:false,activeTicketDetail:null});resetInboxAndPrefs();credentialPool.bindScope(null);credentialPoolAvailable=false;}
 let pendingSubscriptionPrompt=null;
 const sessionShownSubPrompts=new Set();
 let subscriptionGuidanceContext={mode:null,classified:null,busy:false};
@@ -388,6 +388,8 @@ function openPortalTarget(target,fallbackPath='/console'){
     topup:'已在系统浏览器打开定途官网流量增购页面。',
     pricing:'已在系统浏览器打开定途官网套餐介绍页面。',
     console:'已在系统浏览器打开定途官网用户中心。',
+    community:'已在系统浏览器打开定途官网社区与福利页面。',
+    socialBounty:'已在系统浏览器打开定途官网种草悬赏页面。',
   };
   if(globalThis.NoyaDesktop?.portal?.open){
     void globalThis.NoyaDesktop.portal.open(target).then(res=>{
@@ -1447,6 +1449,278 @@ function renderRunningInstanceQuotaKpiCard(selectedCommon){
   const sub=`${acctName} · ${q0?.label||'月度/积分配额'}（无 5h 窗口）`;
   return `<div class="cockpit-kpi-card" data-kpi-running-quota="cycle">${headHtml}<strong${!Number.isFinite(q0?.remainingPct)?' style="font-size:19px;"':''}>${escapeHTML(mainText)}</strong><small style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHTML(sub)}">${escapeHTML(sub)}</small></div>`;
 }
+const PREVIEW_MARKETING_HUB={
+  data_source:'real',
+  referralCode:'DINGTU9X',
+  pendingRewardDays:0,
+  referralConfig:{enabled:true,friendDiscountPercent:10,inviterRewardDays:7,inviterRewardTrafficGib:30},
+  stats:{totalInvited:2,pendingCount:1,rewardedCount:1,totalRewardedDays:7,totalRewardedBytes:32212254720},
+  bountyCampaigns:[{
+    id:'preview-bounty-1',
+    slug:'share-2026',
+    title:'全网实测种草有礼',
+    status:'active',
+    allowedPlatforms:['xiaohongshu','bilibili','zhihu','juejin'],
+    approvalMode:'auto_agent',
+    rewardKind:'subscription_extend',
+    rewardPlanCode:null,
+    rewardPlanDisplayName:null,
+    rewardDays:7,
+    rewardTrafficGib:null,
+    rewardTrafficValidDays:null,
+    maxClaimsPerCustomer:3,
+    utmCampaign:'share_2026',
+    myUsedClaims:1,
+    eligibleForCustomer:true,
+  }],
+  communities:{
+    qqGroup:{enabled:true,groupName:'定途用户交流群',groupNumber:'100860001',joinUrl:'https://dingtu.noyapi.cn/console?tab=community',qrImageUrl:null,verifyTip:'进群凭福利码领专属权益',perkTitle:'进群福利',perkPromoCode:'DTQUN90'},
+    wechatGroup:null,
+  },
+};
+const REWARD_PLATFORM_LABELS={xiaohongshu:'小红书',douyin:'抖音',bilibili:'B站',zhihu:'知乎',juejin:'掘金',csdn:'CSDN',x:'X',youtube:'YouTube',other_https:'公开网页'};
+function formatRewardDiscountLabel(pct){
+  const safePct=Number.isFinite(pct)?Math.max(0,Math.min(99,pct)):10;
+  const foldRaw=(100-safePct)/10;
+  const fold=Number.isInteger(foldRaw)?String(foldRaw):foldRaw.toFixed(1).replace(/\.0$/,'');
+  return `${fold} 折`;
+}
+function formatRewardGib(bytes){
+  if(!Number.isFinite(bytes)||bytes<=0)return '0 GiB';
+  const gib=bytes/1073741824;
+  return `${Number.isInteger(gib)?gib:gib.toFixed(1)} GiB`;
+}
+function formatBountyRewardShort(camp){
+  if(!camp)return '';
+  if(camp.rewardKind==='plan_grant')return `${camp.rewardDays??7} 天${camp.rewardPlanDisplayName||camp.rewardPlanCode||'会员套餐'}`;
+  if(camp.rewardKind==='traffic_topup')return `+${camp.rewardTrafficGib??0} GiB 流量（${camp.rewardTrafficValidDays??30} 天）`;
+  return `订阅顺延 +${camp.rewardDays??0} 天`;
+}
+function resolvePortalAssetUrl(raw){
+  if(typeof raw!=='string'||!raw.trim())return null;
+  const clean=raw.trim();
+  if(clean.startsWith('/')&&!clean.startsWith('//'))return `https://dingtu.noyapi.cn${clean}`;
+  return clean;
+}
+const COCKPIT_CAROUSEL_DWELL_MS=6000;
+let cockpitCarouselTimer=null,cockpitCarouselHover=false,cockpitCarouselFocus=false,cockpitWheelLastAt=0,cockpitCopyTimer=null,cockpitListenersBound=false;
+function stopCockpitCarouselTimer(){
+  if(cockpitCarouselTimer){clearInterval(cockpitCarouselTimer);cockpitCarouselTimer=null;}
+}
+function applyCockpitBannerSlide(nextSlide){
+  const slide=Number(nextSlide)===1?1:0;
+  state.cockpitBannerSlide=slide;
+  if(slide===0&&state.cockpitBannerQrOpen)state.cockpitBannerQrOpen=false;
+  const root=document.querySelector('.cockpit-top-carousel');
+  if(!root)return false;
+  root.dataset.activeSlide=String(slide);
+  const track=root.querySelector('.cockpit-carousel-track');
+  if(track)track.style.transform=`translateX(${slide===1?'-50%':'0%'})`;
+  root.querySelectorAll('[data-action="switch-cockpit-banner"]').forEach(btn=>{
+    const active=Number(btn.dataset.slide)===slide;
+    btn.classList.toggle('active',active);
+    if(btn.hasAttribute('aria-pressed'))btn.setAttribute('aria-pressed',String(active));
+  });
+  if(slide===0){
+    const qr=root.querySelector('[data-cockpit-qr-overlay]');
+    if(qr)qr.hidden=true;
+  }
+  return true;
+}
+function syncCockpitCarouselTimer(){
+  if(!cockpitListenersBound){
+    const mainEl=document.getElementById('main-content');
+    if(mainEl){
+      cockpitListenersBound=true;
+      mainEl.addEventListener('pointerover',event=>{
+        if(event.target.closest?.('.cockpit-top-carousel'))cockpitCarouselHover=true;
+      });
+      mainEl.addEventListener('pointerout',event=>{
+        const car=event.target.closest?.('.cockpit-top-carousel');
+        if(car&&(!event.relatedTarget||!car.contains(event.relatedTarget)))cockpitCarouselHover=false;
+      });
+      mainEl.addEventListener('focusin',event=>{
+        if(event.target.closest?.('.cockpit-top-carousel'))cockpitCarouselFocus=true;
+      });
+      mainEl.addEventListener('focusout',event=>{
+        const car=event.target.closest?.('.cockpit-top-carousel');
+        if(car&&(!event.relatedTarget||!car.contains(event.relatedTarget)))cockpitCarouselFocus=false;
+      });
+      mainEl.addEventListener('wheel',event=>{
+        if(!event.target.closest?.('.cockpit-top-carousel'))return;
+        if(Math.abs(event.deltaX)<=Math.abs(event.deltaY)||Math.abs(event.deltaX)<=18)return;
+        const now=Date.now();
+        if(now-cockpitWheelLastAt<450)return;
+        cockpitWheelLastAt=now;
+        const next=event.deltaX>0?1:0;
+        if(next!==state.cockpitBannerSlide){
+          applyCockpitBannerSlide(next);
+          syncCockpitCarouselTimer();
+        }
+      },{passive:true});
+    }
+  }
+  stopCockpitCarouselTimer();
+  if(state.page!=='connection'||state.libraryExpanded||state.activeWorkspaceApp)return;
+  if(!document.querySelector('.cockpit-top-carousel'))return;
+  if(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches)return;
+  cockpitCarouselTimer=setInterval(()=>{
+    if(cockpitCarouselHover||cockpitCarouselFocus||state.cockpitBannerQrOpen||document.hidden)return;
+    if(state.page!=='connection'||state.libraryExpanded||state.activeWorkspaceApp||!document.querySelector('.cockpit-top-carousel')){
+      stopCockpitCarouselTimer();
+      return;
+    }
+    applyCockpitBannerSlide(state.cockpitBannerSlide===0?1:0);
+  },COCKPIT_CAROUSEL_DWELL_MS);
+}
+function renderCockpitTopCarousel(kpiStrip){
+  const hub=accountOverview.marketingHub||(!globalThis.NoyaDesktop&&!isMainSite?PREVIEW_MARKETING_HUB:null);
+  if(!hub)return kpiStrip;
+  const refCfg=hub.referralConfig||{};
+  const referralEnabled=Boolean(refCfg.enabled&&hub.referralCode);
+  const campaigns=Array.isArray(hub.bountyCampaigns)?hub.bountyCampaigns:[];
+  const activeBounty=campaigns.find(c=>c&&c.status==='active')||campaigns[0]||null;
+  const bountyEnabled=Boolean(activeBounty);
+  const qq=hub.communities?.qqGroup?.enabled?hub.communities.qqGroup:null;
+  const wechat=hub.communities?.wechatGroup?.enabled?hub.communities.wechatGroup:null;
+  const communityEnabled=Boolean(qq||wechat);
+  const enabledCount=[referralEnabled,bountyEnabled,communityEnabled].filter(Boolean).length;
+  if(!enabledCount)return kpiStrip;
+
+  const slide=state.cockpitBannerSlide===1?1:0;
+  const copiedKey=state.cockpitBannerCopiedKey||'';
+  const origin='https://dingtu.noyapi.cn';
+  const discountLabel=formatRewardDiscountLabel(refCfg.friendDiscountPercent??10);
+  const inviterDays=Number(refCfg.inviterRewardDays??0)||0;
+  const inviterGib=Number(refCfg.inviterRewardTrafficGib??0)||0;
+  const stats=hub.stats||{totalInvited:0,pendingCount:0,rewardedCount:0,totalRewardedDays:0,totalRewardedBytes:0};
+  const pendingRewardDays=Number(hub.pendingRewardDays??0)||0;
+  const inviteLink=hub.referralCode?`${origin}/register?ref=${hub.referralCode}`:'';
+  const invitePitch=hub.referralCode?`我一直在用定途（Dingtu）独立出口 + AI 应用沙箱工作台，用我的专属链接注册个人账号，首单立享 ${discountLabel}：${inviteLink}`:'';
+  const remainClaims=activeBounty?Math.max(0,(Number(activeBounty.maxClaimsPerCustomer)||0)-(Number(activeBounty.myUsedClaims)||0)):0;
+
+  const hasEarnings=stats.totalRewardedDays>0||stats.totalRewardedBytes>0||stats.pendingCount>0||pendingRewardDays>0;
+  const pillParts=[];
+  if(hasEarnings){
+    if(stats.totalRewardedDays>0||stats.totalRewardedBytes>0)pillParts.push(`累计已赚 +${stats.totalRewardedDays} 天 · +${formatRewardGib(stats.totalRewardedBytes)}`);
+    if(stats.pendingCount>0)pillParts.push(`${stats.pendingCount} 人待首付`);
+    if(pendingRewardDays>0)pillParts.push(`待兑现 +${pendingRewardDays} 天`);
+  }else{
+    if(referralEnabled)pillParts.push(`好友首单 ${discountLabel}`);
+    if(bountyEnabled&&remainClaims>0)pillParts.push(`${remainClaims} 次种草可领`);
+    if(qq?.perkPromoCode)pillParts.push('群福利码可用');
+  }
+  const aggPillText=pillParts.join(' · ');
+
+  let cardsHtml='';
+  if(referralEnabled){
+    const refRightTop=stats.pendingCount>0?`待首付 ${stats.pendingCount} 人`:(pendingRewardDays>0?`待兑现 +${pendingRewardDays} 天`:`已邀 ${stats.totalInvited} · 成单 ${stats.rewardedCount}`);
+    cardsHtml+=`<section class="cockpit-reward-card" data-reward-card="referral">
+      <div class="cockpit-reward-head">
+        <div class="cockpit-reward-kicker">邀友无限返奖 · 个人首单 ${escapeHTML(discountLabel)}</div>
+        <span class="cockpit-reward-badge is-emerald">${isEnterpriseUser()?'仅限个人首单':'上不封顶'}</span>
+      </div>
+      <div class="cockpit-reward-mid">
+        <div class="cockpit-reward-metric"><strong>+${inviterDays} 天</strong><span class="cockpit-reward-accent">+${inviterGib} GiB</span><small>/ 每人</small></div>
+        <div class="cockpit-reward-inline-kv">
+          <div class="cockpit-reward-inline-kv-row">${escapeHTML(refRightTop)}</div>
+          <div class="cockpit-reward-inline-kv-row"><span>推荐码</span><strong class="cockpit-reward-accent">${escapeHTML(hub.referralCode)}</strong></div>
+        </div>
+      </div>
+      <div class="cockpit-reward-actions">
+        <button type="button" class="button primary compact" style="flex:1;" data-action="copy-cockpit-reward" data-copy-key="ref-pitch" data-copy-value="${escapeHTML(invitePitch)}" data-copy-label="推荐口令">${copiedKey==='ref-pitch'?'✓ 口令已复制':'一键复制 '+escapeHTML(discountLabel)+' 推荐口令'}</button>
+        <button type="button" class="button secondary compact" data-action="copy-cockpit-reward" data-copy-key="ref-link" data-copy-value="${escapeHTML(inviteLink)}" data-copy-label="邀请链接">${copiedKey==='ref-link'?'✓ 链接已复制':'复制链接'}</button>
+      </div>
+    </section>`;
+  }
+  if(bountyEnabled&&activeBounty){
+    const platformsList=(activeBounty.allowedPlatforms||[]).slice(0,4).map(p=>REWARD_PLATFORM_LABELS[p]||p).join(' / ')||'全平台';
+    const bParams=new URLSearchParams();
+    if(refCfg.enabled!==false&&hub.referralCode)bParams.set('ref',hub.referralCode);
+    bParams.set('utm_source',(activeBounty.allowedPlatforms&&activeBounty.allowedPlatforms[0])||'other_https');
+    bParams.set('utm_medium','bounty');
+    if(activeBounty.utmCampaign)bParams.set('utm_campaign',activeBounty.utmCampaign);
+    const bountyUrl=`${origin}/register?${bParams.toString()}`;
+    const quotaChip=Number(activeBounty.maxClaimsPerCustomer)>0?`<span class="cockpit-reward-badge">可领 ${remainClaims}/${activeBounty.maxClaimsPerCustomer}</span>`:'';
+    cardsHtml+=`<section class="cockpit-reward-card" data-reward-card="bounty">
+      <div class="cockpit-reward-head">
+        <div class="cockpit-reward-kicker" title="${escapeHTML(activeBounty.title)}">${escapeHTML(activeBounty.title)}</div>
+        <div class="cockpit-reward-badges">
+          ${quotaChip}
+          <span class="cockpit-reward-badge is-amber">${activeBounty.approvalMode==='auto_agent'?'AI 秒审':'人工复核'}</span>
+        </div>
+      </div>
+      <div class="cockpit-reward-bounty-body">
+        <div class="cockpit-reward-bounty-row"><span>单篇奖励 <strong class="cockpit-reward-accent">${escapeHTML(formatBountyRewardShort(activeBounty))}</strong></span></div>
+        <div class="cockpit-reward-bounty-row"><span class="cockpit-reward-platforms" title="${escapeHTML(platformsList)}">${escapeHTML(platformsList)}</span><strong class="cockpit-reward-green" style="flex-shrink:0;">${activeBounty.eligibleForCustomer!==false?'可叠加邀友':'查看资格'}</strong></div>
+      </div>
+      <div class="cockpit-reward-actions">
+        <button type="button" class="button secondary compact" style="flex:1;" data-action="copy-bounty-and-open" data-bounty-url="${escapeHTML(bountyUrl)}">${copiedKey==='bounty-go'?'✓ 推广链已复制 · 正在跳转':'复制种草链 · 去交作业 →'}</button>
+      </div>
+    </section>`;
+  }
+  if(communityEnabled){
+    const communityTags=[qq?'QQ':null,wechat?'微信':null].filter(Boolean).join('/')||'社群';
+    const rawQr=qq?.qrImageUrl||wechat?.qrImageUrl||null;
+    const qrSrc=resolvePortalAssetUrl(rawQr);
+    const commRightRows=[];
+    if(qq?.groupNumber)commRightRows.push(`<div class="cockpit-reward-inline-kv-row"><span>QQ 群</span><code>${escapeHTML(qq.groupNumber)}</code></div>`);
+    if(qq?.perkPromoCode)commRightRows.push(`<div class="cockpit-reward-inline-kv-row"><span>群福利码</span><code class="cockpit-reward-green">${escapeHTML(qq.perkPromoCode)}</code></div>`);
+    if(!commRightRows.length&&wechat?.fallbackId)commRightRows.push(`<div class="cockpit-reward-inline-kv-row"><span>备用微信</span><code>${escapeHTML(wechat.fallbackId)}</code></div>`);
+    if(!commRightRows.length)commRightRows.push(`<div class="cockpit-reward-inline-kv-row"><strong>${escapeHTML(qq?.groupName||wechat?.groupName||'官方用户交流群')}</strong></div>`);
+    cardsHtml+=`<section class="cockpit-reward-card" data-reward-card="community">
+      <div class="cockpit-reward-head">
+        <div class="cockpit-reward-kicker">官方群 · 专属券</div>
+        <span class="cockpit-reward-badge">${escapeHTML(communityTags)}</span>
+      </div>
+      <div class="cockpit-reward-mid">
+        <div class="cockpit-reward-metric">${qq?.perkPromoCode?'<strong>1 张</strong><small>进群待领</small>':`<strong>${qq&&wechat?'双群已开':'社群已开'}</strong><small>版本通知</small>`}</div>
+        <div class="cockpit-reward-inline-kv">${commRightRows.join('')}</div>
+      </div>
+      <div class="cockpit-reward-actions">
+        ${qrSrc?`<button type="button" class="button secondary compact" data-action="toggle-cockpit-qr" aria-expanded="${Boolean(state.cockpitBannerQrOpen)}">${svg('qr')}扫码进群</button>`:''}
+        ${qq?.perkPromoCode?`<button type="button" class="button secondary compact" style="flex:1;" data-action="copy-cockpit-reward" data-copy-key="perk-code" data-copy-value="${escapeHTML(qq.perkPromoCode)}" data-copy-label="群福利码">${copiedKey==='perk-code'?'✓ 已复制':'复制福利码'}</button>`:(qq?.groupNumber?`<button type="button" class="button secondary compact" style="flex:1;" data-action="copy-cockpit-reward" data-copy-key="qq-num" data-copy-value="${escapeHTML(qq.groupNumber)}" data-copy-label="QQ 群号">${copiedKey==='qq-num'?'✓ 已复制':'复制群号'}</button>`:(wechat?.fallbackId?`<button type="button" class="button secondary compact" style="flex:1;" data-action="copy-cockpit-reward" data-copy-key="wx-id" data-copy-value="${escapeHTML(wechat.fallbackId)}" data-copy-label="备用微信号">${copiedKey==='wx-id'?'✓ 已复制':'复制微信号'}</button>`:`<button type="button" class="button secondary compact" style="flex:1;" data-action="open-portal-community">进入社群</button>`))}
+      </div>
+    </section>`;
+  }
+
+  const qrRaw=qq?.qrImageUrl||wechat?.qrImageUrl||null;
+  const qrResolved=resolvePortalAssetUrl(qrRaw);
+  const qrOverlayHtml=(state.cockpitBannerQrOpen&&qrResolved)?`<div class="cockpit-qr-overlay" data-cockpit-qr-overlay role="dialog" aria-label="官方交流群二维码">
+    <img src="${escapeHTML(qrResolved)}" alt="${qq?.qrImageUrl?'官方 QQ 群二维码':'官方微信群二维码'}">
+    <div class="cockpit-qr-meta">
+      <strong>${escapeHTML(qq?.groupName||wechat?.groupName||'官方交流群活码')}</strong>
+      <span>${escapeHTML(qq?.verifyTip||wechat?.qrExpiresNote||'扫码进群领新版推送与专属券')}</span>
+    </div>
+    <button type="button" class="button secondary compact" data-action="close-cockpit-qr" aria-label="关闭二维码预览">${svg('close')}</button>
+  </div>`:'';
+
+  return `<section class="cockpit-top-carousel" data-active-slide="${slide}" aria-label="工作台指标与福利激励切换">
+    <div class="cockpit-carousel-bar">
+      <div class="cockpit-carousel-tabs">
+        <button type="button" class="cockpit-carousel-tab${slide===0?' active':''}" data-action="switch-cockpit-banner" data-slide="0" aria-pressed="${slide===0}">工作台概览</button>
+        <button type="button" class="cockpit-carousel-tab${slide===1?' active':''}" data-action="switch-cockpit-banner" data-slide="1" aria-pressed="${slide===1}">福利与裂变激励</button>
+        ${aggPillText?`<span class="cockpit-carousel-summary-pill">${escapeHTML(aggPillText)}</span>`:''}
+      </div>
+      <div class="cockpit-carousel-controls">
+        <button type="button" class="cockpit-carousel-link" data-action="open-portal-community">查看完整规则 →</button>
+        <button type="button" class="cockpit-carousel-arrow" data-action="step-cockpit-banner" data-delta="-1" aria-label="上一屏">${svg('chevron-left')}</button>
+        <div class="cockpit-carousel-dots" aria-hidden="true">
+          <button type="button" class="cockpit-carousel-dot${slide===0?' active':''}" data-action="switch-cockpit-banner" data-slide="0" tabindex="-1"></button>
+          <button type="button" class="cockpit-carousel-dot${slide===1?' active':''}" data-action="switch-cockpit-banner" data-slide="1" tabindex="-1"></button>
+        </div>
+        <button type="button" class="cockpit-carousel-arrow" data-action="step-cockpit-banner" data-delta="1" aria-label="下一屏">${svg('chevron-right')}</button>
+      </div>
+    </div>
+    <div class="cockpit-carousel-viewport">
+      <div class="cockpit-carousel-track" style="transform:translateX(${slide===1?'-50%':'0%'})">
+        <div class="cockpit-carousel-slide" data-slide-index="0">${kpiStrip}</div>
+        <div class="cockpit-carousel-slide" data-slide-index="1"><div class="cockpit-rewards-strip" data-card-count="${enabledCount}" aria-label="福利与裂变激励池">${cardsHtml}</div></div>
+      </div>
+    </div>
+    ${qrOverlayHtml}
+  </section>`;
+}
 function cockpitOverviewPage(){
   const pinned=resolvedPinnedApps();
   const canOperate=globalThis.NoyaDesktop?Boolean(authState.user)&&isSafeEnvReady():!isMainSite&&(workbench.envMode==='own_network'||isConnected());
@@ -1461,6 +1735,7 @@ function cockpitOverviewPage(){
     <div class="cockpit-kpi-card"><span>${svg('layers')}当前运行实例</span><strong>${runningCount}</strong><small>${workbench.envMode==='own_network'?'自有网络隔离运行':'专属安全容器 / 独立配置目录'}</small></div>
     ${renderRunningInstanceQuotaKpiCard(selectedCommon)}
   </div>`;
+  const topBannerHtml=renderCockpitTopCarousel(kpiStrip);
   const commonBarHtml=`<section class="common-tools-section" aria-label="常用工具快捷切换">
     <div class="section-heading"><h2>常用工具</h2><button type="button" class="text-button" data-action="toggle-app-library" style="min-height:28px;font-size:12.5px;">全部应用 →</button></div>
     <div class="common-tools-bar" role="listbox" aria-label="选择常用工具">
@@ -1667,7 +1942,7 @@ function cockpitOverviewPage(){
         <button class="icon-button home-theme" data-action="toggle-theme" aria-label="${state.theme==='dark'?'切换浅色主题':'切换深色主题'}">${svg(state.theme==='dark'?'sun':'moon')}</button>
       </div>
     </header>
-    ${kpiStrip}
+    ${topBannerHtml}
     ${commonBarHtml}
     ${selectedWorkbenchHtml}
     <div class="section-heading"><h2>接入概览</h2><span>全部常用接入应用一览 · 点击上方工具切换详细状态或点击管理进入账号面板</span></div>
@@ -2191,7 +2466,7 @@ function appWorkspacePage(app){
       </div>
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
         ${quietChannelStatusPill()}
-        <span class="cockpit-version-pill">桌面版 v0.2.7</span>
+        <span class="cockpit-version-pill">桌面版 v0.2.8</span>
         <button type="button" class="plaza-pin-btn ${isPinned?'pinned':''}" data-toggle-pin="${escapeHTML(app.id)}">${isPinned?'✓ 已在常用':'+ 加入常用'}</button>
       </div>
     </div>
@@ -2389,12 +2664,16 @@ async function loadOverview(){
   const boundary=accountBoundary,request=++overviewRequest,user=authState.user;
   Object.assign(accountOverview,{phase:'loading',data:null,error:'',entitlement:null,entitlementError:'',identityDirectory:null,identityDirectoryError:'',identityDirectoryLoading:false});render();
   try{
-    const [summaryResult,entitlementResult,identityResult]=await Promise.allSettled([data.overview(),data.entitlements(),data.identities()]);
+    const marketingPromise=globalThis.NoyaDesktop?.read
+      ? globalThis.NoyaDesktop.read('marketingHub').then(r=>(r?.ok?r.value:null)).catch(()=>null)
+      : Promise.resolve(null);
+    const [summaryResult,entitlementResult,identityResult,marketingResult]=await Promise.allSettled([data.overview(),data.entitlements(),data.identities(),marketingPromise]);
     if(summaryResult.status==='rejected')throw summaryResult.reason;
     const summary=summaryResult.value;
     if(boundary!==accountBoundary||request!==overviewRequest||authState.user?.id!==user.id)return;
     if(summary.customer.type!==user.customerType||summary.customer.role!==user.memberRole||(user.memberRole==='member'&&summary.identities.some(item=>item.assignedUserId!==user.id)))throw new data.ApiError(200,'INVALID_RESPONSE','账号资源权限与当前会话不一致，请刷新账号。');
     accountOverview.data=summary;accountOverview.phase='ready';
+    if(marketingResult?.status==='fulfilled'&&marketingResult.value)accountOverview.marketingHub=marketingResult.value;
     if(entitlementResult.status==='fulfilled'){
       const entitlement=entitlementResult.value;
       if(entitlement.customer.id!==summary.customer.id||entitlement.customer.type!==user.customerType||entitlement.customer.memberRole!==user.memberRole)throw new data.ApiError(200,'INVALID_RESPONSE','流量权益权限与当前会话不一致，请刷新账号。');
@@ -2416,7 +2695,7 @@ async function loadOverview(){
     evaluateAndMaybePromptSubscription({trigger:'overview'});
   }
 }
-function settingsInventory(){const row=(title,copy,value)=>'<div class="setting-row"><div><strong>'+title+'</strong><p>'+copy+'</p></div><span class="setting-value">'+value+'</span></div>';const summary=accountOverview.data;const ent=accountOverview.entitlement?.entitlement;const tv=resolveTrafficView(ent,summary);const traffic=tv.remaining!==null?`剩余 ${tv.primary}`:(tv.limit!==null?tv.primary:'未开通');const quota=summary?`${traffic} · ${summary.subscription.primaryIpQuota??'未提供'} 主出口 · ${summary.subscription.standbyIpQuota??'未提供'} 备用`:'点击上方刷新';const devices=escapeHTML(formatDevicesSummary(summary));const egress=summary?.egress?.binding==='server'?'服务端管理':'待接入';return '<section class="settings-section">'+groupHeading('套餐与设备','user','blue')+row('流量与到期','额度摘要、周期用量、重置日期与套餐到期时间',quota)+row('设备与客户端','已授权设备、在线客户端、套餐上限与撤销授权',devices)+'</section><section class="settings-section">'+groupHeading('网络与保护','shield','purple')+row('入口与重连','自动优选入口；网络恢复后重连，保持已绑定出口','已内置')+'<div class="setting-row"><div><strong>出口与备用策略</strong><p>独立 IP、备用池、故障切换与粘性由服务端统一控制</p></div><span class="setting-value">'+egress+'</span></div></section><section class="settings-section">'+groupHeading('应用与维护','grid','green')+row('应用接入','常用应用工作台与独立配置目录','连接页管理')+row('客户端版本','离线便携版本 · MIT 开源许可','v0.2.7')+row('日志与隐私','当前可导出本机脱敏诊断；不会上传账号凭据','本机诊断可用')+'</section>'}
+function settingsInventory(){const row=(title,copy,value)=>'<div class="setting-row"><div><strong>'+title+'</strong><p>'+copy+'</p></div><span class="setting-value">'+value+'</span></div>';const summary=accountOverview.data;const ent=accountOverview.entitlement?.entitlement;const tv=resolveTrafficView(ent,summary);const traffic=tv.remaining!==null?`剩余 ${tv.primary}`:(tv.limit!==null?tv.primary:'未开通');const quota=summary?`${traffic} · ${summary.subscription.primaryIpQuota??'未提供'} 主出口 · ${summary.subscription.standbyIpQuota??'未提供'} 备用`:'点击上方刷新';const devices=escapeHTML(formatDevicesSummary(summary));const egress=summary?.egress?.binding==='server'?'服务端管理':'待接入';return '<section class="settings-section">'+groupHeading('套餐与设备','user','blue')+row('流量与到期','额度摘要、周期用量、重置日期与套餐到期时间',quota)+row('设备与客户端','已授权设备、在线客户端、套餐上限与撤销授权',devices)+'</section><section class="settings-section">'+groupHeading('网络与保护','shield','purple')+row('入口与重连','自动优选入口；网络恢复后重连，保持已绑定出口','已内置')+'<div class="setting-row"><div><strong>出口与备用策略</strong><p>独立 IP、备用池、故障切换与粘性由服务端统一控制</p></div><span class="setting-value">'+egress+'</span></div></section><section class="settings-section">'+groupHeading('应用与维护','grid','green')+row('应用接入','常用应用工作台与独立配置目录','连接页管理')+row('客户端版本','离线便携版本 · MIT 开源许可','v0.2.8')+row('日志与隐私','当前可导出本机脱敏诊断；不会上传账号凭据','本机诊断可用')+'</section>'}
 function settingsPage(){
   if(!authState.user)return heading('我的','账号与设备设置。')+accountPanel();
   const isDesktop=Boolean(globalThis.NoyaDesktop);
@@ -2452,7 +2731,7 @@ function settingsPage(){
   const startupCopy=isDesktop?'偏好将保存在本机配置中（开机自启将在后续版本开放）。':'偏好可保存，原生客户端接入前不执行开机启动。';
   const autoConnectCopy=platform().mobile?'偏好可保存；原生权限与后台能力待接入。':(isDesktop?'偏好将保存在本机配置中（自动连接将在后续版本开放）。':'偏好可保存；当前不会自动建立真实连接。');
   const saveNoteCopy=storageAvailable?(isDesktop?'本机偏好已保存至客户端本地配置。':'偏好保存在此浏览器，刷新后保留。不会执行系统开机启动或自动连接。'):(isDesktop?'本地存储不可用，偏好仅临时生效。':'浏览器存储不可用，偏好仅临时生效。');
-  return heading('我的','定途账号、网络接入方式与本机偏好设置。')+accountPanel()+renderTelemetrySyncBar()+`<section class="settings-section" aria-label="连接与通道">${groupHeading('通道与出口','shield','purple')}${envRowHtml}${webEngineRowHtml}${composerCapsuleRowHtml}${codexCapsuleRowHtml}${floatingCardRowHtml}${strictDensityRowHtml}<div class="setting-row"><div><strong>优先使用后台托管加速通道</strong><p>启用后，启动支持的 AI 工具时自动选择更稳定的连接路径，无需手动配置。</p></div><button class="switch" role="switch" aria-checked="${accelChecked}" aria-label="优先使用后台托管加速通道" data-toggle-acceleration></button></div><button class="setting-help-row" data-page="egress"><span><strong>出口与备用节点详情</strong><small>查看当前分配的专属出口、身份绑定与备用池状态</small></span>${svg('arrow')}</button></section>`+overviewSection()+credentialPoolSection()+settingsInventory()+renderNotificationPreferencesSection()+`<section class="settings-section">${groupHeading('连接偏好','network','blue')}${platform().mobile?'':switchRow('startup','登录系统后启动',startupCopy)}${switchRow('autoConnect',platform().mobile?'打开助手后自动连接':'启动后自动连接',autoConnectCopy)}${switchRow('notify','连接异常时通知','暂停时仍记本机事件，但不新增未读提醒。')}</section><section class="settings-section">${groupHeading('外观','sun','purple')}<div class="setting-row"><div><strong>界面主题</strong><p>手机默认深色，Windows / Mac 默认浅色。</p></div><div class="theme-options" aria-label="界面主题"><button class="theme-option ${state.theme==='light'?'selected':''}" data-theme-choice="light" aria-pressed="${state.theme==='light'}">${svg('sun')}浅色</button><button class="theme-option ${state.theme==='dark'?'selected':''}" data-theme-choice="dark" aria-pressed="${state.theme==='dark'}">${svg('moon')}深色</button></div></div></section><section class="settings-section">${groupHeading('帮助与说明','help','green')}<button class="setting-help-row" data-page="tickets"><span><strong>工单支持</strong><small>提交故障工单（附带本机脱敏诊断）与查看运营回复</small></span>${svg('arrow')}</button><button class="setting-help-row" data-page="notifications"><span><strong>本机通知</strong><small>${localEvents.unreadCount()} 条未读，仅本页面的本地事件</small></span>${svg('arrow')}</button><button class="setting-help-row" data-page="help"><span><strong>帮助与故障排查</strong><small>开始使用、官方入口与常见问题</small></span>${svg('arrow')}</button><button class="setting-help-row" data-page="diagnostics"><span><strong>本机诊断</strong><small>脱敏 JSON 下载与复制，不上传</small></span>${svg('arrow')}</button><button class="setting-help-row" data-action="permission-help"><span><strong>系统网络权限</strong><small>${platform().label} 授权流程说明</small></span>${svg('arrow')}</button><button class="setting-help-row" data-action="replay-launch"><span><strong>重播开屏</strong><small>查看品牌字稿与开屏动画</small></span>${svg('arrow')}</button><div class="setting-row"><div><strong>关于定途客户端</strong><p>${isDesktop?'定途 AI 应用工作台 · MIT 开源底座（本机入口 127.0.0.1:17899）':'UI 交互原型，无真实网络客户端功能。'}</p></div><span class="setting-value">${isDesktop?'v0.2.7':'UI 原型'}</span></div></section><button class="text-button restore-preferences" data-action="reset-preferences">恢复本助手默认偏好</button><p class="settings-save-note" role="status">${saveNoteCopy}</p>`;
+  return heading('我的','定途账号、网络接入方式与本机偏好设置。')+accountPanel()+renderTelemetrySyncBar()+`<section class="settings-section" aria-label="连接与通道">${groupHeading('通道与出口','shield','purple')}${envRowHtml}${webEngineRowHtml}${composerCapsuleRowHtml}${codexCapsuleRowHtml}${floatingCardRowHtml}${strictDensityRowHtml}<div class="setting-row"><div><strong>优先使用后台托管加速通道</strong><p>启用后，启动支持的 AI 工具时自动选择更稳定的连接路径，无需手动配置。</p></div><button class="switch" role="switch" aria-checked="${accelChecked}" aria-label="优先使用后台托管加速通道" data-toggle-acceleration></button></div><button class="setting-help-row" data-page="egress"><span><strong>出口与备用节点详情</strong><small>查看当前分配的专属出口、身份绑定与备用池状态</small></span>${svg('arrow')}</button></section>`+overviewSection()+credentialPoolSection()+settingsInventory()+renderNotificationPreferencesSection()+`<section class="settings-section">${groupHeading('连接偏好','network','blue')}${platform().mobile?'':switchRow('startup','登录系统后启动',startupCopy)}${switchRow('autoConnect',platform().mobile?'打开助手后自动连接':'启动后自动连接',autoConnectCopy)}${switchRow('notify','连接异常时通知','暂停时仍记本机事件，但不新增未读提醒。')}</section><section class="settings-section">${groupHeading('外观','sun','purple')}<div class="setting-row"><div><strong>界面主题</strong><p>手机默认深色，Windows / Mac 默认浅色。</p></div><div class="theme-options" aria-label="界面主题"><button class="theme-option ${state.theme==='light'?'selected':''}" data-theme-choice="light" aria-pressed="${state.theme==='light'}">${svg('sun')}浅色</button><button class="theme-option ${state.theme==='dark'?'selected':''}" data-theme-choice="dark" aria-pressed="${state.theme==='dark'}">${svg('moon')}深色</button></div></div></section><section class="settings-section">${groupHeading('帮助与说明','help','green')}<button class="setting-help-row" data-page="tickets"><span><strong>工单支持</strong><small>提交故障工单（附带本机脱敏诊断）与查看运营回复</small></span>${svg('arrow')}</button><button class="setting-help-row" data-page="notifications"><span><strong>本机通知</strong><small>${localEvents.unreadCount()} 条未读，仅本页面的本地事件</small></span>${svg('arrow')}</button><button class="setting-help-row" data-page="help"><span><strong>帮助与故障排查</strong><small>开始使用、官方入口与常见问题</small></span>${svg('arrow')}</button><button class="setting-help-row" data-page="diagnostics"><span><strong>本机诊断</strong><small>脱敏 JSON 下载与复制，不上传</small></span>${svg('arrow')}</button><button class="setting-help-row" data-action="permission-help"><span><strong>系统网络权限</strong><small>${platform().label} 授权流程说明</small></span>${svg('arrow')}</button><button class="setting-help-row" data-action="replay-launch"><span><strong>重播开屏</strong><small>查看品牌字稿与开屏动画</small></span>${svg('arrow')}</button><div class="setting-row"><div><strong>关于定途客户端</strong><p>${isDesktop?'定途 AI 应用工作台 · MIT 开源底座（本机入口 127.0.0.1:17899）':'UI 交互原型，无真实网络客户端功能。'}</p></div><span class="setting-value">${isDesktop?'v0.2.8':'UI 原型'}</span></div></section><button class="text-button restore-preferences" data-action="reset-preferences">恢复本助手默认偏好</button><p class="settings-save-note" role="status">${saveNoteCopy}</p>`;
 }
 
 const TICKET_STATUS_META={
@@ -2721,7 +3000,7 @@ function ensureTotpTimer(){
   },1000);
 }
 
-function render(){const main=document.getElementById('main-content');const focused=document.activeElement;let focusTarget=null;if(focused&&main.contains(focused)){for(const attr of ['data-focus-key','data-action','data-select-app','data-overview-select-app','data-setting','data-theme-choice','data-page','data-category','data-open-workspace','data-workspace-tab','data-account-filter','data-account-view','data-toggle-pin','data-totp-tab']){const value=focused.getAttribute(attr);if(value!==null){focusTarget={attr,value,start:focused.selectionStart,end:focused.selectionEnd};break}}}main.classList.toggle('connection-view',state.page==='connection');const pages={connection:connectionPage,egress:egressPage,settings:settingsPage,notifications:notificationsPage,help:helpPage,diagnostics:diagnosticsPage,totp:totpPage,tickets:ticketsPage};document.getElementById('main-content').innerHTML=pages[state.page]();const activeAppName=state.activeWorkspaceApp?availableApps().find(a=>a.id===state.activeWorkspaceApp)?.name:'';const titles={connection:state.libraryExpanded?'应用广场':(activeAppName||'接入概览'),egress:'出口与备用',settings:'我的',notifications:'本机通知',help:'帮助与故障排查',diagnostics:'本机诊断',totp:'2FA 管理',tickets:'工单支持'};document.getElementById('breadcrumb-current').textContent=titles[state.page];document.querySelectorAll('.nav-item').forEach(el=>{const pageTarget=['help','diagnostics'].includes(state.page)?'settings':state.page;const libraryActive=state.page==='connection'&&state.libraryExpanded;const active=el.dataset.action==='toggle-app-library'?libraryActive:(el.dataset.page===pageTarget&&!libraryActive);el.classList.toggle('active',active);el.setAttribute('aria-current',active?'page':'false');if(el.dataset.action==='toggle-app-library')el.setAttribute('aria-pressed',String(libraryActive));el.classList.toggle('library-open',el.dataset.action==='toggle-app-library'&&libraryActive)});renderPinnedRail();ensureTotpTimer();if(document.getElementById('assistant-auth-form'))setAuthMode(authFormMode);document.getElementById('workspace-name').textContent=accountName();document.getElementById('workspace-plan').textContent=accountCaption();document.getElementById('sidebar-account-name').textContent=accountName();document.getElementById('account-caption').textContent=accountCaption();document.querySelectorAll('[data-account-initial]').forEach(el=>el.textContent=accountInitial());document.getElementById('platform-label').textContent=platform().label+' · '+(globalThis.NoyaDesktop?'桌面客户端':isMainSite?'网页账号中心':'设计预览');document.querySelectorAll('[data-app-count]').forEach(el=>el.textContent=String(availableApps().length));document.documentElement.dataset.platform=state.platform;document.documentElement.dataset.page=state.page;const protoBar=document.querySelector('.prototype-bar');if(protoBar)protoBar.hidden=Boolean(globalThis.NoyaDesktop||isMainSite);updateConnectionControl();renderPriorityBannersAndOverlays();iconize();if(focusTarget){const replacement=Array.from(main.querySelectorAll('['+focusTarget.attr+']')).find(el=>el.getAttribute(focusTarget.attr)===focusTarget.value&&!el.disabled);if(replacement){replacement.focus({preventScroll:true});if(typeof replacement.setSelectionRange==='function'&&typeof focusTarget.start==='number'){try{replacement.setSelectionRange(focusTarget.start,focusTarget.end)}catch{}}}}}
+function render(){const main=document.getElementById('main-content');const focused=document.activeElement;let focusTarget=null;if(focused&&main.contains(focused)){for(const attr of ['data-focus-key','data-action','data-select-app','data-overview-select-app','data-setting','data-theme-choice','data-page','data-category','data-open-workspace','data-workspace-tab','data-account-filter','data-account-view','data-toggle-pin','data-totp-tab']){const value=focused.getAttribute(attr);if(value!==null){focusTarget={attr,value,start:focused.selectionStart,end:focused.selectionEnd};break}}}main.classList.toggle('connection-view',state.page==='connection');const pages={connection:connectionPage,egress:egressPage,settings:settingsPage,notifications:notificationsPage,help:helpPage,diagnostics:diagnosticsPage,totp:totpPage,tickets:ticketsPage};document.getElementById('main-content').innerHTML=pages[state.page]();const activeAppName=state.activeWorkspaceApp?availableApps().find(a=>a.id===state.activeWorkspaceApp)?.name:'';const titles={connection:state.libraryExpanded?'应用广场':(activeAppName||'接入概览'),egress:'出口与备用',settings:'我的',notifications:'本机通知',help:'帮助与故障排查',diagnostics:'本机诊断',totp:'2FA 管理',tickets:'工单支持'};document.getElementById('breadcrumb-current').textContent=titles[state.page];document.querySelectorAll('.nav-item').forEach(el=>{const pageTarget=['help','diagnostics'].includes(state.page)?'settings':state.page;const libraryActive=state.page==='connection'&&state.libraryExpanded;const active=el.dataset.action==='toggle-app-library'?libraryActive:(el.dataset.page===pageTarget&&!libraryActive);el.classList.toggle('active',active);el.setAttribute('aria-current',active?'page':'false');if(el.dataset.action==='toggle-app-library')el.setAttribute('aria-pressed',String(libraryActive));el.classList.toggle('library-open',el.dataset.action==='toggle-app-library'&&libraryActive)});renderPinnedRail();ensureTotpTimer();if(document.getElementById('assistant-auth-form'))setAuthMode(authFormMode);document.getElementById('workspace-name').textContent=accountName();document.getElementById('workspace-plan').textContent=accountCaption();document.getElementById('sidebar-account-name').textContent=accountName();document.getElementById('account-caption').textContent=accountCaption();document.querySelectorAll('[data-account-initial]').forEach(el=>el.textContent=accountInitial());document.getElementById('platform-label').textContent=platform().label+' · '+(globalThis.NoyaDesktop?'桌面客户端':isMainSite?'网页账号中心':'设计预览');document.querySelectorAll('[data-app-count]').forEach(el=>el.textContent=String(availableApps().length));document.documentElement.dataset.platform=state.platform;document.documentElement.dataset.page=state.page;const protoBar=document.querySelector('.prototype-bar');if(protoBar)protoBar.hidden=Boolean(globalThis.NoyaDesktop||isMainSite);updateConnectionControl();renderPriorityBannersAndOverlays();iconize();syncCockpitCarouselTimer();if(focusTarget){const replacement=Array.from(main.querySelectorAll('['+focusTarget.attr+']')).find(el=>el.getAttribute(focusTarget.attr)===focusTarget.value&&!el.disabled);if(replacement){replacement.focus({preventScroll:true});if(typeof replacement.setSelectionRange==='function'&&typeof focusTarget.start==='number'){try{replacement.setSelectionRange(focusTarget.start,focusTarget.end)}catch{}}}}}
 function go(page,updateHistory=true){if(page==='applications'){page='connection';state.libraryExpanded=true;state.activeWorkspaceApp=null;}else if(page==='connection'){state.libraryExpanded=false;state.activeWorkspaceApp=null;}if(!routes.has(page))page='connection';state.page=page;settingsAuthPromptPending=page==='settings'&&!authState.user;if(page==='notifications')localEvents.markAllRead();if(updateHistory&&window.location.hash!=='#'+page)window.history.pushState({assistantLibrary:page==='connection'&&state.libraryExpanded},'','#'+page);render();if(page==='totp')void refreshTotpData();if(page==='tickets'){void loadTickets();void loadInboxNotifications({silent:true});}if(page==='settings'&&authState.user&&globalThis.NoyaDesktop&&!notificationPrefsState.loaded)void loadNotificationPreferences({silent:true});if((page==='settings'||page==='egress')&&authState.user&&accountOverview.phase==='idle')loadOverview();maybePromptSettingsAuth();document.getElementById('main-content').focus({preventScroll:true});window.scrollTo({top:0,behavior:'instant'})}
 window.addEventListener('hashchange',()=>go(routeFromHash(),false));
 window.addEventListener('popstate',()=>go(routeFromHash(),false));
@@ -4913,6 +5192,46 @@ if(action==='open-portal-console'){openPortalTarget('console','/console');return
 if(action==='open-portal-register'){openPortalTarget('register','/register');return;}
 if(action==='open-portal-renew'||action==='sub-dialog-renew'){openPortalTarget('renew','/console?tab=orders&focus=plans');return;}
 if(action==='open-portal-topup'||action==='sub-dialog-topup'){openPortalTarget('topup','/console?tab=orders&focus=traffic_topup');return;}
+if(action==='switch-cockpit-banner'){
+  const nextSlide=Number(target.dataset.slide)===1?1:0;
+  if(!applyCockpitBannerSlide(nextSlide))render();
+  syncCockpitCarouselTimer();
+  return;
+}
+if(action==='step-cockpit-banner'){
+  const nextSlide=state.cockpitBannerSlide===0?1:0;
+  if(!applyCockpitBannerSlide(nextSlide))render();
+  syncCockpitCarouselTimer();
+  return;
+}
+if(action==='open-portal-community'){openPortalTarget('community','/console?tab=community');return;}
+if(action==='toggle-cockpit-qr'){state.cockpitBannerQrOpen=!state.cockpitBannerQrOpen;render();return;}
+if(action==='close-cockpit-qr'){state.cockpitBannerQrOpen=false;render();return;}
+if(action==='copy-cockpit-reward'){
+  const val=target.dataset.copyValue||'';
+  const cKey=target.dataset.copyKey||'';
+  const cLabel=target.dataset.copyLabel||'内容';
+  if(!val)return;
+  void (navigator.clipboard?.writeText?.(val)||Promise.resolve()).then(()=>{
+    state.cockpitBannerCopiedKey=cKey;
+    clearTimeout(cockpitCopyTimer);
+    cockpitCopyTimer=setTimeout(()=>{if(state.cockpitBannerCopiedKey===cKey){state.cockpitBannerCopiedKey='';render();}},1800);
+    render();
+    notify(`已复制${cLabel}。`);
+  }).catch(()=>notify(`无法写入剪贴板，请手动复制${cLabel}。`));
+  return;
+}
+if(action==='copy-bounty-and-open'){
+  const bUrl=target.dataset.bountyUrl||'';
+  void Promise.resolve(bUrl&&navigator.clipboard?.writeText?.(bUrl)).catch(()=>{}).finally(()=>{
+    state.cockpitBannerCopiedKey='bounty-go';
+    clearTimeout(cockpitCopyTimer);
+    cockpitCopyTimer=setTimeout(()=>{if(state.cockpitBannerCopiedKey==='bounty-go'){state.cockpitBannerCopiedKey='';render();}},1800);
+    render();
+    openPortalTarget('socialBounty','/console?tab=community#console-social-bounty-card');
+  });
+  return;
+}
 if(action==='sub-dialog-refresh'){void refreshSubscriptionGuidanceStatus(target.closest('button'));return;}
 if(action==='sub-dialog-own-network'){document.getElementById('subscription-guidance-dialog')?.close();openOwnNetworkConfirmDialog();return;}
 if(action==='close-subscription-dialog'){document.getElementById('subscription-guidance-dialog')?.close();return;}

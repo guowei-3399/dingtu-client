@@ -165,15 +165,15 @@ test('named desktop reads use only contract routes with a device bearer and omit
   const calls = [];
   const client = createControlClient({ baseUrl: 'https://control.example.test', production: false, tokenProvider: async () => token,
     fetch: async (url, init) => { calls.push({ url, init }); return response(200, {}); } });
-  await client.getMe(); await client.getEntitlements(); await client.getMembers(); await client.getOverview();
+  await client.getMe(); await client.getEntitlements(); await client.getMembers(); await client.getOverview(); await client.getMarketingHub();
   await client.getIdentities({ limit: 25, cursor: 'page/+?&=#' }); await client.getCatalog('linux');
   assert.deepEqual(calls.map(call => new URL(call.url).pathname), [
-    '/api/v1/me', '/api/v1/tenants/me', '/api/v1/tenants/me/members', '/api/v1/assistant/overview',
+    '/api/v1/me', '/api/v1/tenants/me', '/api/v1/tenants/me/members', '/api/v1/assistant/overview', '/api/v1/client/marketing-hub',
     '/api/v1/tenants/me/identities', '/api/v1/client/catalog',
   ]);
-  assert.equal(new URL(calls[4].url).searchParams.get('cursor'), 'page/+?&=#');
-  assert.equal(new URL(calls[4].url).searchParams.get('limit'), '25');
-  assert.equal(new URL(calls[5].url).search, '?platform=linux');
+  assert.equal(new URL(calls[5].url).searchParams.get('cursor'), 'page/+?&=#');
+  assert.equal(new URL(calls[5].url).searchParams.get('limit'), '25');
+  assert.equal(new URL(calls[6].url).search, '?platform=linux');
   for (const { init } of calls) {
     assert.equal(init.method, 'GET'); assert.equal(init.credentials, 'omit'); assert.equal(init.redirect, 'error');
     assert.equal(init.headers.Authorization, `Bearer ${token}`); assert.equal(init.headers['X-Requested-With'], 'Dingtu-Portal');
@@ -697,14 +697,14 @@ test('v1.51 §41.5 createTunnelAuthorization and heartbeat validate and transmit
   // 2. Heartbeat omits environmentMode when unspecified, includes when valid, rejects invalid values
   await client.heartbeat({
     deviceId: 'dev_01',
-    clientVersion: '0.2.7',
+    clientVersion: '0.2.8',
     configRevision: 'cfg-rev-1',
     localProxyState: 'running',
   });
   for (const mode of ['safe_tunnel', 'own_network']) {
     await client.heartbeat({
       deviceId: 'dev_01',
-      clientVersion: '0.2.7',
+      clientVersion: '0.2.8',
       configRevision: 'cfg-rev-1',
       localProxyState: 'running',
       environmentMode: mode,
@@ -713,7 +713,7 @@ test('v1.51 §41.5 createTunnelAuthorization and heartbeat validate and transmit
   for (const badMode of ['strong_tun', 'tun', 'cf_worker', 'direct', 123]) {
     await assert.rejects(client.heartbeat({
       deviceId: 'dev_01',
-      clientVersion: '0.2.7',
+      clientVersion: '0.2.8',
       configRevision: null,
       localProxyState: 'running',
       environmentMode: badMode,

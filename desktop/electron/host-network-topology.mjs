@@ -485,7 +485,9 @@ export function createHostNetworkTopologyDetector({
   let inFlight = null;
 
   async function queryOsRoutes(nics, physicalCandidates) {
-    if (typeof execFileAsync !== 'function') return { osRouteMatch: null, activeDefaultRouteInterfaces: [] };
+    if (typeof execFileAsync !== 'function') {
+      return { osRouteMatch: null, activeDefaultRouteInterfaces: [], routeProbeFailed: false };
+    }
     try {
       if (platform === 'win32') {
         const { stdout } = await execFileAsync('route.exe', ['print', '0.0.0.0'], {
@@ -494,6 +496,7 @@ export function createHostNetworkTopologyDetector({
         return {
           osRouteMatch: pickPhysicalInterfaceFromWindowsRoutes(stdout, physicalCandidates),
           activeDefaultRouteInterfaces: extractActiveThirdPartyTunRoutesFromWindows(stdout, nics),
+          routeProbeFailed: false,
         };
       }
       if (platform === 'darwin') {
@@ -503,6 +506,7 @@ export function createHostNetworkTopologyDetector({
         return {
           osRouteMatch: pickPhysicalInterfaceFromPosixRoute(stdout, physicalCandidates, { platform: 'darwin' }),
           activeDefaultRouteInterfaces: extractActiveThirdPartyTunRoutesFromPosix(stdout, { platform: 'darwin' }),
+          routeProbeFailed: false,
         };
       }
       const { stdout } = await execFileAsync('ip', ['-4', 'route', 'show'], {
@@ -511,9 +515,10 @@ export function createHostNetworkTopologyDetector({
       return {
         osRouteMatch: pickPhysicalInterfaceFromPosixRoute(stdout, physicalCandidates, { platform: 'linux' }),
         activeDefaultRouteInterfaces: extractActiveThirdPartyTunRoutesFromPosix(stdout, { platform: 'linux' }),
+        routeProbeFailed: false,
       };
     } catch {
-      return { osRouteMatch: null, activeDefaultRouteInterfaces: [] };
+      return { osRouteMatch: null, activeDefaultRouteInterfaces: [], routeProbeFailed: true };
     }
   }
 
@@ -566,6 +571,7 @@ export function createHostNetworkTopologyDetector({
       physicalInterface: selected?.name || null,
       physicalIpv4: selected?.ipv4 || null,
       physicalSource,
+      routeProbeFailed: Boolean(routeInfo.routeProbeFailed),
       thirdPartyTun,
       systemProxy: Object.freeze({
         detected: Boolean(effectiveProxy.detected),

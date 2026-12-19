@@ -32,7 +32,7 @@ const key = { kty: 'OKP', crv: 'Ed25519', x: 'A'.repeat(43), d: 'B'.repeat(43) }
 const session = (overrides = {}) => ({ device: { id: '9d8dbf5b-fbc4-4454-a73a-f727409566c0', platform: 'linux', appVersion: '1.0.0', status: 'active', createdAt: '2026-10-28T00:00:00.000Z' }, session: { accessToken: 'nda_' + 'a'.repeat(43), expiresIn: 600, refreshToken: 'ndr_' + 'b'.repeat(43), refreshExpiresAt: '2026-11-27T00:00:00.000Z', scope: ['customer.read', 'catalog.read', 'member.read', 'identity.read', 'tunnel.read', 'tunnel.heartbeat', 'device.revoke'] }, ...overrides });
 function store() { let value = null; return { available: () => true, async load() { return value ? structuredClone(value) : null; }, async save(next) { value = structuredClone(next); return true; }, async clear() { const had = value !== null; value = null; return had; }, raw() { return value; } }; }
 function loopback() { let cancelled = false; return { request: { redirectUri: 'http://127.0.0.1:43123/callback', codeVerifier: 'v'.repeat(86), codeChallenge: 'c'.repeat(43), state: 's'.repeat(43) }, async waitForCode() { while (!cancelled) { await new Promise(resolve => setImmediate(resolve)); return { code: 'authorization-code', state: 's'.repeat(43) }; } throw Object.assign(new Error('cancelled'), { code: 'AUTHORIZATION_CANCELLED' }); }, cancel() { cancelled = true; } }; }
-function clientFactory(calls) { return ({ tokenProvider, refreshTokenProvider } = {}) => ({ authorizationUrl(input) { calls.push(['url', input]); return 'https://noyapi.cn/api/v1/client/authorize?state=' + input.state; }, async createDeviceSession(input) { calls.push(['exchange', input]); return session(); }, async refreshDeviceSession(id, refresh) { calls.push(['refresh', id, refresh]); return session({ device: { ...session().device, id }, session: { ...session().session, accessToken: 'nda_' + 'c'.repeat(43), refreshToken: 'ndr_' + 'd'.repeat(43) } }); }, async revokeDeviceSession(id) { calls.push(['revoke', id]); return null; }, async getMe() { return { user: { id: 'u1' }, csrfToken: null, expiresAt: '2026-10-28T00:10:00.000Z' }; }, async getCatalog(platform) { return { data_source: 'real', platform, apps: [] }; }, async getOverview() { return { data_source: 'real' }; }, async getEntitlements() { return { customer: { id: 'c1' }, entitlement: null }; }, async getMembers() { return { members: [] }; }, async getIdentities() { return { identities: [], nextCursor: null }; }, async listDevices() { return { devices: [] }; }, async getTunnelStatus() { return { status: 'unknown' }; } }); }
+function clientFactory(calls) { return ({ tokenProvider, refreshTokenProvider } = {}) => ({ authorizationUrl(input) { calls.push(['url', input]); return 'https://noyapi.cn/api/v1/client/authorize?state=' + input.state; }, async createDeviceSession(input) { calls.push(['exchange', input]); return session(); }, async refreshDeviceSession(id, refresh) { calls.push(['refresh', id, refresh]); return session({ device: { ...session().device, id }, session: { ...session().session, accessToken: 'nda_' + 'c'.repeat(43), refreshToken: 'ndr_' + 'd'.repeat(43) } }); }, async revokeDeviceSession(id) { calls.push(['revoke', id]); return null; }, async getMe() { return { user: { id: 'u1' }, csrfToken: null, expiresAt: '2026-10-28T00:10:00.000Z' }; }, async getCatalog(platform) { return { data_source: 'real', platform, apps: [] }; }, async getOverview() { return { data_source: 'real' }; }, async getMarketingHub() { return { data_source: 'real', referralCode: 'DT123' }; }, async getEntitlements() { return { customer: { id: 'c1' }, entitlement: null }; }, async getMembers() { return { members: [] }; }, async getIdentities() { return { identities: [], nextCursor: null }; }, async listDevices() { return { devices: [] }; }, async getTunnelStatus() { return { status: 'unknown' }; } }); }
 
 test('a transient refresh failure preserves the secure session for a later retry', async () => {
   const saved = store(); let currentTime = Date.parse('2026-11-05T00:00:00Z'); let unavailable = true;
@@ -668,7 +668,7 @@ test('v1.51 §41.5 device auth forwards environmentMode to createTunnelAuthoriza
   const hbCalls = [];
   const host = createDeviceAuthHost({
     platform: 'windows',
-    appVersion: '0.2.7',
+    appVersion: '0.2.8',
     store: saved,
     startLoopback: async () => loopback(),
     openExternal: async () => true,
@@ -714,7 +714,7 @@ test('Track A A1: device-auth wires onClockSkew to sanitized clock_skew_detected
     const baseClient = clientFactory([]);
     const host = createDeviceAuthHost({
       platform: 'windows',
-      appVersion: '0.2.7',
+      appVersion: '0.2.8',
       store: saved,
       startLoopback: async () => loopback(),
       openExternal: async () => true,
@@ -753,7 +753,7 @@ test('productionConfig performs single-shot reauthorizeOnce on 401 CONFIG_AUTHOR
   const baseFactory = clientFactory([]);
   const host = createDeviceAuthHost({
     platform: 'windows',
-    appVersion: '0.2.7',
+    appVersion: '0.2.8',
     store: saved,
     startLoopback: async () => loopback(),
     openExternal: async () => true,
@@ -813,7 +813,7 @@ test('v1.60 §48 device auth surfaces X-Noya-Exit-Pool-Digest on heartbeat and f
   const baseFactory = clientFactory([]);
   const host = createDeviceAuthHost({
     platform: 'windows',
-    appVersion: '0.2.7',
+    appVersion: '0.2.8',
     store: saved,
     startLoopback: async () => loopback(),
     openExternal: async () => true,

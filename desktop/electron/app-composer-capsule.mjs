@@ -905,6 +905,7 @@ const CODEX_CAPSULE_CSS = `
 [data-dingtu-cx-capsule] [data-dingtu-metric-key="speed"]{
   border-inline-start:1px solid rgba(127,127,127,.22);margin-inline-start:3px;padding-inline-start:8px;
 }
+[data-dingtu-cx-capsule][data-dingtu-compact="1"] [data-dingtu-metric-key="speed"]{display:none}
 [data-dingtu-cx-details]{
   position:fixed;z-index:2147483001;overflow:auto;max-width:calc(100vw - 24px);width:260px;
   box-sizing:border-box;border:1px solid var(--dt-border);border-radius:12px;padding:10px 12px;
@@ -918,15 +919,19 @@ const CODEX_CAPSULE_CSS = `
 
 /**
  * Computes collision-free fixed coordinates for the Codex Desktop composer capsule.
- * Strategy A embeds the capsule inline inside the bottom composer toolbar gap just to
- * the left of the right-hand controls (Model selector / mic / send). When horizontal
- * space is too narrow, Strategy B places it 6px above the outer composer card top-right.
+ * Strategy A embeds the capsule inline inside the bottom composer toolbar gap (centered
+ * between the left controls such as `+ Ask for approval` and the right controls such as
+ * model selector / mic / send). If the full capsule is slightly wider than the gap, it
+ * retries with compact width (quota-only). Only when horizontal space cannot fit inline
+ * does Strategy B place it above the composer card while avoiding top header controls.
  */
 export function resolveCodexCapsulePlacement({
   shellRect,
   toolbarControls = [],
   obstacles = [],
+  headerObstacles = [],
   capsuleWidth = 160,
+  compactCapsuleWidth = null,
   capsuleHeight = 24,
   viewportWidth = 1280,
   viewportHeight = 800,
@@ -943,52 +948,99 @@ export function resolveCodexCapsulePlacement({
   );
 
   const cw = Math.max(40, Math.round(Number(capsuleWidth) || 160));
+  const compactW = (Number.isFinite(Number(compactCapsuleWidth)) && Number(compactCapsuleWidth) >= 40 && Number(compactCapsuleWidth) < cw)
+    ? Math.round(Number(compactCapsuleWidth))
+    : null;
   const ch = Math.max(18, Math.round(Number(capsuleHeight) || 24));
   const vw = Math.max(120, Math.round(Number(viewportWidth) || 1280));
   const vh = Math.max(120, Math.round(Number(viewportHeight) || 800));
-  const makeBox = (left, top) => ({ left, top, right: left + cw, bottom: top + ch });
+  const makeBox = (left, top, width = cw) => ({ left, top, right: left + width, bottom: top + ch });
 
   if (!validRect(shellRect)) {
     return {
       left: Math.round(Math.max(12, vw - Math.max(170, cw) - 24)),
       top: Math.round(Math.max(12, vh - ch - 14)),
       strategy: 'viewport_fallback',
+      compact: false,
     };
   }
 
-  const allControls = Array.isArray(toolbarControls) ? toolbarControls.filter(validRect) : [];
+  const shellW = Math.max(1, shellRect.right - shellRect.left);
+  const allControls = (Array.isArray(toolbarControls) ? toolbarControls : [])
+    .filter(r => validRect(r) && (r.bottom - r.top) <= 56 && (r.right - r.left) < shellW * 0.65);
   const allObstacles = Array.isArray(obstacles) ? obstacles.filter(validRect) : [];
-  const blockers = [...allControls, ...allObstacles];
+  const allHeaders = Array.isArray(headerObstacles) ? headerObstacles.filter(validRect) : [];
+  const blockers = [...allControls, ...allObstacles, ...allHeaders];
 
   const bandControls = allControls
-    .filter(c => c.bottom >= shellRect.bottom - 56 && c.top <= shellRect.bottom + 8)
-    .sort((a, b) => a.left - b.left || a.right - b.right);
+    .filter(c => c.bottom >= shellRect.bottom - 64 && c.top <= shellRect.bottom + 8);
 
   if (bandControls.length >= 1) {
-    let leftClusterRight = shellRect.left + 12;
-    let rightClusterLeft = bandControls[0].left;
-    let maxGap = rightClusterLeft - leftClusterRight;
+    // Focus on the bottom-most horizontal control row inside the composer footer.
+    const maxCenterY = bandControls.reduce((acc, c) => Math.max(acc, (c.top + c.bottom) / 2), -Infinity);
+    const rowControls = bandControls
+      .filter(c => Math.abs(((c.top + c.bottom) / 2) - maxCenterY) <= 18)
+      .sort((a, b) => a.left - b.left || a.right - b.right);
 
-    for (let i = 0; i < bandControls.length - 1; i += 1) {
-      const gap = bandControls[i + 1].left - bandControls[i].right;
-      if (gap > maxGap) {
-        maxGap = gap;
-        leftClusterRight = bandControls[i].right;
-        rightClusterLeft = bandControls[i + 1].left;
+    const rowCenterY = rowControls.reduce((acc, c) => acc + (c.top + c.bottom) / 2, 0) / rowControls.length;
+    const rowTop = rowControls.reduce((acc, c) => Math.min(acc, c.top), Infinity);
+
+    // Merge overlapping/nested control spans into disjoint horizontal clusters.
+    const clusters = [];
+    for (const c of rowControls) {
+      const last = clusters[clusters.length - 1];
+      if (last && c.left <= last.right + 4) {
+        last.left = Math.min(last.left, c.left);
+        last.right = Math.max(last.right, c.right);
+      } else {
+        clusters.push({ left: c.left, right: c.right });
       }
     }
 
-    const availableGap = (rightClusterLeft - 10) - (leftClusterRight + 10);
-    if (availableGap >= cw) {
-      const rightCluster = bandControls.filter(c => c.left >= rightClusterLeft - 2);
-      const centerSum = rightCluster.reduce((acc, c) => acc + (c.top + c.bottom) / 2, 0);
-      const toolbarCenterY = rightCluster.length ? centerSum / rightCluster.length : (bandControls[0].top + bandControls[0].bottom) / 2;
-      const candLeft = Math.round(clamp(rightClusterLeft - cw - 10, 12, Math.max(12, vw - cw - 12)));
-      const candTop = Math.round(clamp(toolbarCenterY - ch / 2, 12, Math.max(12, vh - ch - 12)));
-      const candBox = makeBox(candLeft, candTop);
-      if (candLeft >= leftClusterRight + 6 && !blockers.some(b => overlaps(candBox, b, 1))) {
-        return { left: candLeft, top: candTop, strategy: 'toolbar_inline' };
+    const interiorGaps = [];
+    for (let i = 0; i < clusters.length - 1; i += 1) {
+      interiorGaps.push({
+        left: clusters[i].right,
+        right: clusters[i + 1].left,
+        width: clusters[i + 1].left - clusters[i].right,
+        isInterior: true,
+      });
+    }
+    const edgeGaps = [
+      { left: shellRect.left + 8, right: clusters[0].left, width: clusters[0].left - (shellRect.left + 8), isInterior: false },
+      { left: clusters[clusters.length - 1].right, right: shellRect.right - 8, width: (shellRect.right - 8) - clusters[clusters.length - 1].right, isInterior: false },
+    ];
+    const candidateGaps = [
+      ...interiorGaps.sort((a, b) => b.width - a.width),
+      ...edgeGaps.sort((a, b) => b.width - a.width),
+    ].filter(g => g.width > 0);
+
+    const tryInlineWidth = (targetW, isCompact) => {
+      for (const gap of candidateGaps) {
+        if ((gap.width - 16) < targetW) continue;
+        // Ignore ancestor/editor wrappers that start above the toolbar row and span across the full gap behind buttons.
+        const inlineBlockers = [
+          ...rowControls,
+          ...allObstacles.filter(o => !(o.top < rowTop - 4 && o.left <= gap.left + 4 && o.right >= gap.right - 4)),
+        ];
+        const minLeft = Math.max(12, Math.round(gap.left + 8));
+        const maxLeft = Math.min(Math.max(12, vw - targetW - 12), Math.round(gap.right - targetW - 8));
+        if (maxLeft < minLeft) continue;
+        const candLeft = Math.round(clamp((gap.left + gap.right - targetW) / 2, minLeft, maxLeft));
+        const candTop = Math.round(clamp(rowCenterY - ch / 2, 12, Math.max(12, vh - ch - 12)));
+        const candBox = makeBox(candLeft, candTop, targetW);
+        if (!inlineBlockers.some(b => overlaps(candBox, b, 1))) {
+          return { left: candLeft, top: candTop, strategy: 'toolbar_inline', compact: isCompact };
+        }
       }
+      return null;
+    };
+
+    const fullInline = tryInlineWidth(cw, false);
+    if (fullInline) return fullInline;
+    if (compactW) {
+      const compactInline = tryInlineWidth(compactW, true);
+      if (compactInline) return compactInline;
     }
   }
 
@@ -996,14 +1048,14 @@ export function resolveCodexCapsulePlacement({
   let fbTop = Math.round(Math.max(12, shellRect.top - ch - 6));
 
   for (let pass = 0; pass < 6; pass += 1) {
-    const box = makeBox(fbLeft, fbTop);
+    const box = makeBox(fbLeft, fbTop, cw);
     const hit = blockers.find(b => overlaps(box, b, 2));
     if (!hit) break;
     const aboveTop = Math.round(hit.top - ch - 6);
     const leftGap = Math.round(hit.left - cw - 8);
     if (aboveTop >= 12) {
       fbTop = aboveTop;
-    } else if (leftGap >= 12 && !blockers.some(b => overlaps(makeBox(leftGap, fbTop), b, 2))) {
+    } else if (leftGap >= 12 && !blockers.some(b => overlaps(makeBox(leftGap, fbTop, cw), b, 2))) {
       fbLeft = leftGap;
       break;
     } else {
@@ -1011,7 +1063,7 @@ export function resolveCodexCapsulePlacement({
     }
   }
 
-  return { left: fbLeft, top: fbTop, strategy: 'above_composer' };
+  return { left: fbLeft, top: fbTop, strategy: 'above_composer', compact: false };
 }
 
 /**
@@ -1117,6 +1169,30 @@ export function buildCodexComposerInjectionScript(snapshot = null) {
       height: Number(rect.height) || 0,
     } : null);
 
+    const isVisibleEl = el => {
+      if (!el || isOwnNode(el)) return false;
+      if (el.getAttribute?.('aria-hidden') === 'true') return false;
+      if (typeof getComputedStyle === 'function') {
+        try {
+          const cs = getComputedStyle(el);
+          if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0')) return false;
+        } catch {}
+      }
+      return true;
+    };
+
+    const collectCompactControls = (rootEl, filterFn = null) => {
+      if (!rootEl || typeof rootEl.querySelectorAll !== 'function') return [];
+      const raw = Array.from(rootEl.querySelectorAll('button, [role="button"], [role="combobox"], [aria-haspopup]'))
+        .filter(isVisibleEl);
+      const leaf = raw.filter(el => !raw.some(other => other !== el && typeof el.contains === 'function' && el.contains(other)));
+      return leaf.filter(el => {
+        const r = toPlainRect(el.getBoundingClientRect?.());
+        if (!r || r.width <= 0 || r.height <= 0) return false;
+        return filterFn ? filterFn(el, r) : true;
+      });
+    };
+
     function findComposerShell() {
       const queried = typeof document.querySelectorAll === 'function'
         ? Array.from(document.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"]'))
@@ -1135,6 +1211,7 @@ export function buildCodexComposerInjectionScript(snapshot = null) {
       const maxW = window.innerWidth || 1280;
       let cur = editor;
       let bestWithToolbar = null;
+      let bestCount = 0;
       let bestFallback = editor.parentElement || editor;
       for (let depth = 0; depth < 8 && cur && cur.parentElement; depth += 1) {
         const parent = cur.parentElement;
@@ -1144,14 +1221,15 @@ export function buildCodexComposerInjectionScript(snapshot = null) {
         if (!pRect || pRect.width <= 0 || pRect.height <= 0) break;
         if (pRect.height > maxH || pRect.width > maxW) break;
         bestFallback = parent;
-        const btns = typeof parent.querySelectorAll === 'function'
-          ? Array.from(parent.querySelectorAll('button, [role="button"], [role="combobox"]')).filter(b => {
-              if (!b || isOwnNode(b)) return false;
-              const r = b.getBoundingClientRect?.();
-              return r && r.width > 0 && r.height > 0 && r.bottom >= pRect.bottom - 56;
-            })
-          : [];
-        if (btns.length >= 1) bestWithToolbar = parent;
+        const btns = collectCompactControls(
+          parent,
+          (_el, r) => r.height <= 56 && r.width < pRect.width * 0.65 && r.bottom >= pRect.bottom - 64 && r.top <= pRect.bottom + 8,
+        );
+        // Only climb to an outer ancestor if it discovers MORE bottom-band toolbar controls.
+        if (btns.length > bestCount) {
+          bestWithToolbar = parent;
+          bestCount = btns.length;
+        }
         cur = parent;
       }
       return bestWithToolbar || bestFallback || editor;
@@ -1225,18 +1303,25 @@ export function buildCodexComposerInjectionScript(snapshot = null) {
       const shellEl = findComposerShell();
       syncShellObserver(shellEl);
       const shellRect = shellEl ? toPlainRect(shellEl.getBoundingClientRect?.()) : null;
-      const toolbarControls = shellEl && typeof shellEl.querySelectorAll === 'function'
-        ? Array.from(shellEl.querySelectorAll('button, [role="button"], [role="combobox"]'))
-            .filter(el => el && !isOwnNode(el))
-            .map(el => toPlainRect(el.getBoundingClientRect?.()))
-            .filter(r => r && r.width > 0 && r.height > 0)
-        : [];
+      const toolbarControls = collectCompactControls(shellEl)
+        .map(el => toPlainRect(el.getBoundingClientRect?.()))
+        .filter(Boolean);
       const obstacles = shellEl && typeof shellEl.querySelectorAll === 'function'
         ? Array.from(shellEl.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"], input'))
-            .filter(el => el && !isOwnNode(el))
+            .filter(isVisibleEl)
             .map(el => toPlainRect(el.getBoundingClientRect?.()))
             .filter(r => r && r.width > 0 && r.height > 0)
         : [];
+      const headerRoot = shellEl?.parentElement || document.body;
+      const headerObstacles = (shellRect && headerRoot)
+        ? collectCompactControls(
+            headerRoot,
+            (_el, r) => r.bottom <= shellRect.top + 8 && r.top >= shellRect.top - 56 && r.right >= shellRect.left - 12 && r.left <= shellRect.right + 12,
+          ).map(el => toPlainRect(el.getBoundingClientRect?.())).filter(Boolean)
+        : [];
+
+      const wasCompact = capsule.getAttribute('data-dingtu-compact') === '1';
+      if (wasCompact) capsule.removeAttribute?.('data-dingtu-compact');
       const capRect = toPlainRect(capsule.getBoundingClientRect?.());
       const measuredW = (Number.isFinite(capsule.offsetWidth) && capsule.offsetWidth > 0)
         ? capsule.offsetWidth
@@ -1244,16 +1329,33 @@ export function buildCodexComposerInjectionScript(snapshot = null) {
       const measuredH = (Number.isFinite(capsule.offsetHeight) && capsule.offsetHeight > 0)
         ? capsule.offsetHeight
         : (capRect && capRect.height > 0 ? capRect.height : 24);
+      const speedEl = typeof capsule.querySelector === 'function'
+        ? capsule.querySelector('[data-dingtu-metric-key="speed"]')
+        : null;
+      const speedW = speedEl
+        ? ((Number.isFinite(speedEl.offsetWidth) && speedEl.offsetWidth > 0)
+          ? speedEl.offsetWidth
+          : (toPlainRect(speedEl.getBoundingClientRect?.())?.width || 0))
+        : 0;
+      const compactW = speedW > 12 && (measuredW - speedW) >= 48 ? Math.round(measuredW - speedW) : null;
+
       const placed = placeCapsule({
         shellRect,
         toolbarControls,
         obstacles,
+        headerObstacles,
         capsuleWidth: measuredW,
+        compactCapsuleWidth: compactW,
         capsuleHeight: measuredH,
         viewportWidth: window.innerWidth || 1280,
         viewportHeight: window.innerHeight || 800,
       });
-      const posSig = `${placed.left}|${placed.top}`;
+      if (placed.compact) {
+        capsule.setAttribute('data-dingtu-compact', '1');
+      } else {
+        capsule.removeAttribute?.('data-dingtu-compact');
+      }
+      const posSig = `${placed.left}|${placed.top}|${placed.compact ? 1 : 0}`;
       if (posSig !== lastPosSig) {
         capsule.style.left = `${placed.left}px`;
         capsule.style.top = `${placed.top}px`;
