@@ -585,14 +585,14 @@ test('v1.30 tiered renewal backoff (3s->5s->8s), >=2 retry escalation, hardDeadl
   assert.equal(tcpProbeCalls.at(-1)?.port, 29002, 'TCP probe must target refreshed renewal port 29002');
   assert.equal(promoteCalls.length, 1);
 
-  // 3. 2 backend_stderr upstream dial errors within 5s -> TCP verify -> ECONNREFUSED -> instant fast renew!
+  // 3. 2 generic backend_stderr upstream dial errors within 5s -> TCP verify -> ECONNREFUSED -> instant fast renew!
   currentTime += 1_000;
   tcpProbeResult = { ok: false, durationMs: 12, errorCode: 'CONNECTION_REFUSED', errno: 'ECONNREFUSED' };
-  controller.notifyDataPlaneError({ source: 'backend_stderr', errorCode: 'DATA_PLANE_UPSTREAM_REFUSED' });
+  controller.notifyDataPlaneError({ source: 'backend_stderr', errorCode: 'DATA_PLANE_UPSTREAM_TIMEOUT' });
   await new Promise(r => setImmediate(r));
-  assert.equal(promoteCalls.length, 1, '1st stderr error alone must not trigger probe yet');
+  assert.equal(promoteCalls.length, 1, '1st non-refused stderr error alone must not trigger probe yet');
   currentTime += 1_000;
-  controller.notifyDataPlaneError({ source: 'backend_stderr', errorCode: 'DATA_PLANE_UPSTREAM_REFUSED' });
+  controller.notifyDataPlaneError({ source: 'backend_stderr', errorCode: 'DATA_PLANE_UPSTREAM_TIMEOUT' });
   await new Promise(r => setImmediate(r));
   await new Promise(r => setImmediate(r));
   assert.equal(promoteCalls.length, 2, '2nd stderr error within 5s must verify TCP and trigger fast renew');
@@ -2018,15 +2018,118 @@ test('v1.60 §48 digest change triggers fast renew, degraded pool accelerates he
   await controller.notifyExitProbeFailed({ errorCode: 'EXIT_PROBE_FAILED' });
   await new Promise(resolve => setTimeout(resolve, 25));
   assert.equal(failoverCalls.length, 1);
-  assert.equal(failoverCalls[0].reason, 'exit_probe_failed');
+  assert.equal(failoverCalls[0].reason, 'upstream_eof_despite_tcp_ok');
 
   // Debounce blocks another failover within 30s, allows after >= 30s
-  const second = await controller.requestEmergencyFailover({ failedAllocationId: null, reason: 'all_exits_unavailable' });
+  const second = await controller.requestEmergencyFailover({ failedAllocationId: null, reason: 'all_exits_unhealthy' });
   assert.equal(second.reason, 'cooldown');
   clock += 31_000;
-  const third = await controller.requestEmergencyFailover({ failedAllocationId: null, reason: 'all_exits_unavailable' });
+  const third = await controller.requestEmergencyFailover({ failedAllocationId: null, reason: 'all_exits_unhealthy' });
   assert.equal(third.requested, true);
   assert.equal(failoverCalls.length, 2);
+  assert.equal(failoverCalls[1].reason, 'all_exits_unhealthy');
+
+  clock += 31_000;
+  const fourth = await controller.requestEmergencyFailover({ failedAllocationId: null, reason: 'primary_unavailable' });
+  assert.equal(fourth.requested, true);
+  assert.equal(failoverCalls.at(-1).reason, 'primary_exit_unavailable');
 
   controller.stop();
+});
+
+test('v1.66 Fix-2: clears stale localConflictHint when real RTT > 10ms or tcpOk=false, fast-probes on single DATA_PLANE_UPSTREAM_REFUSED, and schedules 10s quick reprobe after 1st exit probe fail', async () => {
+  const emergencyCalls = [];
+  const promoteCalls = [];
+  let running = false;
+  let tcpProbeResult = { ok: false, durationMs: 12, errorCode: 'CONNECTION_REFUSED', errno: 'ECONNREFUSED' };
+  let quickReprobeCount = 0;
+  let clock = 5_000_000;
+
+  const controller = createProductionProxyController({
+    binary: '/usr/local/bin/sing-box',
+    configPath: '/tmp/proxy-fix2.json',
+    hasBinary: () => true,
+    loadTransport: async () => ({}),
+    now: () => clock,
+    originProbeIntervalMs: 0,
+    networkWatchIntervalMs: 0,
+    heartbeatIntervalMs: 0,
+    quickReprobeDelayMs: 35,
+    probeOriginTcp: async () => tcpProbeResult,
+    onQuickReprobeRequested: async () => {
+      quickReprobeCount += 1;
+      await controller.notifyExitProbeFailed({ tcpOk: true, clientToOriginMs: 32, errorCode: 'EXIT_PROBE_FAILED' });
+    },
+    auth: {
+      requestEmergencyExitFailover: async input => {
+        emergencyCalls.push(input);
+        return { ok: true };
+      },
+      productionConfig: async () => ({
+        data_source: 'production',
+        requestId: 'req_fix2',
+        configRevision: 'rev_fix2',
+        expiresAt: new Date(clock + 600_000).toISOString(),
+        config: {
+          inbounds: [{ type: 'mixed', listen: '127.0.0.1', listen_port: 17899 }],
+          outbounds: [{ type: 'vless', tag: 'noya-device', server: '203.0.113.50', server_port: 28443, uuid: '11111111-1111-4111-8111-111111111111', flow: 'xtls-rprx-vision', tls: { enabled: true, server_name: 'edge.noyapi.cn' } }],
+          route: { final: 'noya-device' },
+        },
+      }),
+    },
+    proxy: {
+      isRunning: () => running,
+      status: () => ({ state: running ? 'running' : 'stopped' }),
+      startConfig: async () => {
+        running = true;
+        return { state: 'running' };
+      },
+      reloadConfig: async input => {
+        promoteCalls.push(input);
+        return { state: 'running' };
+      },
+      stop: () => { running = false; return { state: 'stopped' }; },
+      stopAndWait: async () => { running = false; return { state: 'stopped' }; },
+    },
+  });
+
+  await controller.start();
+
+  // A) Single DATA_PLANE_UPSTREAM_REFUSED immediately probes TCP -> ECONNREFUSED -> triggers fast renew without waiting for 2nd stderr
+  controller.notifyDataPlaneError({ source: 'backend_stderr', errorCode: 'DATA_PLANE_UPSTREAM_REFUSED' });
+  await new Promise(r => setTimeout(r, 25));
+  assert.equal(promoteCalls.length, 1, 'Single DATA_PLANE_UPSTREAM_REFUSED must probe and fast-renew immediately on ECONNREFUSED');
+
+  // B) Raise THIRD_PARTY_TUN_HIJACK conflict hint via TLS error + 1ms REQUEST_TIMEOUT (consecutiveExitProbeFailures === 1),
+  // then receive real 30ms RTT -> clears hint synchronously & consecutiveExitProbeFailures === 2 unblocks emergency failover!
+  clock += 35_000;
+  tcpProbeResult = { ok: true, durationMs: 32, errorCode: null, errno: null };
+  controller.notifyDataPlaneError({ source: 'backend_stderr', errorCode: 'DATA_PLANE_UPSTREAM_TLS_ERROR' });
+  await controller.notifyExitProbeFailed({ tcpOk: true, clientToOriginMs: 1, errorCode: 'REQUEST_TIMEOUT' });
+  assert.deepEqual(controller.status().localConflictHint, { code: 'THIRD_PARTY_TUN_HIJACK', clientToOriginMs: 1 });
+  assert.equal(emergencyCalls.length, 0);
+
+  await controller.notifyExitProbeFailed({ tcpOk: true, clientToOriginMs: 30, errorCode: 'EXIT_PROBE_FAILED' });
+  assert.equal(controller.status().localConflictHint, undefined, 'clientToOriginMs > 10 must clear stale localConflictHint');
+  assert.equal(emergencyCalls.length, 1, 'Clearing localConflictHint must unblock requestEmergencyExitFailover');
+  await new Promise(r => setTimeout(r, 20));
+
+  // C) Test 1st exit probe failure (after clean state) schedules quickReprobeDelayMs and auto-recovers within ~35ms
+  controller.notifyExitProbeSucceeded();
+  clock += 35_000;
+  const firstCleanFail = await controller.notifyExitProbeFailed({ tcpOk: true, clientToOriginMs: 32, errorCode: 'EXIT_PROBE_FAILED' });
+  assert.equal(firstCleanFail.triggered, false);
+  await new Promise(r => setTimeout(r, 80));
+  assert.equal(quickReprobeCount, 1, '1st exit probe fail must schedule quick reprobe');
+  assert.equal(emergencyCalls.length, 2, 'Quick reprobe 2nd failure must trigger emergency failover');
+
+  // D) notifyExitProbeSucceeded before quickReprobeDelayMs cancels pending quick reprobe
+  controller.notifyExitProbeSucceeded();
+  clock += 35_000;
+  await controller.notifyExitProbeFailed({ tcpOk: true, clientToOriginMs: 32, errorCode: 'EXIT_PROBE_FAILED' });
+  controller.notifyExitProbeSucceeded();
+  await new Promise(r => setTimeout(r, 80));
+  assert.equal(quickReprobeCount, 1, 'notifyExitProbeSucceeded must cancel pending quick reprobe');
+
+  await controller.stopAndWait();
 });

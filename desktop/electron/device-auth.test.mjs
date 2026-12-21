@@ -668,7 +668,7 @@ test('v1.51 §41.5 device auth forwards environmentMode to createTunnelAuthoriza
   const hbCalls = [];
   const host = createDeviceAuthHost({
     platform: 'windows',
-    appVersion: '0.2.8',
+    appVersion: '0.3.0',
     store: saved,
     startLoopback: async () => loopback(),
     openExternal: async () => true,
@@ -714,7 +714,7 @@ test('Track A A1: device-auth wires onClockSkew to sanitized clock_skew_detected
     const baseClient = clientFactory([]);
     const host = createDeviceAuthHost({
       platform: 'windows',
-      appVersion: '0.2.8',
+      appVersion: '0.3.0',
       store: saved,
       startLoopback: async () => loopback(),
       openExternal: async () => true,
@@ -753,7 +753,7 @@ test('productionConfig performs single-shot reauthorizeOnce on 401 CONFIG_AUTHOR
   const baseFactory = clientFactory([]);
   const host = createDeviceAuthHost({
     platform: 'windows',
-    appVersion: '0.2.8',
+    appVersion: '0.3.0',
     store: saved,
     startLoopback: async () => loopback(),
     openExternal: async () => true,
@@ -813,7 +813,7 @@ test('v1.60 §48 device auth surfaces X-Noya-Exit-Pool-Digest on heartbeat and f
   const baseFactory = clientFactory([]);
   const host = createDeviceAuthHost({
     platform: 'windows',
-    appVersion: '0.2.8',
+    appVersion: '0.3.0',
     store: saved,
     startLoopback: async () => loopback(),
     openExternal: async () => true,
@@ -842,8 +842,13 @@ test('v1.60 §48 device auth surfaces X-Noya-Exit-Pool-Digest on heartbeat and f
   assert.equal(host.getLastExitPoolDigest(), digest);
 
   const allocUuid = '11111111-1111-4111-8111-111111111111';
-  const fo = await host.requestEmergencyExitFailover({ failedAllocationId: allocUuid, reason: 'exit_probe_failed' });
+  const fo = await host.requestEmergencyExitFailover({ failedAllocationId: allocUuid, reason: 'upstream_eof_despite_tcp_ok' });
   assert.equal(fo.ok, true);
-  assert.deepEqual(failoverRequests, [{ deviceId: devId, failedAllocationId: allocUuid, reason: 'exit_probe_failed' }]);
+  const foDefault = await host.requestEmergencyExitFailover({ failedAllocationId: allocUuid });
+  assert.equal(foDefault.ok, true);
+  assert.deepEqual(failoverRequests, [
+    { deviceId: devId, failedAllocationId: allocUuid, reason: 'upstream_eof_despite_tcp_ok' },
+    { deviceId: devId, failedAllocationId: allocUuid, reason: 'upstream_eof_despite_tcp_ok' },
+  ]);
   host.close();
 });

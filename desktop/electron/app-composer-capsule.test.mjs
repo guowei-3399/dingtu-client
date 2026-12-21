@@ -1116,3 +1116,62 @@ test('Codex composer capsule uses inline toolbar gap in wide/fullscreen layouts 
   assert.equal(narrowCssTop, (610 - 36) - 24 - 6, 'narrow above_composer fallback avoids top header project bar');
   winObj[CODEX_COMPOSER_CAPSULE_GLOBAL_KEY].dispose();
 });
+
+test('composer capsule schedules fast initial probe on attach, auto-detaches after empty polls post-connect or 90s cold-start timeout', async () => {
+  let fakeNow = 1000;
+  let returnTargets = false;
+  let fetchCalls = 0;
+  const evalCalls = [];
+
+  const ctl = createAntigravityComposerCapsuleController({
+    isAppEnabledProvider: () => true,
+    pollIntervalMs: 5000,
+    initialPollDelayMs: 50,
+    maxEmptyPollsAfterConnect: 3,
+    coldStartGraceMs: 90_000,
+    now: () => fakeNow,
+    fetchImpl: async () => {
+      fetchCalls += 1;
+      return {
+        ok: true,
+        async json() {
+          return returnTargets
+            ? [{ id: 'p1', type: 'page', title: 'ChatGPT', url: 'app://-/index.html', webSocketDebuggerUrl: 'ws://127.0.0.1:41234/devtools/page/p1' }]
+            : [];
+        },
+      };
+    },
+    evaluateTargetImpl: async ({ websocketUrl }) => {
+      evalCalls.push(websocketUrl);
+      return true;
+    },
+  });
+
+  // 1. Initial quick probe fires shortly after attach (~50ms < pollIntervalMs 5000ms)
+  assert.equal(ctl.attach({ appId: 'codex-desktop', instanceId: 'cx-1', port: 41234 }), true);
+  await new Promise(r => setTimeout(r, 120));
+  assert.ok(fetchCalls >= 1, 'initial probe must fire before main pollIntervalMs');
+  assert.equal(ctl.status().activeCount, 1, 'cold-start empty poll must NOT detach before coldStartGraceMs');
+
+  // 2. Once connected, maxEmptyPollsAfterConnect (3) consecutive empty polls auto-detach
+  returnTargets = true;
+  assert.equal(await ctl.pollSession('cx-1'), true);
+  assert.equal(evalCalls.length, 1);
+
+  returnTargets = false;
+  assert.equal(await ctl.pollSession('cx-1'), false);
+  assert.equal(ctl.status().activeCount, 1);
+  assert.equal(await ctl.pollSession('cx-1'), false);
+  assert.equal(ctl.status().activeCount, 1);
+  assert.equal(await ctl.pollSession('cx-1'), false);
+  assert.equal(ctl.status().activeCount, 0, '3 consecutive empty polls after connect must auto-detach');
+
+  // 3. Never connected past coldStartGraceMs (90s) auto-detaches
+  fakeNow = 10_000;
+  assert.equal(ctl.attach({ appId: 'codex-desktop', instanceId: 'cx-cold', port: 41235 }), true);
+  fakeNow = 100_000;
+  assert.equal(await ctl.pollSession('cx-cold'), false);
+  assert.equal(ctl.status().activeCount, 0, 'exceeding coldStartGraceMs without connect must auto-detach');
+
+  await ctl.dispose();
+});

@@ -397,6 +397,11 @@ async function createWindow() {
           }
         } catch {}
       },
+      onQuickReprobeRequested: () => {
+        try {
+          void telemetrySyncer?.runLatencyProbe?.({ trigger: 'periodic' })?.catch?.(() => {});
+        } catch {}
+      },
       loadTransport() {
         const trustPath = path.join(here, 'assets/production-trust.json');
         const trust = loadProductionTrust(trustPath);
@@ -441,6 +446,7 @@ async function createWindow() {
       relayResolver: relayId => relayDirectoryCache.resolveActiveRelay(relayId),
       scopeProvider: () => accountScopeStore.resolveScope(),
       onInstanceExit: info => {
+        if (info?.shellActivated === true && info?.exitCode === 0) return;
         if (info?.id && composerCapsule) {
           try { void composerCapsule.detach?.(info.id, { disposeRemote: false }); } catch {}
         }

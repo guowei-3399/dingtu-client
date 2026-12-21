@@ -524,7 +524,7 @@ test('projectTicketList accepts null, omitted, and valid nextCursor while reject
 test('projectMarketingHub / projectClientRead("marketingHub") rejects secret keys, sanitizes URLs, and ignores forward-compatible fields', () => {
   const projected = projectClientRead('marketingHub', {
     data_source: 'real',
-    latestVersions: { windows: '0.2.8' },
+    latestVersions: { windows: '0.3.0' },
     referralCode: 'DINGTU9X',
     pendingRewardDays: 7,
     futureServerBadge: 'ignored-forward-compat',

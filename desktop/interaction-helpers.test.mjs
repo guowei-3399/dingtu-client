@@ -28,8 +28,8 @@ test('evaluateReleaseStatus detects forceUpgrade below minimumVersion and mild u
           platform: 'windows',
           available: true,
           release: {
-            version: '0.2.8',
-            href: '/downloads/dingtu-desktop-0.2.8-abcd1234-win-x64-portable.exe',
+            version: '0.3.0',
+            href: '/downloads/dingtu-desktop-0.3.0-abcd1234-win-x64-portable.exe',
             sizeLabel: '112.5 MB',
             sha256: 'a'.repeat(64),
           },
@@ -41,13 +41,13 @@ test('evaluateReleaseStatus detects forceUpgrade below minimumVersion and mild u
   assert.equal(forced.forceUpgrade, true);
   assert.equal(forced.updateAvailable, false);
   assert.equal(forced.minimumVersion, '0.2.5');
-  assert.equal(forced.latestVersion, '0.2.8');
+  assert.equal(forced.latestVersion, '0.3.0');
 
   const mild = helpers.evaluateReleaseStatus({ currentVersion: '0.2.5', platform: 'windows', siteConfig });
   assert.equal(mild.forceUpgrade, false);
   assert.equal(mild.updateAvailable, true);
 
-  const upToDate = helpers.evaluateReleaseStatus({ currentVersion: '0.2.8', platform: 'windows', siteConfig });
+  const upToDate = helpers.evaluateReleaseStatus({ currentVersion: '0.3.0', platform: 'windows', siteConfig });
   assert.equal(upToDate.forceUpgrade, false);
   assert.equal(upToDate.updateAvailable, false);
 });

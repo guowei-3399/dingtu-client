@@ -155,7 +155,7 @@ export function createExitPoolScheduler({
     }
   }
 
-  function notifyAllExitsUnavailable({ failedAllocationId = null, reason = 'all_exits_unavailable', currentNow = Math.round(now()) } = {}) {
+  function notifyAllExitsUnavailable({ failedAllocationId = null, reason = 'all_exits_unhealthy', currentNow = Math.round(now()) } = {}) {
     if (typeof onAllExitsUnavailable !== 'function') return false;
     const cooldown = Math.max(0, Number(allUnavailableCooldownMs) || 0);
     if (currentNow - lastAllUnavailableAt < cooldown) return false;

@@ -697,14 +697,14 @@ test('v1.51 §41.5 createTunnelAuthorization and heartbeat validate and transmit
   // 2. Heartbeat omits environmentMode when unspecified, includes when valid, rejects invalid values
   await client.heartbeat({
     deviceId: 'dev_01',
-    clientVersion: '0.2.8',
+    clientVersion: '0.3.0',
     configRevision: 'cfg-rev-1',
     localProxyState: 'running',
   });
   for (const mode of ['safe_tunnel', 'own_network']) {
     await client.heartbeat({
       deviceId: 'dev_01',
-      clientVersion: '0.2.8',
+      clientVersion: '0.3.0',
       configRevision: 'cfg-rev-1',
       localProxyState: 'running',
       environmentMode: mode,
@@ -713,7 +713,7 @@ test('v1.51 §41.5 createTunnelAuthorization and heartbeat validate and transmit
   for (const badMode of ['strong_tun', 'tun', 'cf_worker', 'direct', 123]) {
     await assert.rejects(client.heartbeat({
       deviceId: 'dev_01',
-      clientVersion: '0.2.8',
+      clientVersion: '0.3.0',
       configRevision: null,
       localProxyState: 'running',
       environmentMode: badMode,
@@ -925,18 +925,18 @@ test('v1.60 §48 extracts X-Noya-Exit-Pool-Digest from 204 heartbeat/responses a
   const foRes = await client.requestTunnelFailover({
     deviceId: 'device-1',
     failedAllocationId: allocUuid,
-    reason: 'all_exits_unavailable',
+    reason: 'all_exits_unhealthy',
   });
   assert.equal(foRes.swapped, true);
   assert.equal(requests.at(-1).url, 'https://control.example.test/api/v1/client/tunnel/failover');
   assert.deepEqual(requests.at(-1).body, {
     deviceId: 'device-1',
     failedAllocationId: allocUuid,
-    reason: 'all_exits_unavailable',
+    reason: 'all_exits_unhealthy',
   });
 
   await assert.rejects(
-    client.requestTunnelFailover({ deviceId: 'device-1', failedAllocationId: 'not-uuid', reason: 'exit_probe_failed' }),
+    client.requestTunnelFailover({ deviceId: 'device-1', failedAllocationId: 'not-uuid', reason: 'upstream_eof_despite_tcp_ok' }),
     { code: 'VALIDATION_ERROR' },
   );
   await assert.rejects(

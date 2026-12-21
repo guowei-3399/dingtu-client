@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { APP_PROCESS_ALLOWLIST, WIN_RESTARTER_SCRIPT, createAppProcessRestarter } from './app-process-restarter.mjs';
+import path from 'node:path';
+import { APP_PROCESS_ALLOWLIST, createAppProcessRestarter } from './app-process-restarter.mjs';
 
-test('APP_PROCESS_ALLOWLIST covers all 7 native desktop apps including full OpenAI.Codex MSIX rules and fast Win32 script', () => {
+test('APP_PROCESS_ALLOWLIST covers all 7 native desktop apps including full OpenAI.Codex MSIX rules', () => {
   for (const appId of ['codex', 'codex-desktop', 'antigravity', 'cursor', 'windsurf', 'kiro', 'claude-desktop', 'copilot']) {
     assert.ok(APP_PROCESS_ALLOWLIST[appId], `Expected allowlist entry for ${appId}`);
   }
@@ -14,10 +15,6 @@ test('APP_PROCESS_ALLOWLIST covers all 7 native desktop apps including full Open
   assert.ok(codexWin.some(r => r.image === 'codex-computer-use-swift.exe' && /OpenAI/.test(r.pathPattern)));
   assert.ok(codexWin.some(r => r.image === 'codex-windows-sandbox-service.exe' && /OpenAI/.test(r.pathPattern)));
   assert.ok(codexWin.some(r => r.image === 'codex-code-mode-host.exe' && /OpenAI/.test(r.pathPattern)));
-
-  assert.match(WIN_RESTARTER_SCRIPT, /GetProcesses\(\)/);
-  assert.match(WIN_RESTARTER_SCRIPT, /taskkill\.exe/);
-  assert.doesNotMatch(WIN_RESTARTER_SCRIPT, /Get-CimInstance|Win32_Process/);
 });
 
 test('non-native web container or unknown apps are no-ops without spawning external processes', async () => {
@@ -34,7 +31,7 @@ test('non-native web container or unknown apps are no-ops without spawning exter
   assert.equal(spawned, false);
 });
 
-test('win32 restarter invokes PowerShell via -EncodedCommand and passes rules & excludePids via stdin JSON', async () => {
+test('win32 restarter invokes dingtu-win-helper.exe close-app and passes rules & excludePids via stdin JSON', async () => {
   const recorded = [];
   const restarter = createAppProcessRestarter({
     platform: 'win32',
@@ -59,8 +56,8 @@ test('win32 restarter invokes PowerShell via -EncodedCommand and passes rules & 
   const res = await restarter.closeAppProcesses('codex-desktop');
   assert.deepEqual(res, { appId: 'codex-desktop', supported: true, closedCount: 2, forcedCount: 1, remainingCount: 0, timedOut: false });
   assert.equal(recorded.length, 1);
-  assert.equal(recorded[0].cmd, 'powershell.exe');
-  assert.ok(recorded[0].args.includes('-EncodedCommand'));
+  assert.equal(path.basename(recorded[0].cmd), 'dingtu-win-helper.exe');
+  assert.deepEqual(recorded[0].args, ['close-app']);
   assert.equal(recorded[0].opts.shell, false);
   assert.equal(recorded[0].opts.windowsHide, true);
 

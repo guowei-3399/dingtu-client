@@ -1599,6 +1599,9 @@ export function createAntigravityComposerCapsuleController({
   allocatePortImpl = allocateLoopbackPort,
   evaluateTargetImpl = null,
   pollIntervalMs = 2000,
+  initialPollDelayMs = 500,
+  maxEmptyPollsAfterConnect = 10,
+  coldStartGraceMs = 90_000,
   antigravityReinjectIntervalMs = 15_000,
   disposeTimeoutMs = 550,
   now = Date.now,
@@ -1657,7 +1660,20 @@ export function createAntigravityComposerCapsuleController({
     session.polling = true;
     try {
       const targets = await queryMatchingTargets(session.port, session.appId);
-      if (!targets.length) return false;
+      if (!targets.length) {
+        session.consecutiveEmptyPolls = (session.consecutiveEmptyPolls || 0) + 1;
+        const emptyThreshold = Math.max(1, Number(maxEmptyPollsAfterConnect) || 10);
+        const coldGrace = Math.max(0, Number(coldStartGraceMs) || 90_000);
+        const expired = session.everConnected
+          ? session.consecutiveEmptyPolls >= emptyThreshold
+          : (currentMs() - (session.attachedAt || 0)) >= coldGrace;
+        if (expired) {
+          void detach(instanceId, { disposeRemote: false }).catch(() => {});
+        }
+        return false;
+      }
+      session.everConnected = true;
+      session.consecutiveEmptyPolls = 0;
       const activeUrls = new Set(targets.map(t => t.webSocketDebuggerUrl));
       for (const staleUrl of [...session.injectedTargets.keys()]) {
         if (!activeUrls.has(staleUrl)) {
@@ -1738,19 +1754,33 @@ export function createAntigravityComposerCapsuleController({
       return false;
     }
     const existing = sessions.get(instanceId);
+    if (existing?.initialTimer) {
+      clearTimeout(existing.initialTimer);
+    }
     if (existing?.timer) {
       clearInterval(existing.timer);
     }
+    const interval = Math.max(50, Number(pollIntervalMs) || 2000);
+    const firstProbeDelay = Math.max(0, Math.min(Number(initialPollDelayMs) ?? 500, interval));
     const session = {
       appId,
       instanceId,
       port: Number(port),
+      attachedAt: currentMs(),
+      everConnected: false,
+      consecutiveEmptyPolls: 0,
       lastTargets: new Map(),
       injectedTargets: new Map(),
       polling: false,
+      initialTimer: null,
       timer: null,
     };
-    const interval = Math.max(50, Number(pollIntervalMs) || 2000);
+    session.initialTimer = setTimeout(() => {
+      session.initialTimer = null;
+      if (sessions.get(instanceId) !== session) return;
+      void pollSession(instanceId).catch(() => {});
+    }, firstProbeDelay);
+    session.initialTimer.unref?.();
     session.timer = setInterval(() => {
       void pollSession(instanceId).catch(() => {});
     }, interval);
@@ -1763,6 +1793,10 @@ export function createAntigravityComposerCapsuleController({
   async function detach(instanceId, { disposeRemote = true } = {}) {
     const session = sessions.get(instanceId);
     if (!session) return false;
+    if (session.initialTimer) {
+      clearTimeout(session.initialTimer);
+      session.initialTimer = null;
+    }
     if (session.timer) {
       clearInterval(session.timer);
       session.timer = null;

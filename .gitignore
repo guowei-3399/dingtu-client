@@ -4,6 +4,7 @@ desktop/node_modules/
 desktop/electron/node_modules/
 desktop/dist/
 desktop/electron/dist/
+desktop/runtime/win-helpers/
 
 # Android / Gradle build & local IDE state
 android/.gradle/

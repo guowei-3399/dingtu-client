@@ -342,6 +342,8 @@ dialog.assistant-auth-dialog>p{margin:0 0 20px}
 
 .selected-footer-strip{margin-top:22px}
 .tier-notice-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:11px 14px;border-radius:14px;background:var(--layer);border:1px solid var(--line);font-size:12px;color:var(--muted);margin-bottom:14px;flex-wrap:wrap}
+.tier-notice-bar .tier-notice-content{display:inline-flex;align-items:center;gap:8px;min-width:0;line-height:1.5}
+.tier-notice-bar .tier-notice-content svg{flex-shrink:0;width:15px;height:15px}
 
 /* Sidebar pastel glass & bottom utility navigation (2FA / 日志) */
 .sidebar{backdrop-filter:blur(14px);border-right:1px solid var(--line)}

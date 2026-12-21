@@ -497,7 +497,7 @@ export function createControlClient({ baseUrl, fetch: fetchImpl = directFetch, t
           fail('VALIDATION_ERROR', '故障出口标识无效。');
         }
       }
-      if (typeof reason !== 'string' || !['all_exits_unavailable', 'exit_probe_failed', 'primary_unavailable'].includes(reason)) {
+      if (typeof reason !== 'string' || !['local_transport_failed', 'all_exits_unhealthy', 'primary_exit_unavailable', 'upstream_eof_despite_tcp_ok'].includes(reason)) {
         fail('VALIDATION_ERROR', '应急切换原因无效。');
       }
       return request(CLIENT_PATHS.tunnelFailover, {

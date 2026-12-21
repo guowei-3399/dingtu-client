@@ -287,6 +287,7 @@ test('v1.60 §48.1 3-tier continuity failover: standby (Tier 1) -> healthy sibli
     { code: 'PRIMARY_EXIT_UNAVAILABLE' },
   );
   assert.ok(unavailableEvents.length >= 1);
+  assert.equal(unavailableEvents.some(e => e.reason === 'all_exits_unavailable'), false);
 
   const status = scheduler.getPoolStatus({ accounts: [acct] });
   assert.equal(status.mode, 'multi_exit');

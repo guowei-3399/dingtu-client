@@ -1,7 +1,9 @@
 import { EventEmitter } from 'node:events';
+import crypto from 'node:crypto';
 import { spawn as defaultSpawn, execFile as defaultExecFile } from 'node:child_process';
 import {
   existsSync as defaultExists,
+  lstatSync as defaultLstat,
   mkdirSync as defaultMkdir,
   readFileSync as defaultReadFile,
   readdirSync as defaultReadDir,
@@ -573,6 +575,7 @@ export function createAppLauncher({
   spawn = defaultSpawn,
   execFile = defaultExecFile,
   exists = defaultExists,
+  lstat = defaultLstat,
   mkdir = defaultMkdir,
   readFile = defaultReadFile,
   writeFile = defaultWriteFile,
@@ -583,6 +586,7 @@ export function createAppLauncher({
   helperExecPath = null,
   helperAppPath = null,
   msixJobDir = null,
+  cliLaunchDir = null,
   msixReceiptTimeoutMs = 6000,
   msixPollIntervalMs = 80,
   platform: rawPlatform = process.platform,
@@ -594,6 +598,18 @@ export function createAppLauncher({
   const detectedPaths = new Map();
   const detectedMeta = new Map();
   const appxCache = new Map();
+  const allowAliasLstatFallback = lstat !== defaultLstat || exists === defaultExists;
+
+  function existsPathOrAlias(targetPath) {
+    if (exists(targetPath)) return true;
+    if (!allowAliasLstatFallback || typeof lstat !== 'function') return false;
+    try {
+      lstat(targetPath);
+      return true;
+    } catch {
+      return false;
+    }
+  }
 
   function maybeUpgradeCodexBinary(appId, candidatePath, isManual = false) {
     if (platform !== 'win32' || isManual || appId !== 'codex-cli') return candidatePath;
@@ -731,7 +747,7 @@ export function createAppLauncher({
     }
 
     const aliasCandidates = resolveExecutionAliasCandidates(spec, packageFamilyName, executionAliasName);
-    const existingAlias = aliasCandidates.find(p => exists(p)) || null;
+    const existingAlias = aliasCandidates.find(p => existsPathOrAlias(p)) || null;
 
     let meta = null;
     if (installDir || packageFamilyName || existingAlias) {
@@ -1131,17 +1147,18 @@ export function createAppLauncher({
     }
 
     const helperArgList = helperAppPath ? [helperAppPath, job.arg] : [job.arg];
-    const encodedHelperArgs = helperArgList.map(a => `"${String(a).replace(/"/g, '\\"')}"`).join(' ');
+    const helperArgsPsExpr = helperArgList.map(a => `$q + ${psSingleQuote(String(a))} + $q`).join(" + ' ' + ");
     const psScript = [
       "$ErrorActionPreference = 'Stop'",
       'Import-Module Appx -ErrorAction SilentlyContinue',
-      `Invoke-CommandInDesktopPackage -PackageFamilyName ${psSingleQuote(appxMeta.packageFamilyName)} -AppId ${psSingleQuote(appxMeta.appId)} -Command ${psSingleQuote(helperExecPath)} -Args ${psSingleQuote(encodedHelperArgs)} -PreventBreakaway`,
+      '$q = [char]34',
+      `$helperArgs = (${helperArgsPsExpr})`,
+      `Invoke-CommandInDesktopPackage -PackageFamilyName ${psSingleQuote(appxMeta.packageFamilyName)} -AppId ${psSingleQuote(appxMeta.appId)} -Command ${psSingleQuote(helperExecPath)} -Args $helperArgs -PreventBreakaway`,
     ].join('; ');
-    const encodedPs = Buffer.from(psScript, 'utf16le').toString('base64');
 
     let psFailed = false;
     try {
-      const psProc = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encodedPs], {
+      const psProc = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
         shell: false,
         windowsHide: true,
         stdio: 'ignore',
@@ -1193,7 +1210,7 @@ export function createAppLauncher({
   }
 
   async function launchMsixTier2ExecutionAlias(appxMeta, msixArgs, mergedEnv) {
-    const aliasPath = appxMeta?.executionAlias && exists(appxMeta.executionAlias)
+    const aliasPath = appxMeta?.executionAlias && existsPathOrAlias(appxMeta.executionAlias)
       ? appxMeta.executionAlias
       : null;
     if (!aliasPath) return { ok: false, reason: 'ALIAS_NOT_FOUND' };
@@ -1238,15 +1255,20 @@ export function createAppLauncher({
     });
   }
 
-  async function launchMsixWithSafeContext({ appxMeta, mode, msixArgs, mergedEnv }) {
+  async function launchMsixWithSafeContext({ appId = '', appxMeta, mode, msixArgs, mergedEnv }) {
     const needsEnvPassThrough = mode === 'safe_tunnel' || Boolean(mergedEnv.CODEX_HOME);
+    // OpenAI Owl derives its userData subdir from argv[0] basename (`chatgpt-desktop`) unless `--user-data-dir=` is explicit.
+    const hasExplicitUserDataDir = Array.isArray(msixArgs) && msixArgs.some(a => typeof a === 'string' && a.startsWith('--user-data-dir='));
+    const tier2Args = (appId === 'codex-desktop' && !hasExplicitUserDataDir && typeof env?.APPDATA === 'string' && env.APPDATA.trim())
+      ? [...msixArgs, `--user-data-dir=${path.win32.join(env.APPDATA.trim(), 'Codex', 'web', 'Codex')}`]
+      : msixArgs;
 
     // Tier 1: Invoke-CommandInDesktopPackage -> Dingtu headless helper
     const tier1 = await launchMsixTier1DesktopPackage(appxMeta, msixArgs, mergedEnv);
     if (tier1.ok) return tier1.child;
 
     // Tier 2: PowerShell-free AppExecutionAlias direct spawn
-    const tier2 = await launchMsixTier2ExecutionAlias(appxMeta, msixArgs, mergedEnv);
+    const tier2 = await launchMsixTier2ExecutionAlias(appxMeta, tier2Args, mergedEnv);
     if (tier2.ok) return tier2.child;
 
     // Tier 3: Fail closed under safe_tunnel or explicit env isolation
@@ -1293,7 +1315,7 @@ export function createAppLauncher({
         activeMeta = refreshedMeta;
       }
     }
-    return launchMsixWithSafeContext({ appxMeta: activeMeta, mode, msixArgs, mergedEnv });
+    return launchMsixWithSafeContext({ appId, appxMeta: activeMeta, mode, msixArgs, mergedEnv });
   }
 
   function launch(app) {
@@ -1465,33 +1487,79 @@ export function createAppLauncher({
     });
 
     if (platform === 'win32' && template.adapter === 'env-launch' && augmentation?.interactiveTerminal !== false) {
-      const safeTitle = `定途 · ${String(app.name || app.id).replace(/[\r\n\u0000]/g, '').slice(0, 48)}`;
+      const safeTitle = String(app.name || app.id)
+        .replace(/[\r\n\u0000%&|<>^"]/g, '')
+        .slice(0, 48);
+      const windowTitle = `定途 · ${safeTitle || app.id}`;
       const allArgs = [...baseArgs, ...extraArgs];
       const launchCwd = resolveInteractiveCwd(env, 'win32', exists);
-      const stripStatements = augmentation?.stripDingtuProxyOnly
-        ? [
-            ...stripKeys.map(key => `Remove-Item Env:${key} -ErrorAction SilentlyContinue`),
-            `foreach ($k in @('HTTP_PROXY','http_proxy','HTTPS_PROXY','https_proxy','ALL_PROXY','all_proxy','WS_PROXY','WSS_PROXY')) { $v = [Environment]::GetEnvironmentVariable($k, 'Process'); if ($v -and $v -match '(?i)(?:127\\.0\\.0\\.1|localhost|\\[::1\\]):(?:17899|1790[1-9]|1791[0-6])') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue } }`,
-          ]
-        : stripKeys.map(key => `Remove-Item Env:${key} -ErrorAction SilentlyContinue`);
+      const escapeBatchValue = value => String(value ?? '').replace(/[\r\n\u0000]/g, '').replace(/%/g, '%%');
+      const escapeBatchEcho = value => String(value ?? '')
+        .replace(/[\r\n\u0000]/g, '')
+        .replace(/%/g, '%%')
+        .replace(/([&|<>^()])/g, '^$1');
+      const quoteBatchArg = arg => {
+        const clean = String(arg ?? '').replace(/[\r\n\u0000]/g, '');
+        return `"${clean.replace(/"/g, '\\"')}"`;
+      };
+
+      const unsetSeen = new Set();
+      const stripStatements = [];
+      for (const key of stripKeys) {
+        if (!unsetSeen.has(key)) {
+          unsetSeen.add(key);
+          stripStatements.push(`set "${key}="`);
+        }
+      }
+      if (augmentation?.stripDingtuProxyOnly) {
+        for (const key of OWN_NETWORK_PROXY_ENV_KEYS) {
+          if (!Object.prototype.hasOwnProperty.call(mergedEnv, key) && !unsetSeen.has(key)) {
+            unsetSeen.add(key);
+            stripStatements.push(`set "${key}="`);
+          }
+        }
+      }
+
       const envStatements = Object.keys(mergedEnv)
-        .filter(key => safeAugmentationEnvKeys.has(key))
-        .map(key => `$env:${key} = ${psSingleQuote(mergedEnv[key])}`);
-      const invokeLine = allArgs.length
-        ? `& ${psSingleQuote(executable)} ${allArgs.map(psSingleQuote).join(' ')}`
-        : `& ${psSingleQuote(executable)}`;
-      const script = [
-        `$Host.UI.RawUI.WindowTitle = ${psSingleQuote(safeTitle)}`,
-        ...(launchCwd ? [`Set-Location -LiteralPath ${psSingleQuote(launchCwd)} -ErrorAction SilentlyContinue`] : []),
+        .filter(key => safeAugmentationEnvKeys.has(key) || allowedEnv.has(key))
+        .map(key => `set "${key}=${escapeBatchValue(mergedEnv[key])}"`);
+      const cmdInvoke = allArgs.length
+        ? `call ${quoteBatchArg(executable)} ${allArgs.map(quoteBatchArg).join(' ')}`
+        : `call ${quoteBatchArg(executable)}`;
+      const batchLines = [
+        '@echo off',
+        'chcp 65001 >nul',
+        `title ${windowTitle}`,
+        ...(launchCwd ? [`cd /d ${quoteBatchArg(launchCwd)}`] : []),
         ...stripStatements,
         ...envStatements,
-        `Write-Host ${psSingleQuote(statusHint)} -ForegroundColor Cyan`,
-        invokeLine,
-      ].join('\n');
-      const encoded = Buffer.from(script, 'utf16le').toString('base64');
+        `echo ${escapeBatchEcho(statusHint)}`,
+        cmdInvoke,
+      ];
+      const batchContent = `${batchLines.join('\r\n')}\r\n`;
+
+      const launchRootDir = cliLaunchDir || path.join(os.tmpdir(), 'dingtu-cli-launchers');
+      try {
+        mkdir(launchRootDir, { recursive: true });
+      } catch {}
+      try {
+        const cutoff = Date.now() - 3_600_000;
+        const entries = readDir(launchRootDir) || [];
+        for (const entry of entries) {
+          const name = typeof entry === 'string' ? entry : entry?.name;
+          const m = typeof name === 'string' ? /^launch-(\d+)-[a-z0-9-]+\.cmd$/i.exec(name) : null;
+          if (m && Number(m[1]) > 0 && Number(m[1]) < cutoff) {
+            try { unlink(path.join(launchRootDir, name)); } catch {}
+          }
+        }
+      } catch {}
+      const cmdFileName = `launch-${Date.now()}-${crypto.randomUUID()}.cmd`;
+      const cmdPath = path.join(launchRootDir, cmdFileName);
+      writeFile(cmdPath, batchContent, { encoding: 'utf8', mode: 0o700 });
+
       const child = spawnSafe(
         'cmd.exe',
-        ['/c', 'start', '""', 'powershell.exe', '-NoLogo', '-NoExit', '-EncodedCommand', encoded],
+        ['/c', 'start', '""', 'cmd.exe', '/k', 'call', `"${cmdPath}"`],
         {
           shell: false,
           windowsHide: true,

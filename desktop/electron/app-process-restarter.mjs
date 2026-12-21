@@ -1,5 +1,6 @@
 import { execFile as defaultExecFile, spawn as defaultSpawn } from 'node:child_process';
 import { setTimeout as defaultPause } from 'node:timers/promises';
+import { resolveWinHelperPath } from './win-helper-path.mjs';
 
 const CODEX_DESKTOP_ENTRY = Object.freeze({
   win32: Object.freeze([
@@ -70,130 +71,24 @@ export const APP_PROCESS_ALLOWLIST = Object.freeze({
   }),
 });
 
-// Static PowerShell script encoded as UTF-16LE base64; dynamic rules arrive via stdin JSON only.
-export const WIN_RESTARTER_SCRIPT = [
-  "$ErrorActionPreference = 'SilentlyContinue'",
-  "[Console]::InputEncoding = [System.Text.Encoding]::UTF8",
-  "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
-  "$raw = [Console]::In.ReadToEnd()",
-  "if (-not $raw -or -not $raw.Trim()) { [Console]::WriteLine('{\"closedCount\":0,\"forcedCount\":0,\"remainingCount\":0,\"timedOut\":false}'); exit 0 }",
-  "$excludeSet = New-Object 'System.Collections.Generic.HashSet[int]'",
-  "if ($raw -match '\"excludePids\"\\s*:\\s*\\[([^\\]]*)\\]') { foreach ($m in [regex]::Matches($Matches[1], '\\d+')) { try { $null = $excludeSet.Add([int]$m.Value) } catch {} } }",
-  "$graceMs = 1800",
-  "if ($raw -match '\"gracefulTimeoutMs\"\\s*:\\s*(\\d+)') { $graceMs = [Math]::Max(200, [Math]::Min(5000, [int]$Matches[1])) }",
-  "$settleMs = 400",
-  "if ($raw -match '\"settleMs\"\\s*:\\s*(\\d+)') { $settleMs = [Math]::Max(0, [Math]::Min(2000, [int]$Matches[1])) }",
-  "$baseSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)",
-  "$ruleList = @()",
-  "foreach ($rm in [regex]::Matches($raw, '\\{[^{}]*\"image\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])+)\"[^{}]*\\}')) {",
-  "  $obj = $rm.Value",
-  "  $img = [regex]::Unescape($rm.Groups[1].Value)",
-  "  $pat = ''",
-  "  if ($obj -match '\"pathPattern\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"') { $pat = [regex]::Unescape($Matches[1]) }",
-  "  $rBase = $img -replace '\\.exe$',''",
-  "  if ($rBase) { $null = $baseSet.Add($rBase); $ruleList += ,@($rBase, $pat) }",
-  "}",
-  "if ($baseSet.Count -eq 0) { [Console]::WriteLine('{\"closedCount\":0,\"forcedCount\":0,\"remainingCount\":0,\"timedOut\":false}'); exit 0 }",
-  "function Get-TargetProcs {",
-  "  $matched = @()",
-  "  $seenIds = New-Object 'System.Collections.Generic.HashSet[int]'",
-  "  $pool = if ($baseSet.Count -le 3) { foreach ($bn in $baseSet) { [System.Diagnostics.Process]::GetProcessesByName($bn) } } else { [System.Diagnostics.Process]::GetProcesses() }",
-  "  foreach ($p in $pool) {",
-  "    if ($null -eq $p) { continue }",
-  "    $pname = [string]$p.ProcessName",
-  "    if (-not $baseSet.Contains($pname)) { continue }",
-  "    $procId = [int]$p.Id",
-  "    if ($procId -le 0 -or $excludeSet.Contains($procId) -or -not $seenIds.Add($procId)) { continue }",
-  "    if ($pname -imatch 'dingtu|定途') { continue }",
-  "    $needsPath = $false",
-  "    foreach ($pair in $ruleList) {",
-  "      if ($pname -ieq $pair[0] -and $pair[1]) { $needsPath = $true; break }",
-  "    }",
-  "    $exePath = ''",
-  "    if ($needsPath) {",
-  "      try { $exePath = [string]$p.MainModule.FileName } catch {}",
-  "      if ($exePath -and $exePath -imatch 'dingtu|定途') { continue }",
-  "    }",
-  "    foreach ($pair in $ruleList) {",
-  "      if ($pname -ieq $pair[0]) {",
-  "        $pat = $pair[1]",
-  "        if (-not $pat -or ($exePath -and ($exePath -imatch $pat))) { $matched += $p; break }",
-  "      }",
-  "    }",
-  "  }",
-  "  return $matched",
-  "}",
-  "$initial = @(Get-TargetProcs)",
-  "if ($initial.Count -eq 0) { [Console]::WriteLine('{\"closedCount\":0,\"forcedCount\":0,\"remainingCount\":0,\"timedOut\":false}'); exit 0 }",
-  "$initialIds = @()",
-  "$withWindow = @()",
-  "foreach ($p in $initial) {",
-  "  $id = [int]$p.Id",
-  "  if ($id -gt 0) { $initialIds += $id }",
-  "  if ($p.MainWindowHandle -ne [IntPtr]::Zero) { $withWindow += $p }",
-  "}",
-  "$closedCount = 0",
-  "$aliveIds = $initialIds",
-  "if ($withWindow.Count -gt 0) {",
-  "  foreach ($wp in $withWindow) { try { $null = $wp.CloseMainWindow() } catch {} }",
-  "  $deadline = [DateTime]::UtcNow.AddMilliseconds($graceMs)",
-  "  while ([DateTime]::UtcNow -lt $deadline) {",
-  "    [System.Threading.Thread]::Sleep(80)",
-  "    $stillWindowed = 0",
-  "    foreach ($wp in $withWindow) {",
-  "      try { if ($null -ne $wp -and -not $wp.HasExited) { $stillWindowed++ } } catch {}",
-  "    }",
-  "    if ($stillWindowed -eq 0) { [System.Threading.Thread]::Sleep(60); break }",
-  "  }",
-  "  foreach ($p in $initial) {",
-  "    try { if ($null -eq $p -or $p.HasExited) { $closedCount++ } } catch { $closedCount++ }",
-  "  }",
-  "}",
-  "$forcedCount = 0",
-  "foreach ($tp in $initial) {",
-  "  try {",
-  "    if ($null -ne $tp -and -not $tp.HasExited) {",
-  "      $tp.Kill()",
-  "      $forcedCount++",
-  "    }",
-  "  } catch {}",
-  "}",
-  "foreach ($tp in $initial) { try { if ($null -ne $tp) { $null = $tp.WaitForExit(150) } } catch {} }",
-  "if ($settleMs -gt 0 -and ($closedCount -gt 0 -or $forcedCount -gt 0)) { [System.Threading.Thread]::Sleep($settleMs) }",
-  "$stragglers = @(Get-TargetProcs)",
-  "$remaining = $stragglers.Count",
-  "if ($remaining -gt 0) {",
-  "  $tkArgs = @('/F', '/T')",
-  "  foreach ($sp in $stragglers) {",
-  "    $spId = [int]$sp.Id",
-  "    if ($spId -gt 0) { $tkArgs += @('/PID', [string]$spId) }",
-  "    try { if (-not $sp.HasExited) { $sp.Kill() } } catch {}",
-  "    $forcedCount++",
-  "  }",
-  "  if ($tkArgs.Count -gt 2) { $null = & taskkill.exe @tkArgs 2>$null; [System.Threading.Thread]::Sleep(250) }",
-  "  $remaining = @(Get-TargetProcs).Count",
-  "}",
-  "[Console]::WriteLine(('{\"closedCount\":' + $closedCount + ',\"forcedCount\":' + $forcedCount + ',\"remainingCount\":' + $remaining + ',\"timedOut\":false}'))",
-].join('\n');
-
-const WIN_RESTARTER_ENCODED = Buffer.from(WIN_RESTARTER_SCRIPT, 'utf16le').toString('base64');
-
-function runPowerShellJson(spawnFn, payload, timeoutMs = 20_000) {
+function runWinHelperJson(spawnFn, subcommand, payload, timeoutMs = 20_000, helperPath = null) {
+  const helperExecutable = helperPath || resolveWinHelperPath({
+    platform: 'win32',
+    allowMissing: spawnFn !== defaultSpawn,
+  });
+  if (!helperExecutable) {
+    return Promise.reject(Object.assign(new Error('Missing Windows helper executable'), { code: 'CLOSE_FAILED' }));
+  }
   return new Promise((resolve, reject) => {
     let child;
     try {
-      child = spawnFn('powershell.exe', [
-        '-NoProfile',
-        '-NonInteractive',
-        '-ExecutionPolicy', 'Bypass',
-        '-EncodedCommand', WIN_RESTARTER_ENCODED,
-      ], {
+      child = spawnFn(helperExecutable, [subcommand], {
         shell: false,
         windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
     } catch (err) {
-      reject(Object.assign(new Error('Failed to spawn powershell.exe'), { code: err?.code || 'CLOSE_FAILED' }));
+      reject(Object.assign(new Error('Failed to spawn dingtu-win-helper.exe'), { code: err?.code || 'CLOSE_FAILED' }));
       return;
     }
     let stdout = '';
@@ -219,7 +114,7 @@ function runPowerShellJson(spawnFn, payload, timeoutMs = 20_000) {
       settled = true;
       clearTimeout(timer);
       if (code !== 0 && !stdout.trim()) {
-        reject(Object.assign(new Error(`PowerShell exited with code ${code}`), { code: 'CLOSE_FAILED' }));
+        reject(Object.assign(new Error(`Helper exited with code ${code}`), { code: 'CLOSE_FAILED' }));
         return;
       }
       const line = stdout.trim().split(/\r?\n/).filter(Boolean).pop();
@@ -348,7 +243,7 @@ export function createAppProcessRestarter({
       }
       const excludePids = [process.pid, process.ppid].filter(Number.isSafeInteger);
       try {
-        const res = await runPowerShellJson(spawn, {
+        const res = await runWinHelperJson(spawn, 'close-app', {
           rules,
           excludePids,
           gracefulTimeoutMs,
@@ -470,80 +365,11 @@ export function createAppProcessRestarter({
         return Object.freeze({ appId, supported: false, running: false, count: 0 });
       }
       const excludePids = [process.pid, process.ppid].filter(Number.isSafeInteger);
-      const probeScript = [
-        "$ProgressPreference = 'SilentlyContinue'",
-        "$ErrorActionPreference = 'SilentlyContinue'",
-        "[Console]::InputEncoding = [System.Text.Encoding]::UTF8",
-        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
-        "$raw = [Console]::In.ReadToEnd()",
-        "$excludeSet = New-Object 'System.Collections.Generic.HashSet[int]'",
-        "if ($raw -match '\"excludePids\"\\s*:\\s*\\[([^\\]]*)\\]') { foreach ($m in [regex]::Matches($Matches[1], '\\d+')) { try { $null = $excludeSet.Add([int]$m.Value) } catch {} } }",
-        "$baseSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)",
-        "$ruleList = @()",
-        "foreach ($rm in [regex]::Matches($raw, '\\{[^{}]*\"image\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])+)\"[^{}]*\\}')) {",
-        "  $obj = $rm.Value",
-        "  $img = [regex]::Unescape($rm.Groups[1].Value)",
-        "  $pat = ''",
-        "  if ($obj -match '\"pathPattern\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"') { $pat = [regex]::Unescape($Matches[1]) }",
-        "  $rBase = $img -replace '\\.exe$',''",
-        "  if ($rBase) { $null = $baseSet.Add($rBase); $ruleList += ,@($rBase, $pat) }",
-        "}",
-        "$count = 0",
-        "$seenIds = New-Object 'System.Collections.Generic.HashSet[int]'",
-        "foreach ($bn in $baseSet) {",
-        "  foreach ($p in [System.Diagnostics.Process]::GetProcessesByName($bn)) {",
-        "    if ($null -eq $p) { continue }",
-        "    $procId = [int]$p.Id",
-        "    if ($procId -le 0 -or $excludeSet.Contains($procId) -or -not $seenIds.Add($procId)) { continue }",
-        "    $pname = [string]$p.ProcessName",
-        "    if ($pname -imatch 'dingtu|定途') { continue }",
-        "    $exePath = ''",
-        "    $needsPath = $false",
-        "    foreach ($pair in $ruleList) { if ($pname -ieq $pair[0] -and $pair[1]) { $needsPath = $true; break } }",
-        "    if ($needsPath) { try { $exePath = [string]$p.MainModule.FileName } catch {} }",
-        "    foreach ($pair in $ruleList) {",
-        "      if ($pname -ieq $pair[0]) {",
-        "        $pat = $pair[1]",
-        "        if (-not $pat -or ($exePath -and ($exePath -imatch $pat))) { $count++; break }",
-        "      }",
-        "    }",
-        "  }",
-        "}",
-        "[Console]::WriteLine(('{\"count\":' + $count + '}'))",
-      ].join('\n');
-      const encoded = Buffer.from(probeScript, 'utf16le').toString('base64');
       try {
-        const res = await new Promise((resolve, reject) => {
-          const child = spawn('powershell.exe', [
-            '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded,
-          ], { shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
-          let stdout = '';
-          let settled = false;
-          const timer = setTimeout(() => {
-            if (settled) return;
-            settled = true;
-            try { child.kill(); } catch {}
-            reject(new Error('timeout'));
-          }, 3000);
-          child.stdout?.setEncoding?.('utf8');
-          child.stdout?.on('data', chunk => { stdout += chunk; });
-          child.once('error', err => { if (!settled) { settled = true; clearTimeout(timer); reject(err); } });
-          child.once('close', code => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            const line = stdout.trim().split(/\r?\n/).filter(Boolean).pop() || '';
-            if (code !== 0 && !line) {
-              reject(new Error('ps_failed'));
-              return;
-            }
-            try { resolve(JSON.parse(line)); } catch { reject(new Error('invalid_json')); }
-          });
-          try {
-            child.stdin?.write(JSON.stringify({ rules, excludePids }), 'utf8');
-            child.stdin?.end();
-          } catch {}
-        });
+        const res = await runWinHelperJson(spawn, 'probe-app', {
+          rules,
+          excludePids,
+        }, 3000);
         const count = Math.max(0, Number(res?.count) || 0);
         return Object.freeze({ appId, supported: true, running: count > 0, count });
       } catch {

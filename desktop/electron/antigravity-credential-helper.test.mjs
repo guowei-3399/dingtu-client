@@ -1,6 +1,5 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
@@ -9,8 +8,6 @@ import {
   ANTIGRAVITY_WINDOWS_TARGET,
   ANTIGRAVITY_WINDOWS_USERNAME,
   buildAntigravityCredentialJson,
-  buildWindowsCSharpPowerShellScript,
-  buildWindowsPowerShellScript,
   defaultExecWindowsCredential,
   parseAntigravityCredentialJson,
   readAntigravityCredential,
@@ -132,16 +129,6 @@ test('antigravity credential helper enforces allowlist target and 2560-byte cap 
     assert.equal(syncedStorage.hubSurfaceBackgroundColor, '#FFFFFF');
     assert.equal(syncedStorage.projectsOrder, '["p1"]');
 
-    // Static PowerShell script uses stdin JSON + pure in-memory Reflection.Emit (no Add-Type/csc.exe)
-    const psScript = buildWindowsPowerShellScript();
-    assert.match(psScript, /\[Console\]::In\.ReadToEnd\(\)/);
-    assert.doesNotMatch(psScript, /valueB64'\s*\)/);
-    assert.doesNotMatch(psScript, /Add-Type|Language\s+CSharp/i);
-    assert.match(psScript, /DefineDynamicAssembly/);
-    assert.match(psScript, /CredReadW/);
-    assert.match(psScript, /CredWriteW/);
-    assert.match(psScript, /CredFree/);
-
     // Enforce 2560-byte cap and map Win32 store capacity error (ANTIGRAVITY_WINDOWS_CREDENTIAL_STORE_CAPACITY) to Chinese error
     await assert.rejects(
       () => writeAntigravityCredential({
@@ -183,14 +170,7 @@ test('antigravity credential helper enforces allowlist target and 2560-byte cap 
   }
 });
 
-test('antigravity Windows cred helper preserves IL GetLastWin32Error, falls back to C# on AMSI/CLM, compacts oversized id_token on Win32 Error 8, and verifies Win32 codes read-only', async () => {
-  const ps1 = buildWindowsPowerShellScript();
-  const ps2 = buildWindowsCSharpPowerShellScript();
-  assert.match(ps1, /ReadWithErr/);
-  assert.match(ps1, /WriteWithErr/);
-  assert.doesNotMatch(ps1, /Add-Type|Language\s+CSharp/i);
-  assert.match(ps2, /Add-Type -TypeDefinition/);
-
+test('antigravity Windows cred helper invokes precompiled wincred binary, compacts oversized id_token on Win32 Error 8, and surfaces Win32 errors cleanly', async () => {
   // 1. Oversized id_token drops id_token BEFORE id_token_email
   const oversizedJson = buildAntigravityCredentialJson({
     accessToken: 'ya29.short',
@@ -224,7 +204,7 @@ test('antigravity Windows cred helper preserves IL GetLastWin32Error, falls back
         if (decoded.id_token) {
           throw Object.assign(new Error('ANTIGRAVITY_WINDOWS_CREDENTIAL_STORE_CAPACITY'), {
             code: 'ANTIGRAVITY_WINDOWS_CREDENTIAL_STORE_CAPACITY',
-            details: { engine: 'reflection_emit', stage: 'write', reason: 'CAPACITY', win32Code: 8 },
+            details: { engine: 'win_helper', stage: 'write', reason: 'CAPACITY', win32Code: 8 },
           });
         }
         return { ok: true };
@@ -243,37 +223,45 @@ test('antigravity Windows cred helper preserves IL GetLastWin32Error, falls back
     rmSync(tmp, { recursive: true, force: true });
   }
 
-  // 3. Engine 1 AMSI/CLM block falls back to Engine 2 C# Add-Type and succeeds
-  const enginesTried = [];
-  const fakeSpawnAmsiFallback = (_exe, args) => {
-    const enc = args[args.indexOf('-EncodedCommand') + 1];
-    const decoded = Buffer.from(enc, 'base64').toString('utf16le');
-    const isCs = /Add-Type/.test(decoded);
-    enginesTried.push(isCs ? 'csharp_add_type' : 'reflection_emit');
+  // 3. defaultExecWindowsCredential invokes dingtu-win-helper.exe wincred with stdin JSON and rejects non-allowlisted target
+  const spawnCalls = [];
+  const fakeSpawnOk = (exe, args, opts) => {
+    let stdinStr = '';
     const child = new EventEmitter();
     child.stdout = new EventEmitter();
     child.stderr = new EventEmitter();
-    child.stdin = Object.assign(new EventEmitter(), { write() {}, end() {} });
+    child.stdin = Object.assign(new EventEmitter(), {
+      write(chunk) { stdinStr += String(chunk); },
+      end() {},
+    });
+    spawnCalls.push({ exe, args, opts, getStdin: () => stdinStr });
     setImmediate(() => {
-      if (!isCs) {
-        child.stderr.emit('data', Buffer.from('This script contains malicious content and has been blocked by your antivirus software.'));
-        child.emit('close', 1);
-      } else {
-        child.stdout.emit('data', Buffer.from('{"ok":true}'));
-        child.emit('close', 0);
-      }
+      child.stdout.emit('data', Buffer.from('{"ok":true}'));
+      child.emit('close', 0);
     });
     return child;
   };
-  const fallbackOk = await defaultExecWindowsCredential(
+  const helperOk = await defaultExecWindowsCredential(
     { operation: 'write', target: ANTIGRAVITY_WINDOWS_TARGET, userName: ANTIGRAVITY_WINDOWS_USERNAME, valueB64: Buffer.from('x').toString('base64') },
     5000,
-    { spawnImpl: fakeSpawnAmsiFallback, psExecutable: 'powershell.exe' },
+    { spawnImpl: fakeSpawnOk, helperPath: 'C:\\Apps\\dingtu\\resources\\win-helpers\\dingtu-win-helper.exe' },
   );
-  assert.equal(fallbackOk.ok, true);
-  assert.deepEqual(enginesTried, ['reflection_emit', 'csharp_add_type']);
+  assert.equal(helperOk.ok, true);
+  assert.equal(path.basename(spawnCalls[0].exe), 'dingtu-win-helper.exe');
+  assert.deepEqual(spawnCalls[0].args, ['wincred']);
+  assert.equal(spawnCalls[0].opts.shell, false);
+  assert.equal(JSON.parse(spawnCalls[0].getStdin()).target, ANTIGRAVITY_WINDOWS_TARGET);
 
-  // 4. Concrete Win32 error (e.g. win32Code 5 ACCESS_DENIED) preserves sanitized details and does NOT mask with Engine 2 retry
+  await assert.rejects(
+    () => defaultExecWindowsCredential(
+      { operation: 'read', target: 'evil:other' },
+      5000,
+      { spawnImpl: fakeSpawnOk },
+    ),
+    err => err?.code === 'CREDENTIAL_WRITE_FAILED',
+  );
+
+  // 4. Concrete Win32 error (e.g. win32Code 5 ACCESS_DENIED) preserves sanitized details
   let spawnCount = 0;
   const fakeSpawnWin32 = () => {
     spawnCount += 1;
@@ -291,42 +279,11 @@ test('antigravity Windows cred helper preserves IL GetLastWin32Error, falls back
     () => defaultExecWindowsCredential(
       { operation: 'write', target: ANTIGRAVITY_WINDOWS_TARGET, userName: ANTIGRAVITY_WINDOWS_USERNAME, valueB64: Buffer.from('x').toString('base64') },
       5000,
-      { spawnImpl: fakeSpawnWin32, psExecutable: 'powershell.exe' },
+      { spawnImpl: fakeSpawnWin32, helperPath: 'dingtu-win-helper.exe' },
     ),
-    err => err?.code === 'CREDENTIAL_WRITE_FAILED' && err?.details?.win32Code === 5 && err?.details?.engine === 'reflection_emit',
+    err => err?.code === 'CREDENTIAL_WRITE_FAILED' && err?.details?.win32Code === 5 && err?.details?.engine === 'win_helper',
   );
   assert.equal(spawnCount, 1);
-
-  // 5. Real Windows read-only PowerShell verification of exact IL GetLastWin32Error codes (1168 / 87)
-  if (process.platform === 'win32') {
-    const beforeRequest = ps1.slice(0, ps1.indexOf("$script:stage = 'request'"));
-    const readOnlyPs = `${beforeRequest}
-$ptrProbe = [IntPtr]::Zero
-$rProbe = $DingtuNative::ReadWithErr('dingtu:nonexistent-probe-readonly-99999', [ref]$ptrProbe)
-$wProbe = $DingtuNative::WriteWithErr([IntPtr]::Zero)
-[Console]::Out.Write((@{ ok = $true; rErr = $rProbe; wErr = $wProbe } | ConvertTo-Json -Compress))
-} catch { exit 1 }`;
-    const enc = Buffer.from(readOnlyPs, 'utf16le').toString('base64');
-    const out = await new Promise((resolve, reject) => {
-      execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', enc], { windowsHide: true, timeout: 10000 }, (err, stdout) => {
-        if (err) reject(err);
-        else resolve(stdout.trim());
-      });
-    });
-    const parsed = JSON.parse(out);
-    assert.equal(parsed.ok, true);
-    assert.equal(parsed.rErr, 1168);
-    assert.equal(parsed.wErr, 87);
-  }
-
-  // 6. Write-WinCredUtf8 initializes all 5 pointers to [IntPtr]::Zero before try and guards all frees in finally (and C# guards blob)
-  for (const ptrName of ['structPtr', 'targetPtr', 'commentPtr', 'userPtr', 'blobPtr']) {
-    assert.match(ps1, new RegExp(`\\$${ptrName} = \\[IntPtr\\]::Zero`));
-    assert.match(ps1, new RegExp(`if \\(\\$${ptrName} -ne \\[IntPtr\\]::Zero\\)`));
-  }
-  const csScript = buildWindowsCSharpPowerShellScript();
-  assert.match(csScript, /IntPtr blob = IntPtr\.Zero;/);
-  assert.match(csScript, /if \(blob != IntPtr\.Zero\)/);
 
   // 7. writeAntigravityCredential falls back to compact omitIdToken on Win32 87 & 1783 in addition to Win32 8
   const tmpRetry = mkdtempSync(path.join(os.tmpdir(), 'dingtu-ag-retry87-'));

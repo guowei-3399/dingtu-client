@@ -223,7 +223,7 @@ test('instance host forwards synchronous extraArgs and invokes onInstanceExit on
   assert.equal(rec.status, 'starting');
   assert.deepEqual(seenExtraArgs[0].slice(-2), ['--remote-debugging-address=127.0.0.1', '--remote-debugging-port=45678']);
   spawnedProc.emit('exit', 0, null);
-  assert.deepEqual(exited, [{ id: 'ag-cap', appId: 'antigravity' }]);
+  assert.deepEqual(exited, [{ id: 'ag-cap', appId: 'antigravity', shellActivated: false, exitCode: 0 }]);
 });
 
 test('seedSecondaryIdeStateDb clones state.vscdb while stripping auth, account, and telemetry keys', () => {

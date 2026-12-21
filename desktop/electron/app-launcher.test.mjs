@@ -1,5 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+
+function readPsCommand(args) {
+  const cmdIdx = args.indexOf('-Command');
+  if (cmdIdx >= 0 && typeof args[cmdIdx + 1] === 'string') return args[cmdIdx + 1];
+  const encIdx = args.indexOf('-EncodedCommand');
+  return encIdx >= 0 ? Buffer.from(args[encIdx + 1], 'base64').toString('utf16le') : '';
+}
+
 import { createAppLauncher, pickBestWindowsExecutable, resolveEnvironment, resolveNativeCodexCliFromWrapper } from './app-launcher.mjs';
 import {
   SAFE_LAUNCH_AUGMENTATION_ENV_KEYS,
@@ -118,9 +127,15 @@ test('win32 detection resolves OpenAI.Codex MSIX via Shell AUMID (no WindowsApps
   const expectedAumid = 'OpenAI.Codex_2p2nqsd0c76g0!App';
   const wtExe = 'C:\\Users\\Demo\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe';
   const spawns = [];
+  const writtenScripts = new Map();
   const agyExe = 'C:\\Users\\Demo\\AppData\\Local\\agy\\bin\\agy.exe';
   const launcher = createAppLauncher({
     platform: 'win32',
+    cliLaunchDir: 'C:\\Users\\Demo\\AppData\\Local\\Temp\\dingtu-cli-test1',
+    mkdir: () => {},
+    readDir: () => [],
+    unlink: p => { writtenScripts.delete(p); },
+    writeFile: (p, content) => { writtenScripts.set(p, String(content)); },
     env: {
       USERPROFILE: 'C:\\Users\\Demo',
       LOCALAPPDATA: 'C:\\Users\\Demo\\AppData\\Local',
@@ -184,19 +199,19 @@ test('win32 detection resolves OpenAI.Codex MSIX via Shell AUMID (no WindowsApps
   const cliChild = launcher.launchWithSafeContext(codexCli, { mode: 'safe_tunnel', envPatch: { HTTPS_PROXY: 'http://127.0.0.1:17899', https_proxy: 'http://127.0.0.1:17899' } });
   assert.equal(cliChild.dingtuShellActivated, true);
   assert.equal(spawns[1].cmd, 'cmd.exe');
-  assert.deepEqual(spawns[1].args.slice(0, 6), ['/c', 'start', '""', 'powershell.exe', '-NoLogo', '-NoExit']);
+  assert.deepEqual(spawns[1].args.slice(0, 6), ['/c', 'start', '""', 'cmd.exe', '/k', 'call']);
   assert.equal(spawns[1].opts.windowsHide, true);
   assert.equal(spawns[1].opts.windowsVerbatimArguments, true);
   assert.equal(spawns[1].opts.detached, false);
   assert.equal(spawns[1].opts.shell, false);
   assert.equal(spawns[1].opts.cwd, 'C:\\Users\\Demo');
-  const encIdx = spawns[1].args.indexOf('-EncodedCommand');
-  assert.ok(encIdx > 0);
-  const decodedPs = Buffer.from(spawns[1].args[encIdx + 1], 'base64').toString('utf16le');
-  assert.match(decodedPs, /Set-Location -LiteralPath 'C:\\Users\\Demo'/);
-  assert.match(decodedPs, /\$env:https_proxy = 'http:\/\/127\.0\.0\.1:17899'/);
-  assert.match(decodedPs, /\$env:ALL_PROXY = 'socks5h:\/\/127\.0\.0\.1:17899'|socks5:\/\/127\.0\.0\.1:17899/);
-  assert.match(decodedPs, /C:\\Users\\Demo\\AppData\\Roaming\\npm\\codex\.cmd/);
+  const codexCmdPath = spawns[1].args[6].replace(/^"|"$/g, '');
+  const codexCmdScript = writtenScripts.get(codexCmdPath);
+  assert.ok(codexCmdScript);
+  assert.match(codexCmdScript, /cd \/d "C:\\Users\\Demo"/);
+  assert.match(codexCmdScript, /set "https_proxy=http:\/\/127\.0\.0\.1:17899"/);
+  assert.match(codexCmdScript, /set "ALL_PROXY=socks5h?:\/\/127\.0\.0\.1:17899"/);
+  assert.match(codexCmdScript, /call "C:\\Users\\Demo\\AppData\\Roaming\\npm\\codex\.cmd"/);
 
   // Non-MSIX standalone Codex.exe launches directly with detached: true
   const standaloneSpawner = createAppLauncher({
@@ -228,12 +243,13 @@ test('win32 detection resolves OpenAI.Codex MSIX via Shell AUMID (no WindowsApps
   });
   assert.equal(agChild.dingtuShellActivated, true);
   assert.equal(spawns.at(-1).cmd, 'cmd.exe');
-  const agEncIdx = spawns.at(-1).args.indexOf('-EncodedCommand');
-  const agDecoded = Buffer.from(spawns.at(-1).args[agEncIdx + 1], 'base64').toString('utf16le');
-  assert.match(agDecoded, /Set-Location -LiteralPath 'C:\\Users\\Demo'/);
-  assert.match(agDecoded, /Remove-Item Env:ALL_PROXY -ErrorAction SilentlyContinue/);
-  assert.match(agDecoded, /& 'C:\\Users\\Demo\\AppData\\Local\\agy\\bin\\agy\.exe'/);
-  assert.doesNotMatch(agDecoded, /\$env:ALL_PROXY/);
+  const agCmdPath = spawns.at(-1).args[6].replace(/^"|"$/g, '');
+  const agCmdScript = writtenScripts.get(agCmdPath);
+  assert.ok(agCmdScript);
+  assert.match(agCmdScript, /cd \/d "C:\\Users\\Demo"/);
+  assert.match(agCmdScript, /set "ALL_PROXY="/);
+  assert.match(agCmdScript, /call "C:\\Users\\Demo\\AppData\\Local\\agy\\bin\\agy\.exe"/);
+  assert.doesNotMatch(agCmdScript, /\$env:ALL_PROXY/);
 });
 
 test('darwin detects ~/.local/bin/agy fallback and opens Terminal.app via osascript for env-launch CLIs', async () => {
@@ -321,8 +337,9 @@ test('win32 MSIX 3-tier launch covers Tier 1 Invoke-CommandInDesktopPackage help
         unref() {},
       };
       if (cmd === 'powershell.exe') {
-        const encIdx = args.indexOf('-EncodedCommand');
-        const decodedPs = encIdx >= 0 ? Buffer.from(args[encIdx + 1], 'base64').toString('utf16le') : '';
+        assert.equal(args.includes('-EncodedCommand'), false);
+        assert.equal(args.includes('-ExecutionPolicy'), false);
+        const decodedPs = readPsCommand(args);
         assert.match(decodedPs, /Invoke-CommandInDesktopPackage/);
         assert.match(decodedPs, /OpenAI\.Codex_2p2nqsd0c76g0/);
         const jobMatch = decodedPs.match(/--dingtu-msix-launch-job=([^\s"']+)/);
@@ -386,6 +403,7 @@ test('win32 registry discovery (DisplayIcon/App Paths/Classes), Claude MSIX, cla
   const agRegExe = 'D:\\CustomApps\\Antigravity\\Antigravity.exe';
   const cursorRegExe = 'D:\\CustomApps\\Cursor\\Cursor.exe';
   const spawns = [];
+  const writtenScripts = new Map();
 
   const existing = new Set([
     'C:\\Users\\Demo',
@@ -405,6 +423,11 @@ test('win32 registry discovery (DisplayIcon/App Paths/Classes), Claude MSIX, cla
       APPDATA: 'C:\\Users\\Demo\\AppData\\Roaming',
       PATH: 'C:\\Windows\\System32',
     },
+    cliLaunchDir: 'C:\\Users\\Demo\\AppData\\Local\\Temp\\dingtu-cli-test3',
+    mkdir: () => {},
+    readDir: () => [],
+    unlink: p => { writtenScripts.delete(p); },
+    writeFile: (p, content) => { writtenScripts.set(p, String(content)); },
     exists: p => existing.has(p),
     execFile: (cmd, args, _opts, cb) => {
       const joined = args.join(' ');
@@ -495,10 +518,12 @@ test('win32 registry discovery (DisplayIcon/App Paths/Classes), Claude MSIX, cla
   geminiCli.id = 'gemini-cli';
   assert.equal((await launcher.detect(geminiCli)).path, 'C:\\Users\\Demo\\AppData\\Roaming\\npm\\gemini.cmd');
   launcher.launchWithSafeContext(geminiCli, { mode: 'safe_tunnel', envPatch: { NO_PROXY: '127.0.0.1,localhost,::1', no_proxy: '127.0.0.1,localhost,::1' } });
-  const gemPs = Buffer.from(spawns.at(-1).args[spawns.at(-1).args.indexOf('-EncodedCommand') + 1], 'base64').toString('utf16le');
-  assert.match(gemPs, /\$env:NODE_USE_ENV_PROXY = '1'/);
-  assert.match(gemPs, /\$env:http_proxy = 'http:\/\/127\.0\.0\.1:17899'/);
-  assert.match(gemPs, /\$env:all_proxy = 'socks5h:\/\/127\.0\.0\.1:17899'|socks5:\/\/127\.0\.0\.1:17899/);
+  const gemCmdPath = spawns.at(-1).args[6].replace(/^"|"$/g, '');
+  const gemCmd = writtenScripts.get(gemCmdPath);
+  assert.ok(gemCmd);
+  assert.match(gemCmd, /set "NODE_USE_ENV_PROXY=1"/);
+  assert.match(gemCmd, /set "http_proxy=http:\/\/127\.0\.0\.1:17899"/);
+  assert.match(gemCmd, /set "all_proxy=socks5h?:\/\/127\.0\.0\.1:17899"/);
 
   const grokCli = app({ id: 'grok-cli', template: { adapter: 'env-launch', detect: { kind: 'executable', names: ['grok.exe', 'grok'] }, launch: { kind: 'exec', argv: ['grok'], env: { HTTP_PROXY: '{{local.http}}', HTTPS_PROXY: '{{local.http}}', ALL_PROXY: '{{local.socks5}}' } } } });
   grokCli.id = 'grok-cli';
@@ -550,10 +575,10 @@ test('Track A A2.2: own_network preserves host user proxy vars (7890/7897) and s
     stripDingtuProxyOnly: true,
     interactiveTerminal: true,
   });
-  const psScript = Buffer.from(spawns[1].args[spawns[1].args.indexOf('-EncodedCommand') + 1], 'base64').toString('utf16le');
-  assert.match(psScript, /\$env:HTTP_PROXY = 'http:\/\/127\.0\.0\.1:7890'/);
-  assert.match(psScript, /17899/);
-  assert.doesNotMatch(psScript, /Remove-Item Env:HTTP_PROXY\b/);
+  const ownCmdPath = spawns[1].args[6].replace(/^"|"$/g, '');
+  const ownCmd = readFileSync(ownCmdPath, 'utf8');
+  assert.match(ownCmd, /set "HTTP_PROXY=http:\/\/127\.0\.0\.1:7890"/);
+  assert.doesNotMatch(ownCmd, /set "HTTP_PROXY="/);
 });
 
 test('v0.2.7 hotfix SSoT: real buildSafeLaunchAugmentation output passes launchWithSafeContext across tunnel modes, GUI/CLI apps, exitGeo, profileDir, and relayEndpoint without TEMPLATE_INVALID', () => {
@@ -648,8 +673,9 @@ test('v0.2.7 hotfix SSoT: real buildSafeLaunchAugmentation output passes launchW
 
       assert.doesNotThrow(() => winLauncher.launchWithSafeContext(cliTemplate, { ...aug, interactiveTerminal: true }));
       const psCall = spawns.at(-1);
-      const psScript = Buffer.from(psCall.args[psCall.args.indexOf('-EncodedCommand') + 1], 'base64').toString('utf16le');
-      assert.match(psScript, /\$env:HTTP_PROXY = 'http:\/\/127\.0\.0\.1:17899'/);
+      const cmdPath = psCall.args[6].replace(/^"|"$/g, '');
+      const cmdContent = readFileSync(cmdPath, 'utf8');
+      assert.match(cmdContent, /set "HTTP_PROXY=http:\/\/127\.0\.0\.1:17899"/);
     }
   }
 
@@ -727,7 +753,7 @@ test('v1.57 P0-2 & P2-3: rewrites baseArgs/MSIX --proxy-server to per-account po
     spawn: (cmd, args) => {
       const evHandlers = new Map();
       if (cmd === 'powershell.exe') {
-        const decodedPs = Buffer.from(args[args.indexOf('-EncodedCommand') + 1], 'base64').toString('utf16le');
+        const decodedPs = readPsCommand(args);
         const jobMatch = decodedPs.match(/--dingtu-msix-launch-job=([^\s"']+)/);
         if (jobMatch) {
           capturedMsixJob = JSON.parse(files.get(jobMatch[1]));
@@ -778,8 +804,9 @@ test('v1.57 P0-2 & P2-3: rewrites baseArgs/MSIX --proxy-server to per-account po
     }),
     interactiveTerminal: true,
   });
-  const psScript = Buffer.from(spawns.at(-1).args[spawns.at(-1).args.indexOf('-EncodedCommand') + 1], 'base64').toString('utf16le');
-  assert.match(psScript, /\[定途\] 已接入安全代理 127\.0\.0\.1:17902 \(JP-Tokyoignored\)/);
+  const bannerCmdPath = spawns.at(-1).args[6].replace(/^"|"$/g, '');
+  const bannerCmd = readFileSync(bannerCmdPath, 'utf8');
+  assert.match(bannerCmd, /\[定途\] 已接入安全代理 127\.0\.0\.1:17902 \^\(JP-Tokyoignored\^\)/);
 
   const macSpawns = [];
   const macLauncher = createAppLauncher({
@@ -909,8 +936,7 @@ test('runtime MSIX store upgrade self-heal rescans WindowsApps and resolves nati
     },
     spawn: (cmd, args) => {
       if (String(cmd).toLowerCase().includes('powershell')) {
-        const b64 = args[args.indexOf('-EncodedCommand') + 1];
-        const decoded = Buffer.from(b64, 'base64').toString('utf16le');
+        const decoded = readPsCommand(args);
         const m = decoded.match(/--dingtu-msix-launch-job=([^\s"']+)/);
         if (m) {
           lastJobExec = JSON.parse(files.get(m[1])).executable;

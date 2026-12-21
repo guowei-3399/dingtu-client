@@ -123,6 +123,7 @@ export function createProductionProxyController({
   onOriginResolved = null,
   onBindingChanged = null,
   onExitPoolUpdated = null,
+  onQuickReprobeRequested = null,
   environmentModeProvider = () => 'safe_tunnel',
   resolveHostIps = defaultResolveHostIps,
   resolvePhysicalDns = () => resolvePhysicalHostDns(),
@@ -133,6 +134,7 @@ export function createProductionProxyController({
   probeOriginTcp = measureTcpConnectMs,
   originProbeIntervalMs = 25_000,
   originProbeTimeoutMs = 1_500,
+  quickReprobeDelayMs = 10_000,
   fastRenewCooldownMs = 20_000,
   fastRenewWindowMs = 120_000,
   fastRenewMaxPerWindow = 2,
@@ -185,7 +187,9 @@ export function createProductionProxyController({
   let hardDeadlineTimer = null;
   let watchdogTimer = null;
   let originProbeTimer = null;
+  let fastReprobeTimer = null;
   let originProbeInFlight = false;
+  let pendingStderrBurstWhileProbing = false;
   let networkWatchTimer = null;
   let networkChangeDebounceTimer = null;
   let networkProbeInFlight = false;
@@ -332,11 +336,19 @@ export function createProductionProxyController({
     };
   }
 
+  function clearFastReprobeTimer() {
+    if (fastReprobeTimer !== null) {
+      cancelSchedule(fastReprobeTimer);
+      fastReprobeTimer = null;
+    }
+  }
+
   function clearTimers() {
     if (renewTimer !== null) { cancelSchedule(renewTimer); renewTimer = null; }
     if (hardDeadlineTimer !== null) { cancelSchedule(hardDeadlineTimer); hardDeadlineTimer = null; }
     if (watchdogTimer !== null) { cancelInterval(watchdogTimer); watchdogTimer = null; }
     if (originProbeTimer !== null) { cancelInterval(originProbeTimer); originProbeTimer = null; }
+    clearFastReprobeTimer();
     if (networkWatchTimer !== null) { cancelInterval(networkWatchTimer); networkWatchTimer = null; }
     if (networkChangeDebounceTimer !== null) { cancelSchedule(networkChangeDebounceTimer); networkChangeDebounceTimer = null; }
     pendingTopologyFingerprint = null;
@@ -385,7 +397,27 @@ export function createProductionProxyController({
     heartbeatTimer?.unref?.();
   }
 
-  function requestEmergencyFailover({ failedAllocationId = null, reason = 'all_exits_unavailable', skipFastRenew = false } = {}) {
+  const TUNNEL_FAILOVER_REASONS = new Set([
+    'local_transport_failed',
+    'all_exits_unhealthy',
+    'primary_exit_unavailable',
+    'upstream_eof_despite_tcp_ok',
+  ]);
+
+  function normalizeTunnelFailoverReason(rawReason) {
+    const clean = typeof rawReason === 'string' ? rawReason.trim() : '';
+    if (TUNNEL_FAILOVER_REASONS.has(clean)) return clean;
+    if (clean === 'exit_probe_failed') return 'upstream_eof_despite_tcp_ok';
+    if (clean === 'primary_unavailable' || clean === 'server_unhealthy') {
+      return 'primary_exit_unavailable';
+    }
+    if (clean === 'connect_error' || clean === 'transport_error' || clean === 'local_transport_error') {
+      return 'local_transport_failed';
+    }
+    return 'all_exits_unhealthy';
+  }
+
+  function requestEmergencyFailover({ failedAllocationId = null, reason = 'all_exits_unhealthy', skipFastRenew = false } = {}) {
     if (shuttingDown || !proxy.isRunning() || typeof auth?.requestEmergencyExitFailover !== 'function') {
       return Promise.resolve({ requested: false, reason: 'unavailable' });
     }
@@ -412,7 +444,7 @@ export function createProductionProxyController({
       emergencyFailoverDeferredTimer = null;
     }
     lastEmergencyFailoverAtMs = t;
-    const safeReason = typeof reason === 'string' && reason ? reason : 'all_exits_unavailable';
+    const safeReason = normalizeTunnelFailoverReason(reason);
     audit('proxy_emergency_failover_requested', { code: safeReason });
     const run = Promise.resolve()
       .then(() => auth.requestEmergencyExitFailover({ failedAllocationId, reason: safeReason }))
@@ -528,6 +560,8 @@ export function createProductionProxyController({
   }
 
   function resetDeadSlotSignals({ preserveConflictHint = false } = {}) {
+    clearFastReprobeTimer();
+    pendingStderrBurstWhileProbing = false;
     consecutiveExitProbeFailures = 0;
     lastDataPlaneEofAt = null;
     consecutiveEofBursts = 0;
@@ -874,7 +908,11 @@ export function createProductionProxyController({
   }
 
   async function verifyAndRecoverDeadSlot(triggerReason = 'probe') {
-    if (originProbeInFlight || pending || renewing || !proxy.isRunning() || !activeOriginInfo) {
+    if (originProbeInFlight) {
+      if (triggerReason === 'stderr_burst') pendingStderrBurstWhileProbing = true;
+      return { slotAlive: null, triggered: false, reason: 'skipped' };
+    }
+    if (pending || renewing || !proxy.isRunning() || !activeOriginInfo) {
       return { slotAlive: null, triggered: false, reason: 'skipped' };
     }
     const target = activeOriginInfo.originIp || activeOriginInfo.originHost;
@@ -884,6 +922,7 @@ export function createProductionProxyController({
     }
     const probeEpoch = epoch;
     originProbeInFlight = true;
+    pendingStderrBurstWhileProbing = false;
     try {
       const tcp = await Promise.resolve(probeOriginTcp(target, port, originProbeTimeoutMs)).catch(() => ({
         ok: false, durationMs: null, errorCode: 'NETWORK_ERROR', errno: null,
@@ -891,16 +930,18 @@ export function createProductionProxyController({
       if (probeEpoch !== epoch || !proxy.isRunning()) {
         return { slotAlive: null, triggered: false, reason: 'stale_epoch' };
       }
+      const effectiveReason = pendingStderrBurstWhileProbing ? 'stderr_burst' : triggerReason;
+      pendingStderrBurstWhileProbing = false;
       if (tcp?.ok) {
         consecutiveOriginTcpTimeouts = 0;
         const t = now();
         const eofWindowMs = Number.isFinite(recentEofWindowMs) && recentEofWindowMs > 0 ? recentEofWindowMs : 30_000;
         const hasRecentEof = lastDataPlaneEofAt !== null && (t - lastDataPlaneEofAt) <= eofWindowMs;
-        if (triggerReason === 'exit_probe_failed' && (hasRecentEof || consecutiveExitProbeFailures >= 2)) {
+        if (effectiveReason === 'exit_probe_failed' && (hasRecentEof || consecutiveExitProbeFailures >= 2)) {
           if (consecutiveExitProbeFailures >= 2 && !localConflictHint && typeof auth?.requestEmergencyExitFailover === 'function') {
             await requestEmergencyFailover({
               failedAllocationId: null,
-              reason: 'exit_probe_failed',
+              reason: 'upstream_eof_despite_tcp_ok',
               skipFastRenew: true,
             }).catch(() => {});
           }
@@ -916,7 +957,7 @@ export function createProductionProxyController({
         const localTunSpoof = typeof tcp.durationMs === 'number'
           && Number.isFinite(tcp.durationMs)
           && tcp.durationMs <= tunMaxMs;
-        if (triggerReason === 'stderr_burst' && localTunSpoof && hasRecentEof
+        if (effectiveReason === 'stderr_burst' && localTunSpoof && hasRecentEof
             && (consecutiveEofBursts >= 2 || consecutiveExitProbeFailures >= 1)) {
           const res = triggerFastRenew('upstream_eof_burst_local_tun_spoof');
           return {
@@ -930,16 +971,17 @@ export function createProductionProxyController({
       }
       const refused = tcp?.errno === 'ECONNREFUSED' || tcp?.errorCode === 'CONNECTION_REFUSED';
       if (refused) {
-        const res = triggerFastRenew(`upstream_slot_dead:${triggerReason}`);
+        const res = triggerFastRenew(`upstream_slot_dead:${effectiveReason}`);
         return { slotAlive: false, refused: true, ...res };
       }
       consecutiveOriginTcpTimeouts += 1;
       if (consecutiveOriginTcpTimeouts >= 2) {
-        const res = triggerFastRenew(`upstream_slot_timeout:${triggerReason}`);
+        const res = triggerFastRenew(`upstream_slot_timeout:${effectiveReason}`);
         return { slotAlive: false, refused: false, ...res };
       }
       return { slotAlive: false, refused: false, triggered: false, reason: 'first_timeout_observed' };
     } finally {
+      pendingStderrBurstWhileProbing = false;
       originProbeInFlight = false;
     }
   }
@@ -963,6 +1005,7 @@ export function createProductionProxyController({
       errorCode,
       retryable: true,
     });
+    let burstTriggered = false;
     if (source === 'backend_stderr' && !renewing) {
       const windowMs = Number.isFinite(stderrBurstWindowMs) && stderrBurstWindowMs > 0 ? stderrBurstWindowMs : 5_000;
       const threshold = Number.isInteger(stderrBurstThreshold) && stderrBurstThreshold >= 1 ? stderrBurstThreshold : 2;
@@ -979,8 +1022,12 @@ export function createProductionProxyController({
             : 1;
           lastEofBurstAt = t;
         }
+        burstTriggered = true;
         void verifyAndRecoverDeadSlot('stderr_burst');
       }
+    }
+    if (!burstTriggered && !renewing && errorCode === 'DATA_PLANE_UPSTREAM_REFUSED') {
+      void verifyAndRecoverDeadSlot('upstream_refused');
     }
   }
 
@@ -999,19 +1046,46 @@ export function createProductionProxyController({
       }
     } else if (info?.tcpOk === false || (tcpMs !== null && tcpMs > 10)) {
       consecutiveHijackProbeFailures = 0;
+      localConflictHint = null;
+      lastHijackDataPlaneErrAt = null;
     }
   }
 
-  function notifyExitProbeFailed(info = {}) {
+  async function notifyExitProbeFailed(info = {}) {
     if (!proxy.isRunning()) {
-      return Promise.resolve({ slotAlive: null, triggered: false });
+      return { slotAlive: null, triggered: false };
     }
     observeLocalConflictProbeFailure(info);
     if (pending || renewing || !activeOriginInfo) {
-      return Promise.resolve({ slotAlive: null, triggered: false });
+      return { slotAlive: null, triggered: false };
     }
+    const probeEpoch = epoch;
     consecutiveExitProbeFailures += 1;
-    return verifyAndRecoverDeadSlot('exit_probe_failed');
+    const res = await verifyAndRecoverDeadSlot('exit_probe_failed');
+    if (
+      probeEpoch === epoch
+      && !shuttingDown
+      && proxy.isRunning()
+      && !res?.triggered
+      && consecutiveExitProbeFailures === 1
+      && !localConflictHint
+      && typeof onQuickReprobeRequested === 'function'
+      && Number.isFinite(quickReprobeDelayMs)
+      && quickReprobeDelayMs >= 10
+    ) {
+      if (fastReprobeTimer === null) {
+        fastReprobeTimer = schedule(() => {
+          fastReprobeTimer = null;
+          if (!shuttingDown && probeEpoch === epoch && proxy.isRunning() && !renewing && !pending && !localConflictHint) {
+            Promise.resolve(onQuickReprobeRequested()).catch(() => {});
+          }
+        }, quickReprobeDelayMs);
+        fastReprobeTimer?.unref?.();
+      }
+    } else if (consecutiveExitProbeFailures >= 2 || res?.triggered) {
+      clearFastReprobeTimer();
+    }
+    return res;
   }
 
   function notifyExitProbeSucceeded() {

@@ -285,7 +285,7 @@ export function createAgentInstanceHost({
         shellActivatedIds.delete(id);
         record.status = 'failed';
         record.error = 'spawn_error';
-        try { onInstanceExit?.({ id, appId: profile.appId }); } catch {}
+        try { onInstanceExit?.({ id, appId: profile.appId, shellActivated: isShellActivated, exitCode: null }); } catch {}
       }
     });
     child.once('exit', (code, signal) => {
@@ -294,7 +294,7 @@ export function createAgentInstanceHost({
       shellActivatedIds.delete(id);
       record.status = code === 0 ? 'stopped' : 'failed';
       record.error = code === 0 ? null : (signal ? `signal:${signal}` : `code:${code ?? 'unknown'}`);
-      try { onInstanceExit?.({ id, appId: profile.appId }); } catch {}
+      try { onInstanceExit?.({ id, appId: profile.appId, shellActivated: isShellActivated, exitCode: code }); } catch {}
     });
     return clone(record);
   }

@@ -1,6 +1,6 @@
 {
   "name": "dingtu-desktop",
-  "version": "0.2.8",
+  "version": "0.3.0",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -10,7 +10,9 @@
     "test": "node --test *.test.mjs",
     "check:trust": "node production-trust.mjs",
     "pack": "node sync-renderer.cjs && electron-builder --win nsis --mac dmg --linux AppImage deb",
-    "pack:win": "node sync-renderer.cjs && electron-builder --win portable --publish never"
+    "pack:win": "npm run pack:win:setup",
+    "pack:win:helpers": "node scripts/build-win-helpers.mjs",
+    "pack:win:setup": "node scripts/build-win-helpers.mjs && node sync-renderer.cjs && electron-builder --win nsis portable --x64 --publish never"
   },
   "devDependencies": {
     "electron": "^37.0.0",
@@ -76,35 +78,87 @@
       "production-tunnel.mjs",
       "production-proxy.mjs",
       "production-config-policy.mjs",
-      "exit-pool-scheduler.mjs"
+      "exit-pool-scheduler.mjs",
+      "win-helper-path.mjs"
     ],
     "linux": {
       "target": [
         "AppImage",
         "deb"
+      ],
+      "extraResources": [
+        {
+          "to": "sing-box",
+          "filter": [
+            "LICENSE",
+            "linux-${arch}/**/*"
+          ],
+          "from": "../runtime/sing-box"
+        }
       ]
     },
     "win": {
       "target": [
-        "nsis"
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "extraResources": [
+        {
+          "to": "sing-box",
+          "filter": [
+            "LICENSE",
+            "win32-x64/**/*"
+          ],
+          "from": "../runtime/sing-box"
+        },
+        {
+          "to": "win-helpers",
+          "filter": [
+            "dingtu-win-helper.exe"
+          ],
+          "from": "../runtime/win-helpers"
+        }
       ]
     },
     "mac": {
       "target": [
-        "dmg"
+        "zip"
+      ],
+      "extraResources": [
+        {
+          "to": "sing-box",
+          "filter": [
+            "LICENSE",
+            "darwin-${arch}/**/*"
+          ],
+          "from": "../runtime/sing-box"
+        }
       ]
     },
-    "extraResources": [
-      {
-        "to": "sing-box",
-        "filter": [
-          "**/*"
-        ],
-        "from": "../runtime/sing-box"
-      }
-    ],
     "icon": "assets/branding/dingtu-round.ico",
     "beforePack": "./sync-renderer.cjs",
-    "afterPack": "./apply-fuses.cjs"
+    "afterPack": "./apply-fuses.cjs",
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "deleteAppDataOnUninstall": false,
+      "shortcutName": "定途",
+      "artifactName": "dingtu-desktop-${version}-win-${arch}-setup.${ext}"
+    },
+    "portable": {
+      "artifactName": "dingtu-desktop-${version}-win-${arch}-portable.${ext}"
+    }
   }
 }

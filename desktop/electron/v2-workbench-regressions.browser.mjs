@@ -1579,7 +1579,7 @@ try {
     return {
       mainWidth: mainEl ? Math.round(mainEl.getBoundingClientRect().width) : 0,
       noOverflow: document.documentElement.scrollWidth <= window.innerWidth,
-      aboutVersion: document.body.innerText.includes('v0.2.8'),
+      aboutVersion: document.body.innerText.includes('v0.3.0'),
       hasTwoColumnsSideBySide: Boolean(leftRect && rightRect && rightRect.left > leftRect.left + 100 && Math.abs(leftRect.top - rightRect.top) < 40),
       metricCards,
       copyBtns,
@@ -1753,8 +1753,8 @@ try {
             platform: 'windows',
             name: 'Windows',
             available: true,
-            status: 'v0.2.8',
-            release: { href: '/downloads/dingtu-desktop-0.2.8-abcd1234-win-x64-portable.exe', version: '0.2.8', sizeLabel: '115.0 MB', sha256: 'a'.repeat(64), buttonLabel: '下载便携测试版' },
+            status: 'v0.3.0',
+            release: { href: '/downloads/dingtu-desktop-0.3.0-abcd1234-win-x64-portable.exe', version: '0.3.0', sizeLabel: '115.0 MB', sha256: 'a'.repeat(64), buttonLabel: '下载便携测试版' },
           }],
         },
       },
@@ -3032,7 +3032,7 @@ try {
   assert.ok((await v156Page.locator('.exit-binding-pill.is-standby').count()) >= 1, 'failover standby pill must appear even with 1 primary');
   assert.equal(await v156Page.locator('[data-action="change-exit-binding"]').count(), 0, '1 primary + 1 standby failover still hides manual primary selector');
 
-  // v0.2.8 regression: US-US prefix dedup + 4-tier quota sorting across desc and asc
+  // v0.3.0 regression: US-US prefix dedup + 4-tier quota sorting across desc and asc
   await v156Page.evaluate(async () => {
     const twoPrimariesPool = {
       mode: 'multi_exit',

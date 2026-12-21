@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { resolveWinHelperPath } from './win-helper-path.mjs';
 
 export const ANTIGRAVITY_WINDOWS_TARGET = 'gemini:antigravity';
 export const ANTIGRAVITY_WINDOWS_USERNAME = 'antigravity';
@@ -136,359 +137,15 @@ export function parseAntigravityCredentialJson(rawSecret) {
   };
 }
 
-export function buildWindowsPowerShellScript() {
-  return `$ErrorActionPreference = 'Stop'
-$script:stage = 'init'
-$script:nativeCode = $null
-$script:failureReason = $null
-try {
-[Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false)
-[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
-$script:stage = 'compile'
-$asmName = New-Object System.Reflection.AssemblyName('DingtuAdvapiCredDyn')
-$asmBuilder = [System.AppDomain]::CurrentDomain.DefineDynamicAssembly($asmName, [System.Reflection.Emit.AssemblyBuilderAccess]::Run)
-$modBuilder = $asmBuilder.DefineDynamicModule('DingtuAdvapiCredMod')
-$tb = $modBuilder.DefineType('DingtuAgCredNative', ([System.Reflection.TypeAttributes]::Public -bor [System.Reflection.TypeAttributes]::Abstract -bor [System.Reflection.TypeAttributes]::Sealed))
-$preserveSig = [System.Reflection.MethodImplAttributes]::PreserveSig
-$dllAttrCtor = [System.Runtime.InteropServices.DllImportAttribute].GetConstructor(@([string]))
-$setLastErrField = [System.Runtime.InteropServices.DllImportAttribute].GetField('SetLastError')
-$charSetField = [System.Runtime.InteropServices.DllImportAttribute].GetField('CharSet')
-$entryField = [System.Runtime.InteropServices.DllImportAttribute].GetField('EntryPoint')
-$pAttrs = [System.Reflection.MethodAttributes]::Public -bor [System.Reflection.MethodAttributes]::Static -bor [System.Reflection.MethodAttributes]::PinvokeImpl -bor [System.Reflection.MethodAttributes]::HideBySig
-
-function Add-WinCredMethod($name, $retType, $paramTypes) {
-  $mb = $tb.DefineMethod($name, $pAttrs, $retType, $paramTypes)
-  $mb.SetImplementationFlags($preserveSig)
-  $cab = New-Object System.Reflection.Emit.CustomAttributeBuilder(
-    $dllAttrCtor,
-    @('advapi32.dll'),
-    [System.Reflection.FieldInfo[]]@($setLastErrField, $charSetField, $entryField),
-    @($true, [System.Runtime.InteropServices.CharSet]::Unicode, $name)
-  )
-  $mb.SetCustomAttribute($cab)
-  return $mb
-}
-
-$mRead = Add-WinCredMethod 'CredReadW' ([bool]) @([string], [uint32], [uint32], [IntPtr].MakeByRefType())
-$mWrite = Add-WinCredMethod 'CredWriteW' ([bool]) @([IntPtr], [uint32])
-[void](Add-WinCredMethod 'CredFree' ([void]) @([IntPtr]))
-$mGetLastErr = [System.Runtime.InteropServices.Marshal].GetMethod('GetLastWin32Error')
-$wAttrs = [System.Reflection.MethodAttributes]::Public -bor [System.Reflection.MethodAttributes]::Static
-
-# Capture Marshal.GetLastWin32Error() inside the same managed frame immediately after P/Invoke returns;
-# returning to the PowerShell interpreter between Cred* and GetLastWin32Error overwrites LastError.
-$wRead = $tb.DefineMethod('ReadWithErr', $wAttrs, [int], @([string], [IntPtr].MakeByRefType()))
-$ilRead = $wRead.GetILGenerator()
-$lblReadOk = $ilRead.DefineLabel()
-$ilRead.Emit([System.Reflection.Emit.OpCodes]::Ldarg_0)
-$ilRead.Emit([System.Reflection.Emit.OpCodes]::Ldc_I4_1)
-$ilRead.Emit([System.Reflection.Emit.OpCodes]::Ldc_I4_0)
-$ilRead.Emit([System.Reflection.Emit.OpCodes]::Ldarg_1)
-$ilRead.Emit([System.Reflection.Emit.OpCodes]::Call, $mRead)
-$ilRead.Emit([System.Reflection.Emit.OpCodes]::Brtrue_S, $lblReadOk)
-$ilRead.Emit([System.Reflection.Emit.OpCodes]::Call, $mGetLastErr)
-$ilRead.Emit([System.Reflection.Emit.OpCodes]::Ret)
-$ilRead.MarkLabel($lblReadOk)
-$ilRead.Emit([System.Reflection.Emit.OpCodes]::Ldc_I4_0)
-$ilRead.Emit([System.Reflection.Emit.OpCodes]::Ret)
-
-$wWrite = $tb.DefineMethod('WriteWithErr', $wAttrs, [int], @([IntPtr]))
-$ilWrite = $wWrite.GetILGenerator()
-$lblWriteOk = $ilWrite.DefineLabel()
-$ilWrite.Emit([System.Reflection.Emit.OpCodes]::Ldarg_0)
-$ilWrite.Emit([System.Reflection.Emit.OpCodes]::Ldc_I4_0)
-$ilWrite.Emit([System.Reflection.Emit.OpCodes]::Call, $mWrite)
-$ilWrite.Emit([System.Reflection.Emit.OpCodes]::Brtrue_S, $lblWriteOk)
-$ilWrite.Emit([System.Reflection.Emit.OpCodes]::Call, $mGetLastErr)
-$ilWrite.Emit([System.Reflection.Emit.OpCodes]::Ret)
-$ilWrite.MarkLabel($lblWriteOk)
-$ilWrite.Emit([System.Reflection.Emit.OpCodes]::Ldc_I4_0)
-$ilWrite.Emit([System.Reflection.Emit.OpCodes]::Ret)
-
-$DingtuNative = $tb.CreateType()
-
-function Read-WinCredUtf8([string]$target) {
-  $ptr = [IntPtr]::Zero
-  $rErr = $DingtuNative::ReadWithErr($target, [ref]$ptr)
-  if ($rErr -ne 0 -or $ptr -eq [IntPtr]::Zero) {
-    if ($rErr -eq 1168 -or ($rErr -eq 0 -and $ptr -eq [IntPtr]::Zero)) { return $null }
-    $script:nativeCode = $rErr
-    $script:failureReason = 'WIN32_ERROR'
-    throw (New-Object System.ComponentModel.Win32Exception($rErr))
-  }
-  try {
-    $is64 = ([IntPtr]::Size -eq 8)
-    $szOff = if ($is64) { 32 } else { 24 }
-    $bpOff = if ($is64) { 40 } else { 28 }
-    $blobSize = [System.Runtime.InteropServices.Marshal]::ReadInt32($ptr, $szOff)
-    $blobPtr = [System.Runtime.InteropServices.Marshal]::ReadIntPtr($ptr, $bpOff)
-    if ($blobSize -le 0 -or $blobPtr -eq [IntPtr]::Zero) { return $null }
-    $buf = New-Object byte[] $blobSize
-    try {
-      [System.Runtime.InteropServices.Marshal]::Copy($blobPtr, $buf, 0, $blobSize)
-      return [System.Text.Encoding]::UTF8.GetString($buf)
-    } finally {
-      [Array]::Clear($buf, 0, $buf.Length)
-    }
-  } finally {
-    $DingtuNative::CredFree($ptr)
-  }
-}
-
-function Write-WinCredUtf8([string]$target, [string]$userName, [string]$value) {
-  $bytes = [System.Text.Encoding]::UTF8.GetBytes($value)
-  if ($bytes.Length -lt 1 -or $bytes.Length -gt ${MAX_WINDOWS_CREDENTIAL_BYTES}) {
-    [Array]::Clear($bytes, 0, $bytes.Length)
-    $script:failureReason = 'TOO_LARGE'
-    throw 'ANTIGRAVITY_CREDENTIAL_TOO_LARGE'
-  }
-  $is64 = ([IntPtr]::Size -eq 8)
-  $structSize = if ($is64) { 80 } else { 52 }
-  $structPtr = [IntPtr]::Zero
-  $targetPtr = [IntPtr]::Zero
-  $commentPtr = [IntPtr]::Zero
-  $userPtr = [IntPtr]::Zero
-  $blobPtr = [IntPtr]::Zero
-  $cleanUser = if ([string]::IsNullOrEmpty($userName)) { '${ANTIGRAVITY_WINDOWS_USERNAME}' } else { $userName }
-  try {
-    $structPtr = [System.Runtime.InteropServices.Marshal]::AllocHGlobal($structSize)
-    for ($i = 0; $i -lt $structSize; $i++) { [System.Runtime.InteropServices.Marshal]::WriteByte($structPtr, $i, 0) }
-    $targetPtr = [System.Runtime.InteropServices.Marshal]::StringToHGlobalUni($target)
-    $commentPtr = [System.Runtime.InteropServices.Marshal]::StringToHGlobalUni('Antigravity OAuth credential')
-    $userPtr = [System.Runtime.InteropServices.Marshal]::StringToHGlobalUni($cleanUser)
-    $blobPtr = [System.Runtime.InteropServices.Marshal]::AllocHGlobal($bytes.Length)
-    [System.Runtime.InteropServices.Marshal]::Copy($bytes, 0, $blobPtr, $bytes.Length)
-    [System.Runtime.InteropServices.Marshal]::WriteInt32($structPtr, 4, 1)
-    if ($is64) {
-      [System.Runtime.InteropServices.Marshal]::WriteIntPtr($structPtr, 8, $targetPtr)
-      [System.Runtime.InteropServices.Marshal]::WriteIntPtr($structPtr, 16, $commentPtr)
-      [System.Runtime.InteropServices.Marshal]::WriteInt32($structPtr, 32, $bytes.Length)
-      [System.Runtime.InteropServices.Marshal]::WriteIntPtr($structPtr, 40, $blobPtr)
-      [System.Runtime.InteropServices.Marshal]::WriteInt32($structPtr, 48, 2)
-      [System.Runtime.InteropServices.Marshal]::WriteIntPtr($structPtr, 72, $userPtr)
-    } else {
-      [System.Runtime.InteropServices.Marshal]::WriteIntPtr($structPtr, 8, $targetPtr)
-      [System.Runtime.InteropServices.Marshal]::WriteIntPtr($structPtr, 12, $commentPtr)
-      [System.Runtime.InteropServices.Marshal]::WriteInt32($structPtr, 24, $bytes.Length)
-      [System.Runtime.InteropServices.Marshal]::WriteIntPtr($structPtr, 28, $blobPtr)
-      [System.Runtime.InteropServices.Marshal]::WriteInt32($structPtr, 32, 2)
-      [System.Runtime.InteropServices.Marshal]::WriteIntPtr($structPtr, 48, $userPtr)
-    }
-    $wErr = $DingtuNative::WriteWithErr($structPtr)
-    if ($wErr -ne 0) {
-      $script:nativeCode = $wErr
-      if ($wErr -eq 8) {
-        $script:failureReason = 'CAPACITY'
-        throw 'ANTIGRAVITY_WINDOWS_CREDENTIAL_STORE_CAPACITY'
-      }
-      $script:failureReason = 'WIN32_ERROR'
-      throw (New-Object System.ComponentModel.Win32Exception($wErr))
-    }
-  } finally {
-    if ($blobPtr -ne [IntPtr]::Zero) {
-      [System.Runtime.InteropServices.Marshal]::Copy((New-Object byte[] $bytes.Length), 0, $blobPtr, $bytes.Length)
-      [System.Runtime.InteropServices.Marshal]::FreeHGlobal($blobPtr)
-    }
-    if ($targetPtr -ne [IntPtr]::Zero) { [System.Runtime.InteropServices.Marshal]::FreeHGlobal($targetPtr) }
-    if ($commentPtr -ne [IntPtr]::Zero) { [System.Runtime.InteropServices.Marshal]::FreeHGlobal($commentPtr) }
-    if ($userPtr -ne [IntPtr]::Zero) { [System.Runtime.InteropServices.Marshal]::FreeHGlobal($userPtr) }
-    if ($structPtr -ne [IntPtr]::Zero) { [System.Runtime.InteropServices.Marshal]::FreeHGlobal($structPtr) }
-    [Array]::Clear($bytes, 0, $bytes.Length)
-  }
-}
-
-$script:stage = 'request'
-$rawReq = [Console]::In.ReadToEnd()
-if ([string]::IsNullOrWhiteSpace($rawReq)) { $script:failureReason = 'EMPTY_REQUEST'; throw 'EMPTY_REQUEST' }
-$req = $rawReq | ConvertFrom-Json
-if ($req.target -ne '${ANTIGRAVITY_WINDOWS_TARGET}') { $script:failureReason = 'INVALID_TARGET'; throw 'INVALID_TARGET' }
-if ($req.operation -eq 'read') {
-  $script:stage = 'read'
-  $val = Read-WinCredUtf8 $req.target
-  [Console]::Out.Write((@{ ok = $true; found = ($null -ne $val); valueB64 = $(if ($null -ne $val) { [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($val)) } else { $null }) } | ConvertTo-Json -Compress))
-} elseif ($req.operation -eq 'write') {
-  $script:stage = 'write'
-  $val = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($req.valueB64))
-  Write-WinCredUtf8 $req.target $req.userName $val
-  [Console]::Out.Write((@{ ok = $true } | ConvertTo-Json -Compress))
-} else {
-  $script:failureReason = 'INVALID_OP'
-  throw 'INVALID_OP'
-}
-} catch {
-  $cause = $_.Exception
-  while ($null -ne $cause -and $cause -isnot [System.ComponentModel.Win32Exception]) { $cause = $cause.InnerException }
-  if ($null -eq $script:nativeCode -and $null -ne $cause) { $script:nativeCode = $cause.NativeErrorCode }
-  if ($null -eq $script:failureReason) {
-    if ($script:nativeCode -eq 8) { $script:failureReason = 'CAPACITY' }
-    elseif ($null -ne $script:nativeCode) { $script:failureReason = 'WIN32_ERROR' }
-    else { $script:failureReason = 'RUNTIME_ERROR' }
-  }
-  $failure = @{ ok = $false; stage = $script:stage; reason = $script:failureReason }
-  if ($null -ne $script:nativeCode) { $failure.nativeCode = $script:nativeCode }
-  [Console]::Out.Write(($failure | ConvertTo-Json -Compress))
-  exit 1
-}
-`;
-}
-
-export function buildWindowsCSharpPowerShellScript() {
-  return `$ErrorActionPreference = 'Stop'
-$script:stage = 'init'
-$script:nativeCode = $null
-$script:failureReason = $null
-try {
-[Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false)
-[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
-$script:stage = 'compile'
-$nativeCodeSrc = @'
-using System;
-using System.ComponentModel;
-using System.Runtime.InteropServices;
-using System.Text;
-
-public static class DingtuAgCredCs {
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct CREDENTIAL {
-        public uint Flags;
-        public uint Type;
-        public string TargetName;
-        public string Comment;
-        public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten;
-        public uint CredentialBlobSize;
-        public IntPtr CredentialBlob;
-        public uint Persist;
-        public uint AttributeCount;
-        public IntPtr Attributes;
-        public string TargetAlias;
-        public string UserName;
-    }
-
-    [DllImport("advapi32.dll", EntryPoint = "CredReadW", CharSet = CharSet.Unicode, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool CredRead(string target, uint type, uint flags, out IntPtr credential);
-
-    [DllImport("advapi32.dll", EntryPoint = "CredWriteW", CharSet = CharSet.Unicode, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool CredWrite(ref CREDENTIAL credential, uint flags);
-
-    [DllImport("advapi32.dll", EntryPoint = "CredFree")]
-    private static extern void CredFree(IntPtr credential);
-
-    public static string ReadUtf8(string target) {
-        IntPtr ptr;
-        if (!CredRead(target, 1, 0, out ptr)) {
-            int err = Marshal.GetLastWin32Error();
-            if (err == 1168) return null;
-            throw new Win32Exception(err);
-        }
-        try {
-            CREDENTIAL cred = (CREDENTIAL)Marshal.PtrToStructure(ptr, typeof(CREDENTIAL));
-            if (cred.CredentialBlobSize == 0 || cred.CredentialBlob == IntPtr.Zero) return null;
-            byte[] buf = new byte[cred.CredentialBlobSize];
-            Marshal.Copy(cred.CredentialBlob, buf, 0, buf.Length);
-            string result = Encoding.UTF8.GetString(buf);
-            Array.Clear(buf, 0, buf.Length);
-            return result;
-        } finally {
-            CredFree(ptr);
-        }
-    }
-
-    public static void WriteUtf8(string target, string userName, string value) {
-        byte[] bytes = Encoding.UTF8.GetBytes(value);
-        if (bytes.Length < 1 || bytes.Length > ${MAX_WINDOWS_CREDENTIAL_BYTES}) {
-            Array.Clear(bytes, 0, bytes.Length);
-            throw new InvalidOperationException("ANTIGRAVITY_CREDENTIAL_TOO_LARGE");
-        }
-        IntPtr blob = IntPtr.Zero;
-        try {
-            blob = Marshal.AllocHGlobal(bytes.Length);
-            Marshal.Copy(bytes, 0, blob, bytes.Length);
-            CREDENTIAL cred = new CREDENTIAL {
-                Flags = 0,
-                Type = 1,
-                TargetName = target,
-                Comment = "Antigravity OAuth credential",
-                CredentialBlobSize = (uint)bytes.Length,
-                CredentialBlob = blob,
-                Persist = 2,
-                AttributeCount = 0,
-                Attributes = IntPtr.Zero,
-                TargetAlias = null,
-                UserName = string.IsNullOrEmpty(userName) ? "${ANTIGRAVITY_WINDOWS_USERNAME}" : userName
-            };
-            if (!CredWrite(ref cred, 0)) {
-                int err = Marshal.GetLastWin32Error();
-                throw new Win32Exception(err);
-            }
-        } finally {
-            if (blob != IntPtr.Zero) {
-                Marshal.Copy(new byte[bytes.Length], 0, blob, bytes.Length);
-                Marshal.FreeHGlobal(blob);
-            }
-            Array.Clear(bytes, 0, bytes.Length);
-        }
-    }
-}
-'@
-Add-Type -TypeDefinition $nativeCodeSrc -Language CSharp -ErrorAction Stop
-$script:stage = 'request'
-$rawReq = [Console]::In.ReadToEnd()
-if ([string]::IsNullOrWhiteSpace($rawReq)) { $script:failureReason = 'EMPTY_REQUEST'; throw 'EMPTY_REQUEST' }
-$req = $rawReq | ConvertFrom-Json
-if ($req.target -ne '${ANTIGRAVITY_WINDOWS_TARGET}') { $script:failureReason = 'INVALID_TARGET'; throw 'INVALID_TARGET' }
-if ($req.operation -eq 'read') {
-  $script:stage = 'read'
-  $val = [DingtuAgCredCs]::ReadUtf8($req.target)
-  [Console]::Out.Write((@{ ok = $true; found = ($null -ne $val); valueB64 = $(if ($null -ne $val) { [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($val)) } else { $null }) } | ConvertTo-Json -Compress))
-} elseif ($req.operation -eq 'write') {
-  $script:stage = 'write'
-  $val = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($req.valueB64))
-  [DingtuAgCredCs]::WriteUtf8($req.target, $req.userName, $val)
-  [Console]::Out.Write((@{ ok = $true } | ConvertTo-Json -Compress))
-} else {
-  $script:failureReason = 'INVALID_OP'
-  throw 'INVALID_OP'
-}
-} catch {
-  $cause = $_.Exception
-  while ($null -ne $cause -and $cause -isnot [System.ComponentModel.Win32Exception]) { $cause = $cause.InnerException }
-  if ($null -ne $cause) { $script:nativeCode = $cause.NativeErrorCode }
-  if ($null -eq $script:failureReason) {
-    if ($script:nativeCode -eq 8) { $script:failureReason = 'CAPACITY' }
-    elseif ($null -ne $script:nativeCode) { $script:failureReason = 'WIN32_ERROR' }
-    else { $script:failureReason = 'RUNTIME_ERROR' }
-  }
-  $failure = @{ ok = $false; stage = $script:stage; reason = $script:failureReason }
-  if ($null -ne $script:nativeCode) { $failure.nativeCode = $script:nativeCode }
-  [Console]::Out.Write(($failure | ConvertTo-Json -Compress))
-  exit 1
-}
-`;
-}
-
-function resolvePowerShellExecutable() {
-  const sysRoot = process.env.SystemRoot || process.env.windir;
-  if (typeof sysRoot === 'string' && sysRoot.trim()) {
-    const candidate = path.join(sysRoot.trim(), 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-    if (existsSync(candidate)) return candidate;
-  }
-  return 'powershell.exe';
-}
-
 function classifyWindowsCredentialFailure({ stderr = '', parsed = null, fallbackReason = 'EXIT_NONZERO' } = {}) {
   if (parsed?.reason === 'CAPACITY' || parsed?.nativeCode === 8 || /ANTIGRAVITY_WINDOWS_CREDENTIAL_STORE_CAPACITY/.test(stderr)) {
     return 'CAPACITY';
   }
-  if (parsed?.reason === 'TOO_LARGE' || /ANTIGRAVITY_CREDENTIAL_TOO_LARGE/.test(stderr)) {
+  if (parsed?.reason === 'TOO_LARGE' || /TOO_LARGE|ANTIGRAVITY_CREDENTIAL_TOO_LARGE/.test(stderr)) {
     return 'TOO_LARGE';
   }
   if (/malicious content|antivirus|AMSI|防病毒|恶意内容|ScriptContainedMaliciousContent/i.test(stderr)) {
     return 'AMSI_BLOCKED';
-  }
-  if (/ConstrainedLanguage|language mode|CannotInvokeMethod|仅在核心类型上支持|方法调用仅受支持/i.test(stderr)) {
-    return 'CONSTRAINED_LANGUAGE';
   }
   if (Number.isInteger(parsed?.nativeCode)) {
     return 'WIN32_ERROR';
@@ -510,25 +167,25 @@ function parseJsonLinesTail(out) {
   return null;
 }
 
-function runWindowsPowerShellScriptOnce({
-  psExecutable,
-  script,
+function runWindowsCredentialHelperOnce({
+  helperExecutable,
   requestPayload,
   timeoutMs,
-  engine,
   spawnImpl = spawn,
 }) {
-  const encodedCommand = Buffer.from(script, 'utf16le').toString('base64');
+  if (!helperExecutable) {
+    return Promise.resolve({ ok: false, engine: 'win_helper', stage: 'spawn', reason: 'SPAWN_ERROR', win32Code: null });
+  }
   return new Promise(resolve => {
     let child;
     try {
-      child = spawnImpl(psExecutable, ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodedCommand], {
+      child = spawnImpl(helperExecutable, ['wincred'], {
         shell: false,
         windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
     } catch {
-      resolve({ ok: false, engine, stage: 'spawn', reason: 'SPAWN_ERROR', win32Code: null });
+      resolve({ ok: false, engine: 'win_helper', stage: 'spawn', reason: 'SPAWN_ERROR', win32Code: null });
       return;
     }
     const stdoutChunks = [];
@@ -538,7 +195,7 @@ function runWindowsPowerShellScriptOnce({
       if (settled) return;
       settled = true;
       try { child.kill(); } catch {}
-      resolve({ ok: false, engine, stage: 'timeout', reason: 'TIMEOUT', win32Code: null });
+      resolve({ ok: false, engine: 'win_helper', stage: 'timeout', reason: 'TIMEOUT', win32Code: null });
     }, timeoutMs);
 
     child.stdout?.on('data', c => stdoutChunks.push(c));
@@ -548,7 +205,7 @@ function runWindowsPowerShellScriptOnce({
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve({ ok: false, engine, stage: 'spawn', reason: 'SPAWN_ERROR', win32Code: null });
+      resolve({ ok: false, engine: 'win_helper', stage: 'spawn', reason: 'SPAWN_ERROR', win32Code: null });
     });
     child.on('close', code => {
       if (settled) return;
@@ -570,7 +227,7 @@ function runWindowsPowerShellScriptOnce({
         ? parsed.stage
         : (code !== 0 && !out ? 'init' : 'unknown');
       const win32Code = Number.isInteger(parsed?.nativeCode) ? parsed.nativeCode : null;
-      resolve({ ok: false, engine, stage, reason, win32Code });
+      resolve({ ok: false, engine: 'win_helper', stage, reason, win32Code });
     });
     try {
       child.stdin?.write(requestPayload, 'utf8');
@@ -607,40 +264,25 @@ function buildWindowsExecFailureError(failure) {
   return Object.assign(fail('CREDENTIAL_WRITE_FAILED', 'Windows 凭据管理器操作未完成。'), { details });
 }
 
-export async function defaultExecWindowsCredential(requestObj, timeoutMs = 12_000, { spawnImpl = spawn, psExecutable = null } = {}) {
+export async function defaultExecWindowsCredential(requestObj, timeoutMs = 12_000, { spawnImpl = spawn, helperPath = null } = {}) {
   if (!requestObj || requestObj.target !== ANTIGRAVITY_WINDOWS_TARGET) {
     throw fail('CREDENTIAL_WRITE_FAILED', 'Windows 凭据目标名称不在允许范围内。');
   }
-  const executable = psExecutable || resolvePowerShellExecutable();
+  const helperExecutable = helperPath || resolveWinHelperPath({
+    platform: 'win32',
+    allowMissing: spawnImpl !== spawn,
+  });
   const requestPayload = JSON.stringify(requestObj);
 
-  const attempt1 = await runWindowsPowerShellScriptOnce({
-    psExecutable: executable,
-    script: buildWindowsPowerShellScript(),
+  const attempt = await runWindowsCredentialHelperOnce({
+    helperExecutable,
     requestPayload,
     timeoutMs,
-    engine: 'reflection_emit',
     spawnImpl,
   });
-  if (attempt1.ok) return attempt1.result;
+  if (attempt.ok) return attempt.result;
 
-  const shouldFallbackToCSharp = !Number.isInteger(attempt1.win32Code)
-    && !['TIMEOUT', 'SPAWN_ERROR', 'CAPACITY', 'TOO_LARGE', 'INVALID_TARGET', 'INVALID_OP', 'EMPTY_REQUEST'].includes(attempt1.reason);
-
-  if (shouldFallbackToCSharp) {
-    const attempt2 = await runWindowsPowerShellScriptOnce({
-      psExecutable: executable,
-      script: buildWindowsCSharpPowerShellScript(),
-      requestPayload,
-      timeoutMs,
-      engine: 'csharp_add_type',
-      spawnImpl,
-    });
-    if (attempt2.ok) return attempt2.result;
-    throw buildWindowsExecFailureError(attempt2);
-  }
-
-  throw buildWindowsExecFailureError(attempt1);
+  throw buildWindowsExecFailureError(attempt);
 }
 
 function decodeJwtEmailHint(idToken) {
@@ -710,11 +352,10 @@ export function readAntigravityActiveHints({
   };
 }
 
-export async function readAntigravityCredential({
+export function readAntigravityCredentialFilesSync({
   platform = process.platform,
   homeDir = os.homedir(),
   appDataDir = process.env.APPDATA || path.join(homeDir, 'AppData', 'Roaming'),
-  execWindowsCred = defaultExecWindowsCredential,
 } = {}) {
   const geminiDir = path.join(homeDir, '.gemini');
   const fallbackPath = path.join(geminiDir, 'jetski-standalone-oauth-token');
@@ -723,34 +364,18 @@ export async function readAntigravityCredential({
 
   let parsed = null;
   let source = null;
-
-  if (isWindowsPlatform(platform)) {
-    try {
-      const res = await execWindowsCred({ operation: 'read', target: ANTIGRAVITY_WINDOWS_TARGET });
-      if (res?.ok && res.found && typeof res.valueB64 === 'string') {
-        const secret = Buffer.from(res.valueB64, 'base64').toString('utf8');
-        parsed = parseAntigravityCredentialJson(secret);
-        if (parsed) source = 'windows-credential';
-      }
-    } catch {
-      // Fall through to standalone fallback file.
-    }
-  }
-
-  if (!parsed && existsSync(fallbackPath)) {
+  if (existsSync(fallbackPath)) {
     try {
       parsed = parseAntigravityCredentialJson(readFileSync(fallbackPath, 'utf8'));
       if (parsed) source = 'fallback-file';
     } catch {}
   }
-
   if (!parsed && existsSync(cliPath)) {
     try {
       parsed = parseAntigravityCredentialJson(readFileSync(cliPath, 'utf8'));
       if (parsed) source = 'cli-file';
     } catch {}
   }
-
   if (!parsed) {
     return {
       found: false,
@@ -760,7 +385,6 @@ export async function readAntigravityCredential({
       activeHintEmail: activeHint.activeHintEmail,
     };
   }
-
   return {
     found: true,
     source,
@@ -769,6 +393,40 @@ export async function readAntigravityCredential({
     activeHintEmail: activeHint.activeHintEmail,
     accountId: activeHint.accountId || null,
   };
+}
+
+export async function readAntigravityCredential({
+  platform = process.platform,
+  homeDir = os.homedir(),
+  appDataDir = process.env.APPDATA || path.join(homeDir, 'AppData', 'Roaming'),
+  execWindowsCred = defaultExecWindowsCredential,
+  skipWindowsCredential = false,
+} = {}) {
+  if (isWindowsPlatform(platform) && !skipWindowsCredential) {
+    const geminiDir = path.join(homeDir, '.gemini');
+    const activeHint = readAntigravityActiveHints({ platform, homeDir, appDataDir });
+    try {
+      const res = await execWindowsCred({ operation: 'read', target: ANTIGRAVITY_WINDOWS_TARGET });
+      if (res?.ok && res.found && typeof res.valueB64 === 'string') {
+        const secret = Buffer.from(res.valueB64, 'base64').toString('utf8');
+        const parsed = parseAntigravityCredentialJson(secret);
+        if (parsed) {
+          return {
+            found: true,
+            source: 'windows-credential',
+            ...parsed,
+            email: parsed.idTokenEmail || decodeJwtEmailHint(parsed.idToken) || activeHint.email || activeHint.appStorageEmail || null,
+            activeHintEmail: activeHint.activeHintEmail,
+            accountId: activeHint.accountId || null,
+            geminiDir,
+          };
+        }
+      }
+    } catch {
+      // Fall through to standalone fallback file.
+    }
+  }
+  return readAntigravityCredentialFilesSync({ platform, homeDir, appDataDir });
 }
 
 function resolveAppDataDir(homeDir, appDataDir) {
@@ -808,8 +466,17 @@ function deriveLegacyMediaDeviceIdSalt(installationId, machineId) {
     .toUpperCase();
 }
 
+function deriveLegacyCapSid(installationId, devDeviceId) {
+  const hex = crypto.createHash('sha256')
+    .update(`${installationId}:${devDeviceId}:cap-sid`)
+    .digest('hex')
+    .slice(0, 32)
+    .toLowerCase();
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
 /**
- * Generates an isolated per-account telemetry & installation identity set for Antigravity IDE.
+ * Generates an isolated per-account telemetry & installation identity set for Antigravity / Codex / Gemini CLI.
  */
 export function generateDeviceIdentity() {
   return Object.freeze({
@@ -819,6 +486,7 @@ export function generateDeviceIdentity() {
     devDeviceId: crypto.randomUUID().toLowerCase(),
     sqmId: `{${crypto.randomUUID().toUpperCase()}}`,
     mediaDeviceIdSalt: generateMediaDeviceIdSalt(),
+    capSid: crypto.randomUUID().toLowerCase(),
   });
 }
 
@@ -833,6 +501,7 @@ export function normalizeDeviceIdentity(raw) {
   const devDeviceId = typeof raw.devDeviceId === 'string' ? raw.devDeviceId.trim().toLowerCase() : '';
   const sqmRaw = typeof raw.sqmId === 'string' ? raw.sqmId.trim().toUpperCase() : '';
   const saltRaw = typeof raw.mediaDeviceIdSalt === 'string' ? raw.mediaDeviceIdSalt.trim().toUpperCase() : '';
+  const capSidRaw = typeof raw.capSid === 'string' ? raw.capSid.trim().toLowerCase() : '';
   if (!DEVICE_UUID_RE.test(installationId)
       || !DEVICE_HEX64_RE.test(machineId)
       || !DEVICE_HEX64_RE.test(macMachineId)
@@ -843,6 +512,9 @@ export function normalizeDeviceIdentity(raw) {
   const mediaDeviceIdSalt = DEVICE_MEDIA_SALT_RE.test(saltRaw)
     ? saltRaw
     : deriveLegacyMediaDeviceIdSalt(installationId, machineId);
+  const capSid = DEVICE_UUID_RE.test(capSidRaw)
+    ? capSidRaw
+    : deriveLegacyCapSid(installationId, devDeviceId);
   return Object.freeze({
     installationId,
     machineId,
@@ -850,26 +522,50 @@ export function normalizeDeviceIdentity(raw) {
     devDeviceId,
     sqmId: sqmRaw,
     mediaDeviceIdSalt,
+    capSid,
   });
 }
 
 /**
  * Atomically syncs an account's persistent deviceIdentity to Antigravity's installation_id,
- * machineid, User/globalStorage/storage.json telemetry.* keys, and Preferences electron.media.device_id_salt
- * while preserving all other settings.
+ * .updaterId, antigravity_state.pbtxt (installation_uuid line only), machineid,
+ * User/globalStorage/storage.json telemetry.* keys, and Preferences electron.media.device_id_salt
+ * while preserving all other UI/onboarding/workspace settings.
  */
 export function syncAntigravityDeviceIdentity(deviceIdentity, {
   platform = process.platform,
   homeDir = os.homedir(),
   appDataDir = null,
+  antigravityDirOverride = null,
+  skipInstallationId = false,
 } = {}) {
   const normalized = normalizeDeviceIdentity(deviceIdentity) || generateDeviceIdentity();
-  const installationIdPath = path.join(homeDir, '.gemini', 'antigravity', 'installation_id');
-  atomicWriteText(installationIdPath, `${normalized.installationId}\n`);
+  if (!skipInstallationId) {
+    const agHomeDir = path.join(homeDir, '.gemini', 'antigravity');
+    const installationIdPath = path.join(agHomeDir, 'installation_id');
+    atomicWriteText(installationIdPath, `${normalized.installationId}\n`);
+    const pbtxtPath = path.join(agHomeDir, 'antigravity_state.pbtxt');
+    if (existsSync(pbtxtPath)) {
+      try {
+        const rawPbtxt = readFileSync(pbtxtPath, 'utf8');
+        const nextPbtxt = rawPbtxt.replace(
+          /^(\s*installation_uuid\s*:\s*)"[^"]*"/m,
+          `$1"${normalized.installationId}"`,
+        );
+        if (nextPbtxt !== rawPbtxt) {
+          atomicWriteText(pbtxtPath, nextPbtxt);
+        }
+      } catch {}
+    }
+  }
 
-  const antigravityDir = resolveAntigravityAppDataDir({ platform, homeDir, appDataDir });
+  const antigravityDir = (typeof antigravityDirOverride === 'string' && antigravityDirOverride.trim())
+    ? antigravityDirOverride.trim()
+    : resolveAntigravityAppDataDir({ platform, homeDir, appDataDir });
   const machineIdPath = path.join(antigravityDir, 'machineid');
   atomicWriteText(machineIdPath, normalized.devDeviceId);
+  const updaterIdPath = path.join(antigravityDir, '.updaterId');
+  atomicWriteText(updaterIdPath, normalized.installationId);
 
   const storageJsonPath = path.join(antigravityDir, 'User', 'globalStorage', 'storage.json');
   let storageObj = {};
@@ -924,6 +620,129 @@ export function syncAntigravityDeviceIdentity(deviceIdentity, {
   return normalized;
 }
 
+/**
+ * Seeds a newly created Antigravity independent cage's `antigravity_state.pbtxt` from the host's
+ * non-identity UI/onboarding settings (`post_onboarding`, `seen_nuxs`, `agent_onboarding_completed`,
+ * `product_skin`) combined with the cage's fresh `installation_uuid`.
+ */
+export function seedAntigravityCageStatePbtxt({
+  hostHomeDir = os.homedir(),
+  cageHomeDir,
+  installationId,
+} = {}) {
+  if (!cageHomeDir || !installationId || !DEVICE_UUID_RE.test(String(installationId).trim())) return false;
+  const cagePbtxt = path.join(cageHomeDir, '.gemini', 'antigravity', 'antigravity_state.pbtxt');
+  if (existsSync(cagePbtxt)) return false;
+  const hostPbtxt = path.join(hostHomeDir, '.gemini', 'antigravity', 'antigravity_state.pbtxt');
+  if (!existsSync(hostPbtxt)) return false;
+  try {
+    const lines = readFileSync(hostPbtxt, 'utf8').split(/\r?\n/);
+    const kept = lines.filter(line => /^\s*(?:post_onboarding|seen_nuxs|agent_onboarding_completed|product_skin)\b/.test(line));
+    const cleanId = String(installationId).trim().toLowerCase();
+    const outLines = [...kept, `installation_uuid: "${cleanId}"`];
+    atomicWriteText(cagePbtxt, `${outLines.join('\n')}\n`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Atomically syncs an account's persistent `installationId` and `capSid` into `<homeDir>/.codex/installation_id`
+ * and `<homeDir>/.codex/cap_sid`, without touching any project state, SQLite history, sessions, or config.toml.
+ */
+export function syncCodexDeviceIdentity(deviceIdentity, {
+  homeDir = os.homedir(),
+} = {}) {
+  const normalized = normalizeDeviceIdentity(deviceIdentity) || generateDeviceIdentity();
+  const codexDir = path.join(homeDir, '.codex');
+  atomicWriteText(path.join(codexDir, 'installation_id'), `${normalized.installationId}\n`);
+  atomicWriteText(path.join(codexDir, 'cap_sid'), `${normalized.capSid}\n`);
+  return normalized;
+}
+
+/**
+ * Atomically syncs an account's persistent `installationId` into `<homeDir>/.gemini/installation_id`,
+ * without touching `projects.json`, `trustedFolders.json`, `settings.json`, or `history/`.
+ */
+export function syncGeminiCliDeviceIdentity(deviceIdentity, {
+  homeDir = os.homedir(),
+} = {}) {
+  const normalized = normalizeDeviceIdentity(deviceIdentity) || generateDeviceIdentity();
+  atomicWriteText(path.join(homeDir, '.gemini', 'installation_id'), `${normalized.installationId}\n`);
+  return normalized;
+}
+
+export function writeAntigravityCredentialFilesSync({
+  accessToken = '',
+  refreshToken = '',
+  idToken = null,
+  expiry = null,
+  email = null,
+  accountId = null,
+  syncCli = false,
+  payloadJsonOverride = null,
+} = {}, {
+  platform = process.platform,
+  homeDir = os.homedir(),
+  appDataDir = null,
+  now = Date.now,
+} = {}) {
+  const payloadJson = typeof payloadJsonOverride === 'string' && payloadJsonOverride
+    ? payloadJsonOverride
+    : buildAntigravityCredentialJson({ accessToken, refreshToken, idToken, expiry, email });
+  const writtenTargets = [];
+  const geminiDir = path.join(homeDir, '.gemini');
+  const fallbackPath = path.join(geminiDir, 'jetski-standalone-oauth-token');
+  atomicWriteText(fallbackPath, payloadJson);
+  writtenTargets.push('fallback-file');
+
+  const rootOauthPath = path.join(geminiDir, 'antigravity-oauth-token');
+  if (existsSync(rootOauthPath)) {
+    atomicWriteText(rootOauthPath, payloadJson);
+    writtenTargets.push('root-oauth-file');
+  }
+
+  const cliDir = path.join(geminiDir, 'antigravity-cli');
+  const cliOauthPath = path.join(cliDir, 'antigravity-oauth-token');
+  if (syncCli || existsSync(cliDir) || existsSync(cliOauthPath)) {
+    atomicWriteText(cliOauthPath, payloadJson);
+    writtenTargets.push('cli-file');
+  }
+
+  const cleanEmail = cleanText(email || '', 160);
+  const activeAccount = {
+    version: 1,
+    accountId: cleanText(accountId || '', 64) || 'main',
+    email: cleanEmail || '',
+    source: 'dingtu',
+    switchedAt: typeof now === 'function' ? now() : now,
+  };
+  atomicWriteText(path.join(geminiDir, 'antigravity', 'active-account.json'), JSON.stringify(activeAccount, null, 2));
+  writtenTargets.push('active-account');
+
+  if (cleanEmail && cleanEmail.includes('@')) {
+    const appStoragePath = resolveAppStoragePath({ platform, homeDir, appDataDir });
+    if (existsSync(appStoragePath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(appStoragePath, 'utf8'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          parsed['agy.onboarding.lastLoginUsername'] = cleanEmail;
+          atomicWriteText(appStoragePath, JSON.stringify(parsed, null, 2));
+          writtenTargets.push('app-storage');
+        }
+      } catch {
+        // Ignore malformed external app_storage.json without breaking credential switch.
+      }
+    }
+  }
+
+  return Object.freeze({
+    ok: true,
+    writtenTargets: Object.freeze(writtenTargets),
+  });
+}
+
 export async function writeAntigravityCredential({
   accessToken = '',
   refreshToken = '',
@@ -937,6 +756,7 @@ export async function writeAntigravityCredential({
   homeDir = os.homedir(),
   appDataDir = null,
   execWindowsCred = defaultExecWindowsCredential,
+  skipWindowsCredential = false,
   now = Date.now,
   retryDelayMs = 200,
 } = {}) {
@@ -955,7 +775,7 @@ export async function writeAntigravityCredential({
     || err?.nativeCode === 1783;
 
   const writtenTargets = [];
-  if (isWindowsPlatform(platform)) {
+  if (isWindowsPlatform(platform) && !skipWindowsCredential) {
     const boundedRetryDelayMs = Math.max(0, Math.min(2000, Number(retryDelayMs) || 0));
     const attemptWindowsWriteOnce = async candidateJson => {
       const res = await execWindowsCred({
@@ -1034,53 +854,19 @@ export async function writeAntigravityCredential({
     writtenTargets.push('windows-credential');
   }
 
-  const geminiDir = path.join(homeDir, '.gemini');
-  const fallbackPath = path.join(geminiDir, 'jetski-standalone-oauth-token');
-  atomicWriteText(fallbackPath, payloadJson);
-  writtenTargets.push('fallback-file');
-
-  const rootOauthPath = path.join(geminiDir, 'antigravity-oauth-token');
-  if (existsSync(rootOauthPath)) {
-    atomicWriteText(rootOauthPath, payloadJson);
-    writtenTargets.push('root-oauth-file');
-  }
-
-  const cliDir = path.join(geminiDir, 'antigravity-cli');
-  const cliOauthPath = path.join(cliDir, 'antigravity-oauth-token');
-  if (syncCli || existsSync(cliDir) || existsSync(cliOauthPath)) {
-    atomicWriteText(cliOauthPath, payloadJson);
-    writtenTargets.push('cli-file');
-  }
-
-  const cleanEmail = cleanText(email || '', 160);
-  const activeAccount = {
-    version: 1,
-    accountId: cleanText(accountId || '', 64) || 'main',
-    email: cleanEmail || '',
-    source: 'dingtu',
-    switchedAt: typeof now === 'function' ? now() : now,
-  };
-  atomicWriteText(path.join(geminiDir, 'antigravity', 'active-account.json'), JSON.stringify(activeAccount, null, 2));
-  writtenTargets.push('active-account');
-
-  if (cleanEmail && cleanEmail.includes('@')) {
-    const appStoragePath = resolveAppStoragePath({ platform, homeDir, appDataDir });
-    if (existsSync(appStoragePath)) {
-      try {
-        const parsed = JSON.parse(readFileSync(appStoragePath, 'utf8'));
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          parsed['agy.onboarding.lastLoginUsername'] = cleanEmail;
-          atomicWriteText(appStoragePath, JSON.stringify(parsed, null, 2));
-          writtenTargets.push('app-storage');
-        }
-      } catch {
-        // Ignore malformed external app_storage.json without breaking credential switch.
-      }
-    }
-  }
+  const fileRes = writeAntigravityCredentialFilesSync({
+    accessToken,
+    refreshToken,
+    idToken,
+    expiry,
+    email,
+    accountId,
+    syncCli,
+    payloadJsonOverride: payloadJson,
+  }, { platform, homeDir, appDataDir, now });
 
   return Object.freeze({
     ok: true,
-    writtenTargets: Object.freeze(writtenTargets),
+    writtenTargets: Object.freeze([...writtenTargets, ...fileRes.writtenTargets]),
   });
 }
