@@ -232,7 +232,7 @@ export function measureProxyHttpLatency({
           status: 'error',
           e2eTtfbMs: null,
           totalMs: clampDurationMs(Date.now() - startedAt),
-          httpStatus: sanitizeHttpStatus(res.statusCode),
+          httpStatus: sanitizeHttpStatus(res?.statusCode),
           errorCode: 'PROXY_CONNECT_FAILED',
         });
         return;
@@ -240,7 +240,7 @@ export function measureProxyHttpLatency({
       tlsSocket = tls.connect({ socket, servername: targetHost, rejectUnauthorized: true }, () => {
         if (settled) return;
         tlsSocket.write(
-          `GET ${targetPath} HTTP/1.1\r\nHost: ${targetHost}\r\nUser-Agent: DingtuDesktop/0.3.0\r\nConnection: close\r\n\r\n`,
+          `GET ${targetPath} HTTP/1.1\r\nHost: ${targetHost}\r\nUser-Agent: DingtuDesktop/0.3.1\r\nConnection: close\r\n\r\n`,
         );
       });
       let ttfbMs = null;
@@ -251,7 +251,7 @@ export function measureProxyHttpLatency({
           ttfbMs = clampDurationMs(Date.now() - startedAt);
         }
         if (parsedStatus === null && headerBuf.length < 512) {
-          headerBuf += chunk.toString('latin1');
+          headerBuf += (typeof chunk === 'string' ? chunk : (typeof chunk?.toString === 'function' ? chunk.toString('latin1') : ''));
           const m = headerBuf.match(/^HTTP\/\d\.\d\s+(\d{3})/);
           if (m) parsedStatus = Number(m[1]);
         }
@@ -293,7 +293,7 @@ export function createTelemetrySyncer({
   proxy,
   accounts,
   platform = ({ win32: 'windows', darwin: 'macos', linux: 'linux' }[process.platform] || 'windows'),
-  appVersion = '0.3.0',
+  appVersion = '0.3.1',
   now = Date.now,
   fastFlushDebounceMs = FAST_FLUSH_DEBOUNCE_MS,
   dataPlaneDedupWindowMs = DATA_PLANE_DEDUP_WINDOW_MS,
@@ -315,7 +315,7 @@ export function createTelemetrySyncer({
   const safePlatform = PLATFORM_SET.has(platform) ? platform : 'windows';
   const safeVersion = typeof appVersion === 'string' && appVersion.trim()
     ? appVersion.trim().slice(0, 32)
-    : '0.3.0';
+    : '0.3.1';
   const boundedDedupWindowMs = Number.isFinite(dataPlaneDedupWindowMs) && dataPlaneDedupWindowMs >= 0
     ? Math.min(300_000, Math.round(dataPlaneDedupWindowMs))
     : DATA_PLANE_DEDUP_WINDOW_MS;

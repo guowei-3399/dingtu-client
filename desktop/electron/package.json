@@ -1,6 +1,6 @@
 {
   "name": "dingtu-desktop",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -79,7 +79,8 @@
       "production-proxy.mjs",
       "production-config-policy.mjs",
       "exit-pool-scheduler.mjs",
-      "win-helper-path.mjs"
+      "win-helper-path.mjs",
+      "smart-account-relay.mjs"
     ],
     "linux": {
       "target": [

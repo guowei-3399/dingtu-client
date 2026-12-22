@@ -128,3 +128,46 @@ test('floating-card.html enforces strict CSP, loads external floating-card.js wi
 
   assert.equal(pkg.build.files.includes('floating-card.js'), true);
 });
+
+test('v1.67 §55.2 floating quota card exposes recommendedRelay on <5% slot and handles relay-switch IPC', async () => {
+  const now = 1_700_000_000_000;
+  const snap = buildFloatingQuotaSnapshot({
+    activeByApp: { antigravity: 'ag-1' },
+    accounts: [
+      { id: 'ag-1', appId: 'antigravity', email: 'low@dingtu.test', plan: 'PRO', status: 'ready', lockedCountryCode: 'US', quotas: [{ id: '5h', label: '5h', remainingPct: 3 }, { id: 'w', label: '7天', remainingPct: 20 }] },
+      { id: 'ag-2', appId: 'antigravity', email: 'warm@dingtu.test', plan: 'PRO', status: 'ready', lockedCountryCode: 'US', quotas: [{ id: '5h', label: '5h', remainingPct: 80 }, { id: 'w', label: '7天', remainingPct: 65 }] },
+    ],
+  }, { nowMs: now });
+  assert.equal(snap.items[0].recommendedRelay?.accountId, 'ag-2');
+
+  const switched = [];
+  const ipcHandlers = new Map();
+  const createdWindows = [];
+  class FakeWin extends EventEmitter {
+    constructor() {
+      super();
+      this.webContents = new EventEmitter();
+      this.webContents.send = () => {};
+      this.webContents.isDestroyed = () => false;
+      createdWindows.push(this);
+    }
+    isDestroyed() { return false; }
+    setAlwaysOnTop() {}
+    showInactive() {}
+    async loadURL() {}
+  }
+  const ctrl = createFloatingQuotaCardController({
+    BrowserWindow: FakeWin,
+    ipcMain: { on(ch, fn) { ipcHandlers.set(ch, fn); }, removeAllListeners() {} },
+    htmlPath: 'D:\\fake\\floating-card.html',
+    preloadPath: 'D:\\fake\\floating-card-preload.cjs',
+    getSnapshot: () => snap,
+    onRelaySwitch: payload => switched.push(payload),
+  });
+  await ctrl.open();
+  const sender = createdWindows[0].webContents;
+  ipcHandlers.get('dingtu:floating-card-action')({ sender }, { action: 'relay-switch', appId: 'antigravity', accountId: 'ag-2' });
+  await new Promise(r => setTimeout(r, 10));
+  assert.deepEqual(switched, [{ appId: 'antigravity', accountId: 'ag-2' }]);
+});
+

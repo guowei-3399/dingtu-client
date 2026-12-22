@@ -149,7 +149,12 @@ export function createProductionProxyController({
   heartbeatDebounceMs = 0,
   shutdownHeartbeatTimeoutMs = 800,
   networkWatchIntervalMs = 3_000,
+  dpiAvoidEntryTtlMs = 10 * 60 * 1000,
+  dpiAvoidEntryMax = 4,
+  dpiCircuitBreakerWindowMs = 3 * 60 * 1000,
+  dpiCircuitBreakerThreshold = 3,
   networkChangeDebounceMs = 800,
+  topologyRenewBackoffMs = [10_000, 30_000, 60_000, 120_000],
 } = {}) {
   if (typeof auth?.productionConfig !== 'function' || typeof proxy?.startConfig !== 'function'
       || typeof proxy?.stop !== 'function' || typeof proxy?.status !== 'function'
@@ -180,7 +185,16 @@ export function createProductionProxyController({
   let resumeReconnecting = false;
   let lastLeaseExpiredStopAtMs = null;
   let queuedImmediateRenew = false;
+  const topologyBackoffSteps = Array.isArray(topologyRenewBackoffMs)
+    && topologyRenewBackoffMs.length > 0
+    && topologyRenewBackoffMs.every(n => Number.isFinite(n) && n >= 50)
+    ? topologyRenewBackoffMs.map(n => Math.round(n))
+    : [10_000, 30_000, 60_000, 120_000];
   let queuedForceNewBackend = false;
+  let queuedTopologyFingerprint = null;
+  let lastAttemptedTopologyFingerprint = null;
+  let topologyRenewFailureCount = 0;
+  let topologyRenewBlockedUntilMs = 0;
   let fastRenewDeferredTimer = null;
   let emergencyFailoverDeferredTimer = null;
   let renewTimer = null;
@@ -222,6 +236,15 @@ export function createProductionProxyController({
   let consecutiveEofBursts = 0;
   let lastEofBurstAt = null;
   let lastFastRenewAtMs = 0;
+  let lastDataPlaneResetAt = null;
+  let consecutiveResetBursts = 0;
+  let lastResetBurstAt = null;
+  let lastDpiHitOrigin = null;
+  let ispDpiResetDetected = false;
+  let dpiCircuitBreakerActive = false;
+  const avoidedEntryHosts = [];
+  const dpiResetHitTimestamps = [];
+  const DPI_RESET_ERROR_CODES = new Set(['DATA_PLANE_UPSTREAM_RESET']);
   const fastRenewTimestamps = [];
   const stderrErrorTimestamps = [];
   const UPSTREAM_EOF_ERROR_CODES = new Set([
@@ -559,6 +582,73 @@ export function createProductionProxyController({
     refreshHeartbeatCadence(activeEpoch);
   }
 
+  function resetTopologyRenewBackoff() {
+    lastAttemptedTopologyFingerprint = null;
+    topologyRenewFailureCount = 0;
+    topologyRenewBlockedUntilMs = 0;
+  }
+
+  function pruneAvoidedEntryHosts(currentMs = now()) {
+    const ttl = Number.isFinite(dpiAvoidEntryTtlMs) && dpiAvoidEntryTtlMs > 0 ? dpiAvoidEntryTtlMs : 10 * 60 * 1000;
+    for (let i = avoidedEntryHosts.length - 1; i >= 0; i -= 1) {
+      if (currentMs - avoidedEntryHosts[i].addedAt >= ttl) {
+        avoidedEntryHosts.splice(i, 1);
+      }
+    }
+  }
+
+  function getActiveAvoidedEntryHosts() {
+    pruneAvoidedEntryHosts(now());
+    return avoidedEntryHosts.map(item => item.host);
+  }
+
+  function recordAvoidedEntryHost(host) {
+    const clean = typeof host === 'string' ? host.trim().toLowerCase() : '';
+    if (!clean) return;
+    const t = now();
+    pruneAvoidedEntryHosts(t);
+    const maxCount = Number.isInteger(dpiAvoidEntryMax) && dpiAvoidEntryMax >= 1 ? dpiAvoidEntryMax : 4;
+    const existingIdx = avoidedEntryHosts.findIndex(item => item.host === clean);
+    if (existingIdx >= 0) avoidedEntryHosts.splice(existingIdx, 1);
+    avoidedEntryHosts.push({ host: clean, addedAt: t });
+    while (avoidedEntryHosts.length > maxCount) {
+      avoidedEntryHosts.shift();
+    }
+  }
+
+  function clearDpiBreakerState({ clearAvoidedHosts = false } = {}) {
+    ispDpiResetDetected = false;
+    dpiCircuitBreakerActive = false;
+    dpiResetHitTimestamps.length = 0;
+    lastDataPlaneResetAt = null;
+    consecutiveResetBursts = 0;
+    lastResetBurstAt = null;
+    lastDpiHitOrigin = null;
+    if (clearAvoidedHosts) avoidedEntryHosts.length = 0;
+  }
+
+  function recordDpiResetAndRotate() {
+    const t = now();
+    const winMs = Number.isFinite(dpiCircuitBreakerWindowMs) && dpiCircuitBreakerWindowMs > 0 ? dpiCircuitBreakerWindowMs : 3 * 60 * 1000;
+    const threshold = Number.isInteger(dpiCircuitBreakerThreshold) && dpiCircuitBreakerThreshold >= 1 ? dpiCircuitBreakerThreshold : 3;
+    const currentOriginHost = activeOriginInfo?.originHost || activeOriginInfo?.originIp || null;
+    if (currentOriginHost) {
+      lastDpiHitOrigin = currentOriginHost;
+      recordAvoidedEntryHost(currentOriginHost);
+    }
+    while (dpiResetHitTimestamps.length > 0 && t - dpiResetHitTimestamps[0] >= winMs) {
+      dpiResetHitTimestamps.shift();
+    }
+    dpiResetHitTimestamps.push(t);
+    audit('proxy_isp_dpi_reset_detected', { code: 'ISP_TLS_HANDSHAKE_RESET' });
+    if (dpiResetHitTimestamps.length >= threshold) {
+      ispDpiResetDetected = true;
+      dpiCircuitBreakerActive = true;
+      return { circuitBreakerTripped: true, avoidEntryHosts: getActiveAvoidedEntryHosts() };
+    }
+    return { circuitBreakerTripped: false, avoidEntryHosts: getActiveAvoidedEntryHosts() };
+  }
+
   function resetDeadSlotSignals({ preserveConflictHint = false } = {}) {
     clearFastReprobeTimer();
     pendingStderrBurstWhileProbing = false;
@@ -583,6 +673,8 @@ export function createProductionProxyController({
     pendingTopologyFingerprint = null;
     stderrErrorTimestamps.length = 0;
     resetDeadSlotSignals();
+    clearDpiBreakerState({ clearAvoidedHosts: false });
+    resetTopologyRenewBackoff();
   }
 
   function stop() {
@@ -832,8 +924,13 @@ export function createProductionProxyController({
           status: 'warn',
           retryable: true,
         });
+        const nowCheck = now();
+        if (lastAttemptedTopologyFingerprint === nextFp && nowCheck < topologyRenewBlockedUntilMs) {
+          return;
+        }
+        lastAttemptedTopologyFingerprint = nextFp;
         if (renewTimer !== null) { cancelSchedule(renewTimer); renewTimer = null; }
-        void renew(activeEpoch, { forceNewBackend: true });
+        void renew(activeEpoch, { forceNewBackend: true, topologyFingerprint: nextFp });
       };
       if (debounceMs === 0) {
         triggerChangeRenew();
@@ -992,6 +1089,9 @@ export function createProductionProxyController({
     if (UPSTREAM_EOF_ERROR_CODES.has(errorCode)) {
       lastDataPlaneEofAt = t;
     }
+    if (DPI_RESET_ERROR_CODES.has(errorCode)) {
+      lastDataPlaneResetAt = t;
+    }
     if (HIJACK_DATA_PLANE_ERROR_CODES.has(errorCode)) {
       lastHijackDataPlaneErrAt = t;
     }
@@ -1023,6 +1123,15 @@ export function createProductionProxyController({
           lastEofBurstAt = t;
         }
         burstTriggered = true;
+        if (DPI_RESET_ERROR_CODES.has(errorCode)) {
+          consecutiveResetBursts = lastResetBurstAt !== null && t - lastResetBurstAt <= 60_000 ? consecutiveResetBursts + 1 : 1;
+          lastResetBurstAt = t;
+          const dpiRes = recordDpiResetAndRotate();
+          if (!dpiRes.circuitBreakerTripped) {
+            void triggerFastRenew('isp_dpi_handshake_reset');
+          }
+          return;
+        }
         void verifyAndRecoverDeadSlot('stderr_burst');
       }
     }
@@ -1093,7 +1202,7 @@ export function createProductionProxyController({
     return { cleared: true };
   }
 
-  async function renew(activeEpoch, { forceNewBackend = false } = {}) {
+  async function renew(activeEpoch, { forceNewBackend = false, topologyFingerprint = null } = {}) {
     if (activeEpoch !== epoch || pending || !proxy.isRunning()) return;
     if (typeof proxy.reloadConfig !== 'function') return;
     if (proxy.status?.()?.state === 'starting') {
@@ -1144,10 +1253,12 @@ export function createProductionProxyController({
         stop();
         return;
       }
+      const avoidEntryHosts = getActiveAvoidedEntryHosts();
       const envelope = await auth.productionConfig(transport, {
         stageOverride: 'lease_renew',
         environmentMode: requestedMode,
         capabilities: ['multi_exit_v1'],
+        ...(avoidEntryHosts.length > 0 ? { avoidEntryHosts } : {}),
       });
       if (activeEpoch !== epoch || resolveEnvironmentMode() !== requestedMode) {
         stop();
@@ -1194,6 +1305,7 @@ export function createProductionProxyController({
       refreshHeartbeatCadence(activeEpoch);
       consecutiveRenewalFailures = 0;
       consecutiveOriginTcpTimeouts = 0;
+      resetTopologyRenewBackoff();
       resetDeadSlotSignals({ preserveConflictHint: true });
       activeOriginInfo = {
         originHost: originMeta.originHost || null,
@@ -1252,6 +1364,11 @@ export function createProductionProxyController({
         }, nextDelay);
         renewTimer?.unref?.();
         return;
+      }
+      if (topologyFingerprint && topologyFingerprint === lastAttemptedTopologyFingerprint) {
+        const delayIdx = Math.min(topologyRenewFailureCount, topologyBackoffSteps.length - 1);
+        topologyRenewBlockedUntilMs = now() + topologyBackoffSteps[delayIdx];
+        topologyRenewFailureCount += 1;
       }
       audit('proxy_renewal_failed', { code, status: error?.status, requestId: error?.requestId });
       if (!error?._telemetryRecorded) {
@@ -1454,9 +1571,12 @@ export function createProductionProxyController({
       if (startedEpoch !== epoch || resolveEnvironmentMode() !== requestedMode) throw fail('PROXY_START_CANCELLED', '已取消本地连接。');
       const transport = await loadTransport();
       if (startedEpoch !== epoch || resolveEnvironmentMode() !== requestedMode) throw fail('PROXY_START_CANCELLED', '已取消本地连接。');
+      clearDpiBreakerState({ clearAvoidedHosts: false });
+      const avoidEntryHosts = getActiveAvoidedEntryHosts();
       const envelope = await auth.productionConfig(transport, {
         environmentMode: requestedMode,
         capabilities: ['multi_exit_v1'],
+        ...(avoidEntryHosts.length > 0 ? { avoidEntryHosts } : {}),
       });
       if (startedEpoch !== epoch || resolveEnvironmentMode() !== requestedMode) throw fail('PROXY_START_CANCELLED', '已取消本地连接。');
       if (envelope?.data_source !== 'production' || !envelope.config
@@ -1575,8 +1695,12 @@ export function createProductionProxyController({
       if (resumeReconnecting && base && base.state !== 'running') {
         return { ...base, state: 'starting' };
       }
-      if (base && base.state === 'running' && localConflictHint) {
-        return { ...base, localConflictHint };
+      if (base && base.state === 'running' && (localConflictHint || ispDpiResetDetected)) {
+        return {
+          ...base,
+          ...(localConflictHint ? { localConflictHint } : {}),
+          ...(ispDpiResetDetected ? { ispDpiResetDetected: true, lastErrorCode: 'ISP_TLS_HANDSHAKE_RESET' } : {}),
+        };
       }
       return base;
     },
@@ -1589,5 +1713,10 @@ export function createProductionProxyController({
     triggerFastRenew,
     requestEmergencyFailover,
     refreshHeartbeatCadence,
+    syncRoutingSettings: () => {
+      if (!proxy.isRunning()) return false;
+      notifySessionRefreshed();
+      return true;
+    },
   });
 }

@@ -16,6 +16,9 @@ contextBridge.exposeInMainWorld('DingtuFloatingCard', Object.freeze({
   requestRefresh() {
     ipcRenderer.send('dingtu:floating-card-action', { action: 'refresh' });
   },
+  relaySwitch(appId, accountId) {
+    ipcRenderer.send('dingtu:floating-card-action', { action: 'relay-switch', appId, accountId });
+  },
   focusMain() {
     ipcRenderer.send('dingtu:floating-card-action', { action: 'focus-main' });
   },

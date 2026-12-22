@@ -608,6 +608,7 @@ export function createLocalProxySupervisor({
     setSlotFailoverOverrides,
     stop,
     stopAndWait,
+    getTrackedPids: () => (child && Number.isSafeInteger(child.pid) && child.pid > 0 ? [child.pid] : []),
     status: snapshot,
     isRunning: () => child !== null || reloading,
   });

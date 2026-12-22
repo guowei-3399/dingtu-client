@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   projectClientRead,
   projectMarketingHub,
+  projectProxyStatus,
   projectTelemetrySyncResult,
   projectTicketDetail,
   projectTicketList,
@@ -524,7 +525,7 @@ test('projectTicketList accepts null, omitted, and valid nextCursor while reject
 test('projectMarketingHub / projectClientRead("marketingHub") rejects secret keys, sanitizes URLs, and ignores forward-compatible fields', () => {
   const projected = projectClientRead('marketingHub', {
     data_source: 'real',
-    latestVersions: { windows: '0.3.0' },
+    latestVersions: { windows: '0.3.1' },
     referralCode: 'DINGTU9X',
     pendingRewardDays: 7,
     futureServerBadge: 'ignored-forward-compat',
@@ -615,4 +616,20 @@ test('projectMarketingHub / projectClientRead("marketingHub") rejects secret key
       { code: 'INVALID_RESPONSE' },
     );
   }
+});
+
+test('v0.3.1 projectProxyStatus projects safe fields including ispDpiResetDetected and drops unknown keys', () => {
+  const projected = projectProxyStatus({
+    state: 'running',
+    host: '127.0.0.1',
+    port: 17899,
+    lastExit: null,
+    ispDpiResetDetected: true,
+    lastErrorCode: 'ISP_TLS_HANDSHAKE_RESET',
+    egressBreaker: { tripped: true, secret: 'must-be-dropped' },
+  });
+  assert.equal(projected.state, 'running');
+  assert.equal(projected.ispDpiResetDetected, true);
+  assert.equal(projected.lastErrorCode, 'ISP_TLS_HANDSHAKE_RESET');
+  assert.equal(projected.egressBreaker, undefined);
 });

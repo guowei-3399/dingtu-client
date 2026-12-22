@@ -182,3 +182,65 @@ test('win32 restarter decouples codex-cli from codex-desktop and falls back to t
   assert.equal(deskRunning.supported, true);
   assert.equal(deskRunning.running, true);
 });
+
+test('v1.67 §55.2 antigravity allowlist includes arm64/macos/linux binaries and excludePids exempts caged trees on win32 and POSIX', async () => {
+  assert.equal(APP_PROCESS_ALLOWLIST.antigravity.win32.some(r => r.image === 'language_server_windows_arm64.exe'), true);
+  assert.equal(APP_PROCESS_ALLOWLIST.antigravity.win32.some(r => r.image === 'agy.exe'), true);
+  assert.equal(APP_PROCESS_ALLOWLIST.antigravity.darwin.includes('language_server_macos_arm64'), true);
+  assert.equal(APP_PROCESS_ALLOWLIST.antigravity.linux.includes('language_server_linux_x64'), true);
+
+  let winPayload = null;
+  const { EventEmitter } = await import('node:events');
+  const winRestarter = createAppProcessRestarter({
+    platform: 'win32',
+    spawn: () => {
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.stdin = {
+        write(chunk) { winPayload = JSON.parse(chunk); },
+        end() {
+          queueMicrotask(() => {
+            child.stdout.emit('data', Buffer.from(JSON.stringify({ closedCount: 1, forcedCount: 0, remainingCount: 0, timedOut: false })));
+            child.emit('close', 0);
+          });
+        },
+      };
+      return child;
+    },
+  });
+  await winRestarter.closeAppProcesses('antigravity', { excludePids: [4321] });
+  assert.ok(winPayload.excludePids.includes(4321));
+  await winRestarter.closeAppProcesses('codex-desktop', { excludePids: [4321] });
+  assert.equal(winPayload.gracefulTimeoutMs, 2500, 'codex-desktop defaults gracefulTimeoutMs to 2500ms for Cookies WAL flush');
+
+  const posixCalls = [];
+  let killed = false;
+  const darwinRestarter = createAppProcessRestarter({
+    platform: 'darwin',
+    pause: async () => {},
+    execFile: (_file, args, _opts, cb) => {
+      posixCalls.push([_file, ...args]);
+      if (_file === 'ps') {
+        cb(null, '  500   1\n  501 500\n  600   1\n');
+      } else if (_file === 'pgrep') {
+        const proc = args[1];
+        if (proc === 'Antigravity') cb(null, killed ? '500\n' : '500\n600\n');
+        else if (proc === 'language_server_macos_arm64') cb(null, '501\n');
+        else cb(Object.assign(new Error('none'), { code: 1 }), '');
+      } else if (_file === 'kill') {
+        killed = true;
+        cb(null, '');
+      } else {
+        cb(null, '');
+      }
+    },
+  });
+  const posixClose = await darwinRestarter.closeAppProcesses('antigravity', { excludePids: [500], gracefulTimeoutMs: 250, settleMs: 10 });
+  assert.equal(posixClose.remainingCount, 0);
+  const killCalls = posixCalls.filter(c => c[0] === 'kill');
+  assert.equal(killCalls.length, 1);
+  assert.deepEqual(killCalls[0], ['kill', '-TERM', '600']);
+  assert.equal(posixCalls.some(c => c[0] === 'pkill'), false);
+});
+

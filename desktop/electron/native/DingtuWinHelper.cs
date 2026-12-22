@@ -16,14 +16,15 @@ using System.Web.Script.Serialization;
 [assembly: AssemblyDescription("Dingtu Desktop Native Windows Helper")]
 [assembly: AssemblyCompany("Dingtu / Noya")]
 [assembly: AssemblyProduct("定途 (Dingtu)")]
-[assembly: AssemblyVersion("0.3.0.0")]
-[assembly: AssemblyFileVersion("0.3.0.0")]
+[assembly: AssemblyVersion("0.3.1.0")]
+[assembly: AssemblyFileVersion("0.3.1.0")]
 
 internal static class DingtuWinHelperProgram
 {
     private const string AllowedWinCredTarget = "gemini:antigravity";
     private const int MaxCredentialBytes = 2560;
     private const uint ProcessQueryLimitedInfo = 0x1000u;
+    private const uint TH32CS_SNAPPROCESS = 0x00000002u;
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct CREDENTIAL
@@ -67,6 +68,34 @@ internal static class DingtuWinHelperProgram
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool CloseHandle(IntPtr hObject);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct PROCESSENTRY32W
+    {
+        public uint dwSize;
+        public uint cntUsage;
+        public uint th32ProcessID;
+        public IntPtr th32DefaultHeapID;
+        public uint th32ModuleID;
+        public uint cntThreads;
+        public uint th32ParentProcessID;
+        public int pcPriClassBase;
+        public uint dwFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string szExeFile;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+
+    [DllImport("kernel32.dll", EntryPoint = "Process32FirstW", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool Process32FirstW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+
+    [DllImport("kernel32.dll", EntryPoint = "Process32NextW", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool Process32NextW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -464,10 +493,60 @@ internal static class DingtuWinHelperProgram
         return rules;
     }
 
+    private static void ExpandExcludePidTrees(HashSet<int> roots)
+    {
+        if (roots == null || roots.Count == 0) return;
+        IntPtr snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap == IntPtr.Zero || snap == new IntPtr(-1)) return;
+        try
+        {
+            Dictionary<int, List<int>> childrenByParent = new Dictionary<int, List<int>>();
+            PROCESSENTRY32W pe = new PROCESSENTRY32W();
+            pe.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32W));
+            if (Process32FirstW(snap, ref pe))
+            {
+                do
+                {
+                    int pid = unchecked((int)pe.th32ProcessID);
+                    int ppid = unchecked((int)pe.th32ParentProcessID);
+                    if (pid > 0 && ppid > 0 && pid != ppid)
+                    {
+                        List<int> list;
+                        if (!childrenByParent.TryGetValue(ppid, out list))
+                        {
+                            list = new List<int>();
+                            childrenByParent[ppid] = list;
+                        }
+                        list.Add(pid);
+                    }
+                }
+                while (Process32NextW(snap, ref pe));
+            }
+            Queue<int> queue = new Queue<int>(roots);
+            while (queue.Count > 0)
+            {
+                int parent = queue.Dequeue();
+                List<int> kids;
+                if (!childrenByParent.TryGetValue(parent, out kids)) continue;
+                for (int i = 0; i < kids.Count; i++)
+                {
+                    if (roots.Add(kids[i]))
+                    {
+                        queue.Enqueue(kids[i]);
+                    }
+                }
+            }
+        }
+        catch { }
+        finally
+        {
+            try { CloseHandle(snap); } catch { }
+        }
+    }
+
     private static HashSet<int> ParseExcludePids(Dictionary<string, object> req)
     {
-        HashSet<int> exclude = new HashSet<int>();
-        exclude.Add(Process.GetCurrentProcess().Id);
+        HashSet<int> seedRoots = new HashSet<int>();
         object rawObj = req != null && req.ContainsKey("excludePids") ? req["excludePids"] : null;
         IEnumerable items = rawObj as IEnumerable;
         if (items != null)
@@ -477,11 +556,13 @@ internal static class DingtuWinHelperProgram
                 int pid;
                 if (item != null && int.TryParse(Convert.ToString(item), out pid) && pid > 0)
                 {
-                    exclude.Add(pid);
+                    seedRoots.Add(pid);
                 }
             }
         }
-        return exclude;
+        ExpandExcludePidTrees(seedRoots);
+        seedRoots.Add(Process.GetCurrentProcess().Id);
+        return seedRoots;
     }
 
     private static List<Process> FindMatchingAppProcesses(List<AppMatchRule> rules, HashSet<string> baseNames, HashSet<int> excludePids)

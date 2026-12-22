@@ -3,6 +3,7 @@
 // expose a renderer IPC surface. It is safe to ship before the operator facade
 // exists because every call fails closed on missing auth or a non-contract
 // response.
+import { isIP } from 'node:net';
 import { LOCAL_PROXY, resolveControlBase } from './runtime-contract.mjs';
 import { validateRedirectUri } from './pkce.mjs';
 import { directFetch } from './direct-http.mjs';
@@ -106,6 +107,38 @@ const platforms = new Set(['windows', 'macos', 'linux', 'ios', 'android']);
 const heartbeatStates = new Set(['unknown', 'stopped', 'starting', 'running', 'degraded', 'failed', 'error']);
 const tunnelAuthModes = new Set(['safe_tunnel']);
 const tunnelCapabilities = new Set(['multi_exit_v1']);
+const AVOID_ENTRY_MAX = 4;
+const AVOID_ENTRY_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
+
+export function normalizeAvoidEntryHosts(value) {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) {
+    fail('VALIDATION_ERROR', '规避入口列表无效。');
+  }
+  const seen = new Set();
+  const normalized = [];
+  for (const raw of value) {
+    if (typeof raw !== 'string') fail('VALIDATION_ERROR', '规避入口主机名或 IP 无效。');
+    if (/[\u0000-\u001f\u007f]/.test(raw)) fail('VALIDATION_ERROR', '规避入口包含非法控制字符。');
+    let clean = raw.trim().toLowerCase();
+    if (clean.startsWith('[') && clean.endsWith(']')) {
+      clean = clean.slice(1, -1);
+    }
+    if (!clean || clean.length > 128) fail('VALIDATION_ERROR', '规避入口长度无效。');
+    const isIpLiteral = isIP(clean) !== 0;
+    if (!isIpLiteral && !AVOID_ENTRY_HOST_RE.test(clean)) {
+      fail('VALIDATION_ERROR', '规避入口主机名或 IP 格式无效。');
+    }
+    if (!seen.has(clean)) {
+      seen.add(clean);
+      normalized.push(clean);
+    }
+  }
+  if (normalized.length > AVOID_ENTRY_MAX) {
+    fail('VALIDATION_ERROR', '规避入口数量超出上限。');
+  }
+  return normalized;
+}
 const heartbeatEnvironmentModes = new Set(['safe_tunnel', 'own_network']);
 const heartbeatError = value => value === null || (typeof value === 'string' && /^[A-Z0-9_]{1,64}$/.test(value));
 const validConfigRevision = value => value === null || (Number.isSafeInteger(value) && value >= 0)
@@ -431,7 +464,7 @@ export function createControlClient({ baseUrl, fetch: fetchImpl = directFetch, t
     async createTunnelAuthorization(options) {
       let body = {};
       if (options !== undefined) {
-        if (!object(options) || Object.keys(options).some(key => !['environmentMode', 'capabilities'].includes(key))) {
+        if (!object(options) || Object.keys(options).some(key => !['environmentMode', 'capabilities', 'avoidEntryHosts'].includes(key))) {
           fail('VALIDATION_ERROR', '连接授权参数无效。');
         }
         if (options.environmentMode !== undefined) {
@@ -447,6 +480,12 @@ export function createControlClient({ baseUrl, fetch: fetchImpl = directFetch, t
           const uniq = [...new Set(options.capabilities)];
           if (uniq.length > 0) {
             body.capabilities = uniq;
+          }
+        }
+        if (options.avoidEntryHosts !== undefined) {
+          const avoidEntryHosts = normalizeAvoidEntryHosts(options.avoidEntryHosts);
+          if (avoidEntryHosts.length > 0) {
+            body.avoidEntryHosts = avoidEntryHosts;
           }
         }
       }

@@ -949,3 +949,57 @@ export function projectMarketingHub(payload) {
     },
   };
 }
+
+export const ALLOWED_PROXY_EXIT_CATEGORIES = Object.freeze([
+  'PROXY_DNS_ERROR', 'PROXY_ACCESS_DENIED', 'PROXY_ROUTE_ERROR',
+  'PROXY_PORT_IN_USE', 'PROXY_CONFIG_INVALID', 'PROXY_SPAWN_ERROR', 'PROXY_LISTEN_TIMEOUT',
+  'PROXY_FRONTEND_EXITED', 'PROXY_BACKEND_EXITED',
+]);
+const ALLOWED_PROXY_EXIT_CATEGORY_SET = new Set(ALLOWED_PROXY_EXIT_CATEGORIES);
+
+export function projectProxyStatus(value) {
+  if (!value || typeof value !== 'object' || !['stopped', 'starting', 'running', 'reloading', 'stopping', 'failed'].includes(value.state)) {
+    throw fail('PROXY_CONTROL_FAILED', '本地代理状态无效。');
+  }
+  const projectedState = value.state === 'reloading' ? 'starting' : value.state;
+  const lastExitCategory = typeof value.lastExitCategory === 'string' && ALLOWED_PROXY_EXIT_CATEGORY_SET.has(value.lastExitCategory)
+    ? value.lastExitCategory
+    : null;
+  const localConflictHint = value.localConflictHint && typeof value.localConflictHint === 'object'
+    && value.localConflictHint.code === 'THIRD_PARTY_TUN_HIJACK'
+    ? {
+        code: 'THIRD_PARTY_TUN_HIJACK',
+        clientToOriginMs: typeof value.localConflictHint.clientToOriginMs === 'number' && Number.isFinite(value.localConflictHint.clientToOriginMs)
+          ? Math.max(0, Math.min(1000, Math.round(value.localConflictHint.clientToOriginMs)))
+          : 0,
+      }
+    : null;
+  const ispDpiResetDetected = projectedState === 'running' && value.ispDpiResetDetected === true;
+  const lastErrorCode = ispDpiResetDetected && value.lastErrorCode === 'ISP_TLS_HANDSHAKE_RESET'
+    ? 'ISP_TLS_HANDSHAKE_RESET'
+    : null;
+  const rawSysProxy = value.systemProxyConflict && typeof value.systemProxyConflict === 'object' && value.systemProxyConflict.detected === true
+    ? value.systemProxyConflict
+    : null;
+  const systemProxyConflict = rawSysProxy
+    ? {
+        detected: true,
+        code: 'SYSTEM_PROXY_CONFLICT_DETECTED',
+        endpoint: typeof rawSysProxy.endpoint === 'string' && /^(?:127\.0\.0\.1|external):\d{1,5}$/.test(rawSysProxy.endpoint.trim())
+          ? rawSysProxy.endpoint.trim()
+          : null,
+        suspectedClash: Boolean(rawSysProxy.suspectedClash),
+      }
+    : null;
+  return {
+    state: projectedState,
+    host: value.host === '127.0.0.1' ? value.host : '127.0.0.1',
+    port: value.port === 17899 ? 17899 : 17899,
+    lastExit: typeof value.lastExit === 'string' && /^[a-z0-9:_-]{1,64}$/i.test(value.lastExit) ? value.lastExit : null,
+    ...(lastExitCategory ? { lastExitCategory } : {}),
+    ...(localConflictHint ? { localConflictHint } : {}),
+    ...(ispDpiResetDetected ? { ispDpiResetDetected: true } : {}),
+    ...(lastErrorCode ? { lastErrorCode } : {}),
+    ...(systemProxyConflict ? { systemProxyConflict } : {}),
+  };
+}

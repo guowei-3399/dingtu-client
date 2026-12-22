@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { resolveWinHelperPath } from './win-helper-path.mjs';
@@ -449,6 +449,14 @@ function resolveAppStoragePath({ platform = process.platform, homeDir = os.homed
   return path.join(resolveAntigravityAppDataDir({ platform, homeDir, appDataDir }), 'app_storage.json');
 }
 
+export function resolveCredentialUserScopePaths({ platform = process.platform, homeDir = os.homedir(), appDataDir = null } = {}) {
+  const candidates = [
+    path.join(resolveAntigravityAppDataDir({ platform, homeDir, appDataDir }), 'credential-user-scope'),
+    path.join(homeDir, '.gemini', 'credential-user-scope'),
+  ];
+  return [...new Set(candidates)];
+}
+
 const DEVICE_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DEVICE_HEX64_RE = /^[0-9a-f]{64}$/i;
 const DEVICE_SQM_RE = /^\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\}$/i;
@@ -673,6 +681,32 @@ export function syncGeminiCliDeviceIdentity(deviceIdentity, {
   return normalized;
 }
 
+/**
+ * Atomically syncs an account's `userID` into Claude Code's `<homeDir>/.claude.json`,
+ * preserving `mcpServers`, `projects`, `oauthAccount`, and all other user keys.
+ */
+export function syncClaudeCodeDeviceIdentity(deviceIdentity, {
+  homeDir = os.homedir(),
+  configPath = null,
+} = {}) {
+  const normalized = normalizeDeviceIdentity(deviceIdentity) || generateDeviceIdentity();
+  const targetPath = configPath || path.join(homeDir, '.claude.json');
+  let obj = {};
+  if (existsSync(targetPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(targetPath, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        obj = parsed;
+      }
+    } catch {
+      obj = {};
+    }
+  }
+  obj.userID = normalized.machineId;
+  atomicWriteText(targetPath, JSON.stringify(obj, null, 2));
+  return normalized;
+}
+
 export function writeAntigravityCredentialFilesSync({
   accessToken = '',
   refreshToken = '',
@@ -728,12 +762,25 @@ export function writeAntigravityCredentialFilesSync({
         const parsed = JSON.parse(readFileSync(appStoragePath, 'utf8'));
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
           parsed['agy.onboarding.lastLoginUsername'] = cleanEmail;
+          parsed['agy.onboarding.lastLoginIsGcpTos'] = true;
           atomicWriteText(appStoragePath, JSON.stringify(parsed, null, 2));
           writtenTargets.push('app-storage');
         }
       } catch {
         // Ignore malformed external app_storage.json without breaking credential switch.
       }
+    }
+  }
+
+  for (const scopePath of resolveCredentialUserScopePaths({ platform, homeDir, appDataDir })) {
+    try {
+      const st = lstatSync(scopePath);
+      if (st.isFile() && !st.isSymbolicLink()) {
+        unlinkSync(scopePath);
+        writtenTargets.push('credential-user-scope-unlinked');
+      }
+    } catch {
+      // File absent or inaccessible; ignore safely.
     }
   }
 

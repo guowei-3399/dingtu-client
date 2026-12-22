@@ -163,16 +163,22 @@ async function createWindow() {
     globalThis.__dingtuMainCspInstalled = true;
     const MAIN_WINDOW_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none';";
     session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
-      if (!mainWindow || mainWindow.isDestroyed() || details.webContentsId !== mainWindow.webContents?.id) {
-        callback({ cancel: false });
-        return;
+      try {
+        if (!details || !mainWindow || mainWindow.isDestroyed() || details.webContentsId !== mainWindow.webContents?.id) {
+          callback({ cancel: false });
+          return;
+        }
+        const nextHeaders = { ...(details.responseHeaders || {}) };
+        nextHeaders['Content-Security-Policy'] = [MAIN_WINDOW_CSP];
+        callback({ responseHeaders: nextHeaders });
+      } catch {
+        try { callback({ cancel: false }); } catch {}
       }
-      const nextHeaders = { ...(details.responseHeaders || {}) };
-      nextHeaders['Content-Security-Policy'] = [MAIN_WINDOW_CSP];
-      callback({ responseHeaders: nextHeaders });
     });
   }
-  win.once('ready-to-show', () => win.show());
+  win.once('ready-to-show', () => {
+    if (!win.isDestroyed()) win.show();
+  });
   win.on('closed', () => { if (mainWindow === win) mainWindow = null; });
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (event, raw) => { if (!matchesDesktopUrl(raw, localPortalUrl)) event.preventDefault(); });
@@ -561,6 +567,7 @@ async function createWindow() {
       codexQuotaProvider: buildCodexCapsuleSnapshot,
       onAudit: authAudit.write,
     });
+    const lastRelaySwitchAtByApp = new Map();
     floatingQuotaCard = createFloatingQuotaCardController({
       BrowserWindow,
       ipcMain,
@@ -575,6 +582,34 @@ async function createWindow() {
         if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
           mainWindow.webContents.send('noya:accounts-updated', { appId: target.appId, accountId: target.accountId });
         }
+      },
+      onRelaySwitch: async ({ appId, accountId }) => {
+        if (!workbenchAccounts || typeof workbenchAccounts.switchAccount !== 'function') return;
+        let antigravityWasRunning = false;
+        if (appId === 'antigravity' && processRestarter && typeof processRestarter.isAppRunning === 'function' && typeof processRestarter.closeAppProcesses === 'function') {
+          const probe = await Promise.resolve(processRestarter.isAppRunning('antigravity')).catch(() => ({ running: false }));
+          if (probe?.running) {
+            antigravityWasRunning = true;
+            try {
+              const tracked = typeof agentHost?.list === 'function' ? agentHost.list() : [];
+              for (const item of tracked) {
+                if (item?.appId !== 'antigravity' || !['starting', 'running'].includes(item.status)) continue;
+                try { await agentHost.stop(item.id); } catch {}
+              }
+            } catch {}
+            const closeRes = await processRestarter.closeAppProcesses('antigravity');
+            if (closeRes?.timedOut || Number(closeRes?.remainingCount ?? 0) !== 0) return;
+          }
+        }
+        await workbenchAccounts.switchAccount({ appId, accountId });
+        lastRelaySwitchAtByApp.set(appId, Date.now());
+        if (antigravityWasRunning && agentHost && typeof agentHost.ensure === 'function' && typeof agentHost.start === 'function') {
+          try {
+            const ensured = agentHost.ensure({ alias: 'antigravity-main', appId: 'antigravity', credentialSlotIds: [] });
+            await Promise.resolve(agentHost.start(ensured?.id || 'antigravity-main', { accountId })).catch(() => null);
+          } catch {}
+        }
+        telemetrySyncer?.recordEvent?.({ category: 'account_switch', action: 'account_relay_switched', appId, stage: 'account_switch', status: 'ok', severity: 'info' });
       },
       onFocusMain: () => focusMainWindow(),
       onClosed: () => {
@@ -747,6 +782,9 @@ async function createWindow() {
       processRestarter,
       hostNetworkTopology,
       composerCapsule,
+      onAccountSwitched: appId => {
+        if (typeof appId === 'string' && appId) lastRelaySwitchAtByApp.set(appId, Date.now());
+      },
       portalBaseUrl: baseUrl,
       production: app.isPackaged || process.env.NODE_ENV === 'production',
       openExternalUrl: url => shell.openExternal(url),

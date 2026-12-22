@@ -2133,3 +2133,65 @@ test('v1.66 Fix-2: clears stale localConflictHint when real RTT > 10ms or tcpOk=
 
   await controller.stopAndWait();
 });
+
+test('v1.69 ISP DPI reset burst rotates avoidEntryHosts and trips circuit breaker at threshold', async () => {
+  let clock = 8_000_000;
+  let running = false;
+  const authCalls = [];
+  const controller = createProductionProxyController({
+    binary: '/usr/local/bin/sing-box',
+    configPath: '/tmp/proxy-dpi.json',
+    hasBinary: () => true,
+    loadTransport: async () => ({}),
+    now: () => clock,
+    originProbeIntervalMs: 0,
+    networkWatchIntervalMs: 0,
+    heartbeatIntervalMs: 0,
+    fastRenewCooldownMs: 0,
+    dpiCircuitBreakerThreshold: 2,
+    auth: {
+      productionConfig: async (_t, opts = {}) => {
+        authCalls.push(opts);
+        return {
+          data_source: 'production',
+          requestId: 'req_dpi',
+          configRevision: 'rev_dpi',
+          expiresAt: new Date(clock + 600_000).toISOString(),
+          config: {
+            inbounds: [{ type: 'mixed', listen: '127.0.0.1', listen_port: 17899 }],
+            outbounds: [{ type: 'vless', tag: 'noya-device', server: '203.0.113.77', server_port: 443, uuid: '11111111-1111-4111-8111-111111111111', flow: '', tls: { enabled: true, server_name: 'cdnjs.cloudflare.com' } }],
+            route: { final: 'noya-device' },
+          },
+        };
+      },
+    },
+    proxy: {
+      isRunning: () => running,
+      status: () => ({ state: running ? 'running' : 'stopped' }),
+      startConfig: async () => { running = true; return { state: 'running' }; },
+      reloadConfig: async () => ({ state: 'running' }),
+      stop: () => { running = false; return { state: 'stopped' }; },
+      stopAndWait: async () => { running = false; return { state: 'stopped' }; },
+    },
+  });
+
+  await controller.start();
+  // First burst (2 RESET errors within 5s) -> rotates avoidEntryHosts & triggers fast renew
+  controller.notifyDataPlaneError({ source: 'backend_stderr', errorCode: 'DATA_PLANE_UPSTREAM_RESET' });
+  clock += 500;
+  controller.notifyDataPlaneError({ source: 'backend_stderr', errorCode: 'DATA_PLANE_UPSTREAM_RESET' });
+  await new Promise(r => setTimeout(r, 30));
+  assert.ok(authCalls.length >= 2, 'DPI reset burst should trigger fast renew');
+  assert.deepEqual(authCalls.at(-1).avoidEntryHosts, ['203.0.113.77']);
+  assert.equal(controller.status().ispDpiResetDetected, undefined);
+
+  // Second burst -> trips circuit breaker and surfaces ispDpiResetDetected
+  clock += 10_000;
+  controller.notifyDataPlaneError({ source: 'backend_stderr', errorCode: 'DATA_PLANE_UPSTREAM_RESET' });
+  clock += 500;
+  controller.notifyDataPlaneError({ source: 'backend_stderr', errorCode: 'DATA_PLANE_UPSTREAM_RESET' });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(controller.status().ispDpiResetDetected, true);
+  assert.equal(controller.status().lastErrorCode, 'ISP_TLS_HANDSHAKE_RESET');
+  await controller.stopAndWait();
+});

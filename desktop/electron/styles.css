@@ -267,6 +267,11 @@ dialog.assistant-auth-dialog>p{margin:0 0 20px}
 .cockpit-kpi-card span{font-size:11.5px;color:var(--muted);display:flex;align-items:center;gap:6px}
 .cockpit-kpi-card strong{font-size:22px;font-weight:700;letter-spacing:-.4px;font-variant-numeric:tabular-nums}
 .cockpit-kpi-card small{font-size:11px;color:var(--subtle)}
+.cockpit-kpi-card[data-kpi-running-quota]{justify-content:space-between}
+.cockpit-kpi-card[data-kpi-running-quota]>span{min-width:0;max-width:100%}
+.cockpit-kpi-card[data-kpi-running-quota] .kpi-head-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1}
+.cockpit-kpi-card[data-kpi-running-quota]>strong{margin:auto 0;text-align:center;width:100%}
+.cockpit-kpi-card[data-kpi-running-quota]>small{margin-top:auto;padding-top:2px;display:block;width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
 .cockpit-overview-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(316px,1fr));gap:14px}
 .platform-card{background:var(--panel);border:1px solid var(--line);border-radius:20px;box-shadow:var(--panel-shadow);padding:16px 18px;display:flex;flex-direction:column;gap:12px;transition:border-color 160ms,transform 160ms}
@@ -2430,4 +2435,25 @@ dialog#add-account-dialog{width:min(540px,calc(100% - 32px))}
   .cockpit-rewards-strip[data-card-count="2"] {
     grid-template-columns: 1fr;
   }
+}
+.relay-recommend-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 42%, transparent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--panel));
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.relay-recommend-btn:hover {
+  background: color-mix(in srgb, var(--accent) 18%, var(--panel));
 }

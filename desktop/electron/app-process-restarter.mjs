@@ -33,11 +33,13 @@ export const APP_PROCESS_ALLOWLIST = Object.freeze({
     win32: Object.freeze([
       Object.freeze({ image: 'Antigravity.exe' }),
       Object.freeze({ image: 'Antigravity IDE.exe' }),
+      Object.freeze({ image: 'agy.exe' }),
       Object.freeze({ image: 'language_server_windows_x64.exe', pathPattern: 'antigravity' }),
+      Object.freeze({ image: 'language_server_windows_arm64.exe', pathPattern: 'antigravity' }),
       Object.freeze({ image: 'language_server.exe', pathPattern: 'antigravity' }),
     ]),
-    darwin: Object.freeze(['Antigravity']),
-    linux: Object.freeze(['antigravity']),
+    darwin: Object.freeze(['Antigravity', 'agy', 'language_server_macos_arm64', 'language_server_macos_x64']),
+    linux: Object.freeze(['antigravity', 'agy', 'language_server_linux_x64', 'language_server_linux_arm64']),
   }),
   cursor: Object.freeze({
     win32: Object.freeze([Object.freeze({ image: 'Cursor.exe' })]),
@@ -165,6 +167,51 @@ function parseTasklistCsvPids(stdout, imageName, excludePidSet) {
   return pids;
 }
 
+function normalizeExtraExcludePids(extraPids) {
+  const out = [];
+  const seen = new Set();
+  const base = [process.pid, process.ppid, ...(Array.isArray(extraPids) ? extraPids : [])];
+  for (const raw of base) {
+    const pid = Number(raw);
+    if (Number.isSafeInteger(pid) && pid > 0 && !seen.has(pid)) {
+      seen.add(pid);
+      out.push(pid);
+    }
+  }
+  return out;
+}
+
+function expandPosixExcludePidTrees(psStdout, roots) {
+  const excluded = new Set(roots);
+  const childrenByParent = new Map();
+  for (const rawLine of String(psStdout || '').split(/\r?\n/)) {
+    const m = /^\s*(\d+)\s+(\d+)\s*$/.exec(rawLine);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    const ppid = Number(m[2]);
+    if (!Number.isSafeInteger(pid) || pid <= 0 || !Number.isSafeInteger(ppid) || ppid <= 0 || pid === ppid) continue;
+    let kids = childrenByParent.get(ppid);
+    if (!kids) {
+      kids = [];
+      childrenByParent.set(ppid, kids);
+    }
+    kids.push(pid);
+  }
+  const queue = [...excluded];
+  while (queue.length > 0) {
+    const parent = queue.shift();
+    const kids = childrenByParent.get(parent);
+    if (!kids) continue;
+    for (const kid of kids) {
+      if (!excluded.has(kid)) {
+        excluded.add(kid);
+        queue.push(kid);
+      }
+    }
+  }
+  return excluded;
+}
+
 export function createAppProcessRestarter({
   platform = process.platform,
   execFile = defaultExecFile,
@@ -174,6 +221,17 @@ export function createAppProcessRestarter({
   timeoutMs = 20_000,
 } = {}) {
   const normalizedPlatform = platform === 'windows' ? 'win32' : platform === 'macos' ? 'darwin' : platform;
+
+  async function resolvePosixExcludedSet(extraExcludePids) {
+    const extra = Array.isArray(extraExcludePids) ? extraExcludePids.filter(n => Number.isSafeInteger(Number(n)) && Number(n) > 0).map(Number) : [];
+    const base = normalizeExtraExcludePids(extra);
+    if (!extra.length) return new Set(base);
+    const ps = await execFileAsync(execFile, 'ps', ['-eo', 'pid=,ppid=']);
+    if (ps.code === 0 && ps.stdout) {
+      return expandPosixExcludePidTrees(ps.stdout, base);
+    }
+    return new Set(base);
+  }
 
   async function listPidsViaTasklist(rules, excludePids) {
     const excludeSet = new Set(excludePids);
@@ -202,7 +260,7 @@ export function createAppProcessRestarter({
     }
     const gracefulArgs = initial.pids.flatMap(pid => ['/PID', String(pid)]);
     await execFileAsync(execFile, 'taskkill.exe', gracefulArgs);
-    const deadline = Date.now() + Math.min(2000, Math.max(250, Number(gracefulTimeoutMs) || 1200));
+    const deadline = Date.now() + Math.min(5000, Math.max(250, Number(gracefulTimeoutMs) || 1200));
     let lingering = initial.pids;
     while (Date.now() < deadline) {
       await pause(120);
@@ -231,22 +289,27 @@ export function createAppProcessRestarter({
     };
   }
 
-  async function closeAppProcesses(appId, { gracefulTimeoutMs = 1800, settleMs = 400 } = {}) {
+  async function closeAppProcesses(appId, { gracefulTimeoutMs = null, settleMs = 400, excludePids: callerExcludePids = [] } = {}) {
     if (typeof appId !== 'string' || !Object.prototype.hasOwnProperty.call(allowlist, appId)) {
       return Object.freeze({ appId: appId || null, supported: false, closedCount: 0, forcedCount: 0, remainingCount: 0, timedOut: false });
     }
+    const defaultGraceMs = (appId === 'codex-desktop' || appId === 'codex' || appId === 'claude-desktop') ? 2500 : 1800;
+    const effectiveGracefulTimeoutMs = Number.isFinite(Number(gracefulTimeoutMs)) && Number(gracefulTimeoutMs) > 0
+      ? Number(gracefulTimeoutMs)
+      : defaultGraceMs;
     const spec = allowlist[appId];
+    const hasCallerExclusions = Array.isArray(callerExcludePids) && callerExcludePids.some(p => Number.isSafeInteger(Number(p)) && Number(p) > 0);
     if (normalizedPlatform === 'win32') {
       const rules = spec.win32 || [];
       if (!rules.length) {
         return Object.freeze({ appId, supported: false, closedCount: 0, forcedCount: 0, remainingCount: 0, timedOut: false });
       }
-      const excludePids = [process.pid, process.ppid].filter(Number.isSafeInteger);
+      const excludePids = normalizeExtraExcludePids(callerExcludePids);
       try {
         const res = await runWinHelperJson(spawn, 'close-app', {
           rules,
           excludePids,
-          gracefulTimeoutMs,
+          gracefulTimeoutMs: effectiveGracefulTimeoutMs,
           settleMs,
         }, timeoutMs);
         const remainingCount = res && typeof res.remainingCount === 'number' ? Math.max(-1, res.remainingCount) : -1;
@@ -260,7 +323,18 @@ export function createAppProcessRestarter({
             timedOut: Boolean(res?.timedOut),
           });
         }
-        const tkRes = await closeViaTaskkillFallback(rules, { excludePids, gracefulTimeoutMs, settleMs });
+        if (hasCallerExclusions) {
+          return Object.freeze({
+            appId,
+            supported: true,
+            closedCount: Math.max(0, Number(res?.closedCount) || 0),
+            forcedCount: Math.max(0, Number(res?.forcedCount) || 0),
+            remainingCount: -1,
+            timedOut: Boolean(res?.timedOut),
+            error: res?.error || 'CLOSE_SKIPPED_WITH_EXCLUSIONS',
+          });
+        }
+        const tkRes = await closeViaTaskkillFallback(rules, { excludePids, gracefulTimeoutMs: effectiveGracefulTimeoutMs, settleMs });
         if (tkRes.ok) {
           return Object.freeze({
             appId,
@@ -293,7 +367,18 @@ export function createAppProcessRestarter({
             error: 'PROCESS_CLOSE_TIMEOUT',
           });
         }
-        const tkRes = await closeViaTaskkillFallback(rules, { excludePids, gracefulTimeoutMs, settleMs });
+        if (hasCallerExclusions) {
+          return Object.freeze({
+            appId,
+            supported: true,
+            closedCount: 0,
+            forcedCount: 0,
+            remainingCount: -1,
+            timedOut: false,
+            error: err?.code || 'CLOSE_SKIPPED_WITH_EXCLUSIONS',
+          });
+        }
+        const tkRes = await closeViaTaskkillFallback(rules, { excludePids, gracefulTimeoutMs: effectiveGracefulTimeoutMs, settleMs });
         if (tkRes.ok) {
           return Object.freeze({
             appId,
@@ -322,24 +407,36 @@ export function createAppProcessRestarter({
       return Object.freeze({ appId, supported: false, closedCount: 0, forcedCount: 0, remainingCount: 0, timedOut: false });
     }
 
+    const excludedSet = hasCallerExclusions ? await resolvePosixExcludedSet(callerExcludePids) : null;
+    const collectCandidatePids = async procName => {
+      const pg = await execFileAsync(execFile, 'pgrep', ['-x', procName]);
+      return pg.stdout.trim().split(/\s+/).filter(Boolean).filter(pidStr => !excludedSet || !excludedSet.has(Number(pidStr)));
+    };
+
     let closedCount = 0;
     let forcedCount = 0;
     for (const procName of names) {
-      const pg = await execFileAsync(execFile, 'pgrep', ['-x', procName]);
-      const pids = pg.stdout.trim().split(/\s+/).filter(Boolean);
+      const pids = await collectCandidatePids(procName);
       if (!pids.length) continue;
-      await execFileAsync(execFile, 'pkill', ['-TERM', '-x', procName]);
-      const deadline = Date.now() + Math.min(2500, Math.max(200, gracefulTimeoutMs));
+      if (excludedSet) {
+        await execFileAsync(execFile, 'kill', ['-TERM', ...pids]);
+      } else {
+        await execFileAsync(execFile, 'pkill', ['-TERM', '-x', procName]);
+      }
+      const deadline = Date.now() + Math.min(2500, Math.max(200, effectiveGracefulTimeoutMs));
       let stillAlive = pids;
       while (Date.now() < deadline) {
         await pause(150);
-        const check = await execFileAsync(execFile, 'pgrep', ['-x', procName]);
-        stillAlive = check.stdout.trim().split(/\s+/).filter(Boolean);
+        stillAlive = await collectCandidatePids(procName);
         if (!stillAlive.length) break;
       }
       closedCount += Math.max(0, pids.length - stillAlive.length);
       if (stillAlive.length) {
-        await execFileAsync(execFile, 'pkill', ['-KILL', '-x', procName]);
+        if (excludedSet) {
+          await execFileAsync(execFile, 'kill', ['-KILL', ...stillAlive]);
+        } else {
+          await execFileAsync(execFile, 'pkill', ['-KILL', '-x', procName]);
+        }
         forcedCount += stillAlive.length;
       }
     }
@@ -348,23 +445,24 @@ export function createAppProcessRestarter({
     }
     let remainingCount = 0;
     for (const procName of names) {
-      const finalCheck = await execFileAsync(execFile, 'pgrep', ['-x', procName]);
-      remainingCount += finalCheck.stdout.trim().split(/\s+/).filter(Boolean).length;
+      const rem = await collectCandidatePids(procName);
+      remainingCount += rem.length;
     }
     return Object.freeze({ appId, supported: true, closedCount, forcedCount, remainingCount, timedOut: false });
   }
 
-  async function isAppRunning(appId) {
+  async function isAppRunning(appId, { excludePids: callerExcludePids = [] } = {}) {
     if (typeof appId !== 'string' || !Object.prototype.hasOwnProperty.call(allowlist, appId)) {
       return Object.freeze({ appId: appId || null, supported: false, running: false, count: 0 });
     }
     const spec = allowlist[appId];
+    const hasCallerExclusions = Array.isArray(callerExcludePids) && callerExcludePids.some(p => Number.isSafeInteger(Number(p)) && Number(p) > 0);
     if (normalizedPlatform === 'win32') {
       const rules = spec.win32 || [];
       if (!rules.length) {
         return Object.freeze({ appId, supported: false, running: false, count: 0 });
       }
-      const excludePids = [process.pid, process.ppid].filter(Number.isSafeInteger);
+      const excludePids = normalizeExtraExcludePids(callerExcludePids);
       try {
         const res = await runWinHelperJson(spawn, 'probe-app', {
           rules,
@@ -383,10 +481,12 @@ export function createAppProcessRestarter({
     if (!names.length) {
       return Object.freeze({ appId, supported: false, running: false, count: 0 });
     }
+    const excludedSet = hasCallerExclusions ? await resolvePosixExcludedSet(callerExcludePids) : null;
     let count = 0;
     for (const procName of names) {
       const pg = await execFileAsync(execFile, 'pgrep', ['-x', procName]);
-      count += pg.stdout.trim().split(/\s+/).filter(Boolean).length;
+      const pids = pg.stdout.trim().split(/\s+/).filter(Boolean).filter(pidStr => !excludedSet || !excludedSet.has(Number(pidStr)));
+      count += pids.length;
     }
     return Object.freeze({ appId, supported: true, running: count > 0, count });
   }

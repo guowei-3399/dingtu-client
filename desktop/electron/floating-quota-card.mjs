@@ -1,4 +1,5 @@
 import { pathToFileURL } from 'node:url';
+import { selectSafeAutoSwitchCandidate } from './smart-account-relay.mjs';
 
 const APP_DISPLAY_NAMES = Object.freeze({
   antigravity: 'Antigravity',
@@ -22,7 +23,12 @@ function cleanText(value, maxLen = 80) {
  * Builds a strictly credential-free, sanitized multi-app quota snapshot
  * suitable for the always-on-top desktop floating card window.
  */
-export function buildFloatingQuotaSnapshot(accountsState, { updatedAt = new Date().toISOString() } = {}) {
+export function buildFloatingQuotaSnapshot(accountsState, {
+  updatedAt = new Date().toISOString(),
+  nowMs = Date.now(),
+  lastSwitchAtByApp = null,
+  resolveExitHealth = null,
+} = {}) {
   const rawAccounts = Array.isArray(accountsState?.accounts) ? accountsState.accounts : [];
   const activeMap = accountsState?.activeByApp && typeof accountsState.activeByApp === 'object'
     ? accountsState.activeByApp
@@ -54,6 +60,23 @@ export function buildFloatingQuotaSnapshot(accountsState, { updatedAt = new Date
       resetAt: typeof q.resetAt === 'string' ? q.resetAt.slice(0, 48) : null,
       tone: cleanText(String(q.tone || 'neutral'), 16),
     }));
+    const relay = selectSafeAutoSwitchCandidate({
+      appId,
+      currentAccount: active,
+      accounts: list,
+      nowMs,
+      lastSwitchAtByApp,
+      ...(typeof resolveExitHealth === 'function' ? { resolveExitHealth } : {}),
+    });
+    const recommendedRelay = relay.eligible && relay.candidate
+      ? Object.freeze({
+        accountId: cleanText(String(relay.candidate.id || ''), 32),
+        label: cleanText(String(relay.candidate.email || relay.candidate.label || relay.candidate.id || ''), 64),
+        plan: cleanText(String(relay.candidate.plan || ''), 24) || null,
+        fiveHourPct: relay.metrics?.fiveHourPct ?? null,
+        weeklyPct: relay.metrics?.weeklyPct ?? null,
+      })
+      : null;
     items.push(Object.freeze({
       appId,
       appName: APP_DISPLAY_NAMES[appId] || appId,
@@ -63,6 +86,7 @@ export function buildFloatingQuotaSnapshot(accountsState, { updatedAt = new Date
       quotaState: cleanText(String(active.quotaState || 'session_only'), 24),
       lastCheckedAt: typeof active.lastCheckedAt === 'string' ? active.lastCheckedAt.slice(0, 48) : null,
       quotas: Object.freeze(quotas),
+      ...(recommendedRelay ? { recommendedRelay } : {}),
     }));
   }
 
@@ -83,6 +107,7 @@ export function createFloatingQuotaCardController({
   preloadPath = '',
   getSnapshot = () => ({ updatedAt: new Date().toISOString(), count: 0, items: [] }),
   onRefresh = null,
+  onRelaySwitch = null,
   onFocusMain = null,
   onClosed = null,
   onAudit = null,
@@ -122,6 +147,14 @@ export function createFloatingQuotaCardController({
       const action = payload?.action;
       if (action === 'refresh') {
         void Promise.resolve(onRefresh?.()).finally(() => { pushUpdate(); });
+      } else if (action === 'relay-switch') {
+        const targetAppId = typeof payload?.appId === 'string' && /^[a-z0-9-]{1,64}$/.test(payload.appId) ? payload.appId : '';
+        const targetAccountId = typeof payload?.accountId === 'string' && /^[a-z][a-z0-9_-]{0,31}$/.test(payload.accountId) ? payload.accountId : '';
+        if (targetAppId && targetAccountId && typeof onRelaySwitch === 'function') {
+          void Promise.resolve(onRelaySwitch({ appId: targetAppId, accountId: targetAccountId }))
+            .catch(() => null)
+            .finally(() => { pushUpdate(); });
+        }
       } else if (action === 'focus-main') {
         try { onFocusMain?.(); } catch {}
       } else if (action === 'close') {

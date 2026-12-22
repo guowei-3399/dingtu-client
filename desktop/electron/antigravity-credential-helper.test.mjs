@@ -9,9 +9,13 @@ import {
   ANTIGRAVITY_WINDOWS_USERNAME,
   buildAntigravityCredentialJson,
   defaultExecWindowsCredential,
+  generateDeviceIdentity,
   parseAntigravityCredentialJson,
   readAntigravityCredential,
+  resolveCredentialUserScopePaths,
+  syncClaudeCodeDeviceIdentity,
   writeAntigravityCredential,
+  writeAntigravityCredentialFilesSync,
 } from './antigravity-credential-helper.mjs';
 
 test('antigravity credential helper enforces allowlist target and 2560-byte cap and syncs Windows cred + fallback files', async () => {
@@ -369,3 +373,54 @@ test('antigravity Windows cred helper invokes precompiled wincred binary, compac
     rmSync(tmpRetry, { recursive: true, force: true });
   }
 });
+
+test('v1.67 §55.2 surgical credential-user-scope unlink preserves jetski fallback, sets lastLoginIsGcpTos, and syncs Claude userID', () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-ag-scope-'));
+  try {
+    const homeDir = path.join(tmp, 'home');
+    const appDataDir = path.join(tmp, 'appdata');
+    const agDir = path.join(appDataDir, 'Antigravity');
+    const geminiDir = path.join(homeDir, '.gemini');
+    mkdirSync(agDir, { recursive: true });
+    mkdirSync(geminiDir, { recursive: true });
+
+    writeFileSync(path.join(agDir, 'app_storage.json'), JSON.stringify({ otherFlag: 42 }), 'utf8');
+    const scopeFile = path.join(agDir, 'credential-user-scope');
+    writeFileSync(scopeFile, 'stale-scope', 'utf8');
+    const dirCollision = path.join(geminiDir, 'credential-user-scope');
+    mkdirSync(dirCollision, { recursive: true });
+
+    const res = writeAntigravityCredentialFilesSync({
+      accessToken: 'at-1',
+      refreshToken: '1//rt-1',
+      email: 'ag-clean@dingtu.test',
+      accountId: 'ag-clean',
+    }, { platform: 'win32', homeDir, appDataDir, now: () => 123456 });
+
+    assert.equal(existsSync(path.join(geminiDir, 'jetski-standalone-oauth-token')), true);
+    assert.equal(existsSync(scopeFile), false);
+    assert.equal(existsSync(dirCollision), true);
+    assert.ok(res.writtenTargets.includes('credential-user-scope-unlinked'));
+
+    const storageAfter = JSON.parse(readFileSync(path.join(agDir, 'app_storage.json'), 'utf8'));
+    assert.equal(storageAfter['agy.onboarding.lastLoginUsername'], 'ag-clean@dingtu.test');
+    assert.equal(storageAfter['agy.onboarding.lastLoginIsGcpTos'], true);
+    assert.equal(storageAfter.otherFlag, 42);
+
+    const claudeCfgPath = path.join(homeDir, '.claude.json');
+    writeFileSync(claudeCfgPath, JSON.stringify({
+      userID: 'old-machine-id',
+      mcpServers: { demo: { command: 'npx' } },
+      projects: { '/work': { trusted: true } },
+    }), 'utf8');
+    const synced = syncClaudeCodeDeviceIdentity({ ...generateDeviceIdentity(), machineId: 'a'.repeat(64) }, { homeDir });
+    assert.equal(synced.machineId, 'a'.repeat(64));
+    const afterClaudeCfg = JSON.parse(readFileSync(claudeCfgPath, 'utf8'));
+    assert.equal(afterClaudeCfg.userID, 'a'.repeat(64));
+    assert.deepEqual(afterClaudeCfg.mcpServers, { demo: { command: 'npx' } });
+    assert.deepEqual(afterClaudeCfg.projects, { '/work': { trusted: true } });
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+

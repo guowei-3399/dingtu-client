@@ -1,3 +1,4 @@
+import { projectProxyStatus } from './client-projection.mjs';
 import {
   projectAuthSnapshot,
   projectClientRead,
@@ -751,27 +752,6 @@ const ALLOWED_PROXY_EXIT_CATEGORIES = new Set([
   'PROXY_FRONTEND_EXITED',
 ]);
 
-function projectProxyStatus(value) {
-  if (!value || typeof value !== 'object' || !['stopped', 'starting', 'running', 'stopping', 'failed'].includes(value.state)) throw fail('PROXY_CONTROL_FAILED', '本地代理状态无效。');
-  const lastExitCategory = typeof value.lastExitCategory === 'string' && ALLOWED_PROXY_EXIT_CATEGORIES.has(value.lastExitCategory) ? value.lastExitCategory : null;
-  const localConflictHint = value.localConflictHint && typeof value.localConflictHint === 'object'
-    && value.localConflictHint.code === 'THIRD_PARTY_TUN_HIJACK'
-    ? {
-        code: 'THIRD_PARTY_TUN_HIJACK',
-        clientToOriginMs: typeof value.localConflictHint.clientToOriginMs === 'number' && Number.isFinite(value.localConflictHint.clientToOriginMs)
-          ? Math.max(0, Math.min(1000, Math.round(value.localConflictHint.clientToOriginMs)))
-          : 0,
-      }
-    : null;
-  return {
-    state: value.state,
-    host: value.host === '127.0.0.1' ? value.host : '127.0.0.1',
-    port: value.port === 17899 ? 17899 : 17899,
-    lastExit: typeof value.lastExit === 'string' && /^[a-z0-9:_-]{1,64}$/i.test(value.lastExit) ? value.lastExit : null,
-    ...(lastExitCategory ? { lastExitCategory } : {}),
-    ...(localConflictHint ? { localConflictHint } : {}),
-  };
-}
 function projectHostConflict(topology) {
   if (!topology || typeof topology !== 'object') return null;
   const thirdPartyTunDetected = Boolean(topology.thirdPartyTun?.detected);
@@ -926,7 +906,7 @@ export function resolvePortalTargetUrl(portalBaseUrl, target, { production = fal
   return `${parsed.origin}${ALLOWED_PORTAL_TARGETS[target]}`;
 }
 
-export function registerDesktopIpc({ ipcMain, getWindow, portalUrl, portalBaseUrl = null, production = false, openExternalUrl = null, host, agents, proxy, browser, environment, relayCache, concurrency, accountScope = null, accounts, oauth, usageScanner, wakeup, pickDirectory, pickExecutable = null, launchPaths = null, floatingCard = null, telemetry, processRestarter = null, hostNetworkTopology = null, composerCapsule = null, writeClipboardText = null, onAudit = null, onSyncUnhealthyPool = null, proxyStartingWaitMs = 3000 } = {}) {
+export function registerDesktopIpc({ ipcMain, getWindow, portalUrl, portalBaseUrl = null, production = false, openExternalUrl = null, host, agents, proxy, browser, environment, relayCache, concurrency, accountScope = null, accounts, oauth, usageScanner, wakeup, pickDirectory, pickExecutable = null, launchPaths = null, floatingCard = null, telemetry, processRestarter = null, hostNetworkTopology = null, composerCapsule = null, onAccountSwitched = null, writeClipboardText = null, onAudit = null, onSyncUnhealthyPool = null, proxyStartingWaitMs = 3000 } = {}) {
   if (!ipcMain || typeof ipcMain.handle !== 'function' || typeof ipcMain.removeHandler !== 'function' || typeof getWindow !== 'function' || !(typeof portalUrl === 'string' || (Array.isArray(portalUrl) && portalUrl.every(item => typeof item === 'string'))) || !host) throw fail('IPC_CONFIGURATION_INVALID', '桌面桥接配置无效。');
   let cachedReleaseDownloadHref = null;
   const reportedNotInstalledApps = new Set();
@@ -1666,8 +1646,42 @@ export function registerDesktopIpc({ ipcMain, getWindow, portalUrl, portalBaseUr
           await accounts.flushPendingPurges?.();
           try { floatingCard?.pushUpdate?.(); } catch {}
         } else if (request.operation === 'accounts.switch') {
+          const agent = agents || host.agent;
+          let antigravityWasRunning = false;
+          let autoRestored = false;
+          if (request.appId === 'antigravity' && processRestarter && typeof processRestarter.isAppRunning === 'function' && typeof processRestarter.closeAppProcesses === 'function') {
+            const probe = await Promise.resolve(processRestarter.isAppRunning('antigravity')).catch(() => ({ running: false }));
+            if (probe?.running) {
+              antigravityWasRunning = true;
+              try {
+                const trackedList = typeof agent?.list === 'function' ? await Promise.resolve(agent.list()).catch(() => []) : [];
+                for (const item of trackedList) {
+                  if (item?.appId !== 'antigravity' || !['starting', 'running'].includes(item.status)) continue;
+                  try { await Promise.resolve(agent.stop(item.id)); } catch {}
+                }
+              } catch {}
+              const closeRes = await processRestarter.closeAppProcesses('antigravity');
+              if (closeRes?.timedOut || Number(closeRes?.remainingCount ?? 0) !== 0) {
+                throw fail('AGENT_STOP_FAILED', '未能优雅关闭宿主 Antigravity 进程，已中止切换以免凭据回写串号。');
+              }
+            }
+          }
           value = await accounts.switchAccount({ appId: request.appId, accountId: request.accountId });
+          if (antigravityWasRunning && !request.skipAutoRestore && agent && typeof agent.ensure === 'function' && typeof agent.start === 'function') {
+            try {
+              const ensured = await Promise.resolve(agent.ensure({ alias: 'antigravity-main', appId: 'antigravity', credentialSlotIds: [] }));
+              const instanceId = ensured?.id || 'antigravity-main';
+              await Promise.resolve(agent.start(instanceId, { accountId: request.accountId }));
+              autoRestored = true;
+            } catch {
+              autoRestored = false;
+            }
+          }
+          if (value && typeof value === 'object' && antigravityWasRunning) {
+            value = { ...value, hostClosedBeforeSwitch: true, autoRestored };
+          }
           try { floatingCard?.pushUpdate?.(); } catch {}
+          try { onAccountSwitched?.(request.appId, request.accountId); } catch {}
           if (request.appId === 'codex' || request.appId === 'codex-desktop') {
             try { void composerCapsule?.pushQuotaSnapshot?.('codex-desktop'); } catch {}
           }

@@ -12,7 +12,7 @@ test('parseSemver and compareSemver accurately order numeric and prerelease vers
   assert.equal(helpers.compareSemver('0.2.3', '0.2.3'), 0);
   assert.equal(helpers.compareSemver('0.2.3', '0.2.4'), -1);
   assert.equal(helpers.compareSemver('0.2.4', '0.2.3'), 1);
-  assert.equal(helpers.compareSemver('0.2.3', '0.3.0'), -1);
+  assert.equal(helpers.compareSemver('0.2.3', '0.3.1'), -1);
   assert.equal(helpers.compareSemver('0.2.3', '1.0.0'), -1);
   assert.equal(helpers.compareSemver('0.2.3-rc.1', '0.2.3'), -1);
   assert.equal(helpers.compareSemver('0.2.3', '0.2.3-rc.1'), 1);
@@ -28,8 +28,8 @@ test('evaluateReleaseStatus detects forceUpgrade below minimumVersion and mild u
           platform: 'windows',
           available: true,
           release: {
-            version: '0.3.0',
-            href: '/downloads/dingtu-desktop-0.3.0-abcd1234-win-x64-portable.exe',
+            version: '0.3.1',
+            href: '/downloads/dingtu-desktop-0.3.1-abcd1234-win-x64-portable.exe',
             sizeLabel: '112.5 MB',
             sha256: 'a'.repeat(64),
           },
@@ -41,13 +41,13 @@ test('evaluateReleaseStatus detects forceUpgrade below minimumVersion and mild u
   assert.equal(forced.forceUpgrade, true);
   assert.equal(forced.updateAvailable, false);
   assert.equal(forced.minimumVersion, '0.2.5');
-  assert.equal(forced.latestVersion, '0.3.0');
+  assert.equal(forced.latestVersion, '0.3.1');
 
   const mild = helpers.evaluateReleaseStatus({ currentVersion: '0.2.5', platform: 'windows', siteConfig });
   assert.equal(mild.forceUpgrade, false);
   assert.equal(mild.updateAvailable, true);
 
-  const upToDate = helpers.evaluateReleaseStatus({ currentVersion: '0.3.0', platform: 'windows', siteConfig });
+  const upToDate = helpers.evaluateReleaseStatus({ currentVersion: '0.3.1', platform: 'windows', siteConfig });
   assert.equal(upToDate.forceUpgrade, false);
   assert.equal(upToDate.updateAvailable, false);
 });

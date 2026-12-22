@@ -1259,16 +1259,16 @@ export function createAppLauncher({
     const needsEnvPassThrough = mode === 'safe_tunnel' || Boolean(mergedEnv.CODEX_HOME);
     // OpenAI Owl derives its userData subdir from argv[0] basename (`chatgpt-desktop`) unless `--user-data-dir=` is explicit.
     const hasExplicitUserDataDir = Array.isArray(msixArgs) && msixArgs.some(a => typeof a === 'string' && a.startsWith('--user-data-dir='));
-    const tier2Args = (appId === 'codex-desktop' && !hasExplicitUserDataDir && typeof env?.APPDATA === 'string' && env.APPDATA.trim())
+    const effectiveMsixArgs = (appId === 'codex-desktop' && !hasExplicitUserDataDir && typeof env?.APPDATA === 'string' && env.APPDATA.trim())
       ? [...msixArgs, `--user-data-dir=${path.win32.join(env.APPDATA.trim(), 'Codex', 'web', 'Codex')}`]
       : msixArgs;
 
     // Tier 1: Invoke-CommandInDesktopPackage -> Dingtu headless helper
-    const tier1 = await launchMsixTier1DesktopPackage(appxMeta, msixArgs, mergedEnv);
+    const tier1 = await launchMsixTier1DesktopPackage(appxMeta, effectiveMsixArgs, mergedEnv);
     if (tier1.ok) return tier1.child;
 
     // Tier 2: PowerShell-free AppExecutionAlias direct spawn
-    const tier2 = await launchMsixTier2ExecutionAlias(appxMeta, tier2Args, mergedEnv);
+    const tier2 = await launchMsixTier2ExecutionAlias(appxMeta, effectiveMsixArgs, mergedEnv);
     if (tier2.ok) return tier2.child;
 
     // Tier 3: Fail closed under safe_tunnel or explicit env isolation

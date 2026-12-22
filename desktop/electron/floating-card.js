@@ -63,6 +63,17 @@
         quotasWrap.appendChild(fallbackPill);
       }
       row.appendChild(quotasWrap);
+      if (item.recommendedRelay && item.recommendedRelay.accountId && api && typeof api.relaySwitch === 'function') {
+        var relayBtn = el('button', 'relay-btn', '推荐安全接力至 ' + (item.recommendedRelay.label || item.recommendedRelay.accountId));
+        relayBtn.type = 'button';
+        relayBtn.dataset.appId = item.appId;
+        relayBtn.dataset.accountId = item.recommendedRelay.accountId;
+        relayBtn.addEventListener('click', function () {
+          this.disabled = true;
+          api.relaySwitch(this.dataset.appId, this.dataset.accountId);
+        });
+        row.appendChild(relayBtn);
+      }
       fragment.appendChild(row);
     }
     listEl.replaceChildren(fragment);

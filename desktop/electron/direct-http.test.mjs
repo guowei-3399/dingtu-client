@@ -86,6 +86,15 @@ test('directFetch and createControlClient bypass poisoned HTTP_PROXY / HTTPS_PRO
     const siteCfg = await client.getPublicSiteConfig();
     assert.equal(siteCfg.siteName, '定途');
     assert.ok(received.some(r => r.url === '/api/v1/public/site-config'));
+
+    // 5. JS_TYPE_ERROR hardening: malformed init / tuple headers / invalid response header names never crash
+    const resNullInit = await directFetch(`${baseUrl}/echo`, null);
+    assert.equal(resNullInit.ok, true);
+    const resBadHeaderTuple = await directFetch(`${baseUrl}/echo`, {
+      method: 'GET',
+      headers: [['X-Custom-Valid', '1'], [null, 'ignored'], 'not-a-tuple'],
+    });
+    assert.equal(resBadHeaderTuple.ok, true);
   } finally {
     for (const k of proxyEnvKeys) {
       if (savedEnv[k] === undefined) delete process.env[k];

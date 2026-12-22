@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { generateKeyPairSync } from 'node:crypto';
 import { validateProductionConfigPolicy } from './production-config-policy.mjs';
 
 const tunnel = () => ({ type: 'vless', tag: 'authorized', server: 'egress.example.invalid',
@@ -198,4 +199,56 @@ test('v1.56 §45.4 multi-exit inbounds allow 17899 + sequential 17901..17916 and
   const unknownOutboundRef = structuredClone(valid);
   unknownOutboundRef.route.rules[1].outbound = 'direct';
   assert.throws(() => validateProductionConfigPolicy(unknownOutboundRef), { code: 'PROXY_CONFIG_INVALID' });
+});
+
+test('v1.69 §57.1 :443 VLESS REALITY (flow "", cdnjs.cloudflare.com SNI, uTLS chrome, reality pubkey/short_id) passes single & multi-exit policy', () => {
+  const { publicKey } = generateKeyPairSync('x25519');
+  const realityPublicKey = publicKey.export({ format: 'jwk' }).x;
+  const realityOutbound = (tag, server = '203.0.113.44') => ({
+    type: 'vless',
+    tag,
+    server,
+    server_port: 443,
+    uuid: '11111111-1111-4111-8111-111111111111',
+    flow: '',
+    tls: {
+      enabled: true,
+      server_name: 'cdnjs.cloudflare.com',
+      utls: { enabled: true, fingerprint: 'chrome' },
+      reality: {
+        enabled: true,
+        public_key: realityPublicKey,
+        short_id: 'a1b2c3d4',
+      },
+    },
+  });
+
+  const singleExit = {
+    inbounds: [{ type: 'mixed', tag: 'noya-local', listen: '127.0.0.1', listen_port: 17899 }],
+    outbounds: [realityOutbound('noya-device')],
+    route: { final: 'noya-device' },
+  };
+  assert.equal(validateProductionConfigPolicy(singleExit), singleExit);
+
+  const multiExit = {
+    inbounds: [
+      { type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: 17899 },
+      { type: 'mixed', tag: 'mixed-exit-1', listen: '127.0.0.1', listen_port: 17901 },
+      { type: 'mixed', tag: 'mixed-exit-2', listen: '127.0.0.1', listen_port: 17902 },
+    ],
+    outbounds: [
+      realityOutbound('noya-exit-1', '203.0.113.44'),
+      realityOutbound('noya-exit-2', '203.0.113.45'),
+      { type: 'block', tag: 'block' },
+    ],
+    route: {
+      final: 'noya-exit-1',
+      rules: [
+        { inbound: ['mixed-exit-1'], outbound: 'noya-exit-1' },
+        { inbound: ['mixed-exit-2'], outbound: 'noya-exit-2' },
+        { inbound: ['mixed-in'], outbound: 'noya-exit-1' },
+      ],
+    },
+  };
+  assert.equal(validateProductionConfigPolicy(multiExit), multiExit);
 });

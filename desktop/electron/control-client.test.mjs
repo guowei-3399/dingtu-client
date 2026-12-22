@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  CLIENT_PATHS,
+import { CLIENT_PATHS,
   ControlClientError,
   createControlClient,
   getServerAlignedNow,
@@ -10,6 +9,7 @@ import {
   normalizeTunnelStatus,
   observeServerDateHeader,
   resetServerClockOffset,
+  normalizeAvoidEntryHosts,
 } from './control-client.mjs';
 import { createPkceRequest } from './pkce.mjs';
 
@@ -697,14 +697,14 @@ test('v1.51 §41.5 createTunnelAuthorization and heartbeat validate and transmit
   // 2. Heartbeat omits environmentMode when unspecified, includes when valid, rejects invalid values
   await client.heartbeat({
     deviceId: 'dev_01',
-    clientVersion: '0.3.0',
+    clientVersion: '0.3.1',
     configRevision: 'cfg-rev-1',
     localProxyState: 'running',
   });
   for (const mode of ['safe_tunnel', 'own_network']) {
     await client.heartbeat({
       deviceId: 'dev_01',
-      clientVersion: '0.3.0',
+      clientVersion: '0.3.1',
       configRevision: 'cfg-rev-1',
       localProxyState: 'running',
       environmentMode: mode,
@@ -713,7 +713,7 @@ test('v1.51 §41.5 createTunnelAuthorization and heartbeat validate and transmit
   for (const badMode of ['strong_tun', 'tun', 'cf_worker', 'direct', 123]) {
     await assert.rejects(client.heartbeat({
       deviceId: 'dev_01',
-      clientVersion: '0.3.0',
+      clientVersion: '0.3.1',
       configRevision: null,
       localProxyState: 'running',
       environmentMode: badMode,
@@ -943,4 +943,15 @@ test('v1.60 §48 extracts X-Noya-Exit-Pool-Digest from 204 heartbeat/responses a
     client.requestTunnelFailover({ deviceId: 'device-1', failedAllocationId: null, reason: 'arbitrary_override' }),
     { code: 'VALIDATION_ERROR' },
   );
+});
+
+test('v0.3.1 normalizeAvoidEntryHosts validates, deduplicates, lowercases, and enforces max 4 entries', () => {
+  assert.deepEqual(normalizeAvoidEntryHosts(undefined), undefined);
+  assert.deepEqual(normalizeAvoidEntryHosts(['Edge-A.Example.COM', 'edge-a.example.com', '198.51.100.10', '[2001:db8::1]']), [
+    'edge-a.example.com',
+    '198.51.100.10',
+    '2001:db8::1',
+  ]);
+  assert.throws(() => normalizeAvoidEntryHosts(['a.example', 'b.example', 'c.example', 'd.example', 'e.example']), { code: 'VALIDATION_ERROR' });
+  assert.throws(() => normalizeAvoidEntryHosts(['bad host!']), { code: 'VALIDATION_ERROR' });
 });
