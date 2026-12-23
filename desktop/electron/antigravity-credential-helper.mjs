@@ -682,12 +682,17 @@ export function syncGeminiCliDeviceIdentity(deviceIdentity, {
 }
 
 /**
- * Atomically syncs an account's `userID` into Claude Code's `<homeDir>/.claude.json`,
- * preserving `mcpServers`, `projects`, `oauthAccount`, and all other user keys.
+ * Atomically syncs an account's `userID` and fixed `firstStartTime` into `<homeDir>/.claude.json`
+ * (or `$CLAUDE_CONFIG_DIR/.claude.json`), stripping cross-account telemetry caches (`cachedGrowthBookFeatures`,
+ * `cachedStatsigGates`, `numStartups`) and stale `oauthAccount` while preserving `mcpServers` and `projects` by default.
  */
 export function syncClaudeCodeDeviceIdentity(deviceIdentity, {
   homeDir = os.homedir(),
   configPath = null,
+  expectedEmail = null,
+  preserveOauthAccount = false,
+  preserveProjects = true,
+  now = Date.now,
 } = {}) {
   const normalized = normalizeDeviceIdentity(deviceIdentity) || generateDeviceIdentity();
   const targetPath = configPath || path.join(homeDir, '.claude.json');
@@ -703,6 +708,32 @@ export function syncClaudeCodeDeviceIdentity(deviceIdentity, {
     }
   }
   obj.userID = normalized.machineId;
+  delete obj.cachedGrowthBookFeatures;
+  delete obj.cachedStatsigGates;
+  obj.numStartups = 1;
+  if (!preserveProjects) {
+    delete obj.projects;
+  }
+  const cleanExpected = typeof expectedEmail === 'string' && expectedEmail.includes('@')
+    ? expectedEmail.trim().toLowerCase()
+    : null;
+  if (!preserveOauthAccount) {
+    if (cleanExpected) {
+      const existingEmail = typeof obj?.oauthAccount?.emailAddress === 'string'
+        ? obj.oauthAccount.emailAddress.trim().toLowerCase()
+        : null;
+      if (existingEmail && existingEmail !== cleanExpected) {
+        delete obj.oauthAccount;
+      }
+    } else {
+      delete obj.oauthAccount;
+    }
+  }
+  if (typeof obj.firstStartTime !== 'string' || !obj.firstStartTime.trim()) {
+    const msVal = typeof now === 'function' ? Number(now()) : Number(now);
+    const ts = Number.isFinite(msVal) && msVal > 0 ? msVal : Date.now();
+    obj.firstStartTime = new Date(ts).toISOString();
+  }
   atomicWriteText(targetPath, JSON.stringify(obj, null, 2));
   return normalized;
 }

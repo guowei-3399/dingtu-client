@@ -668,7 +668,7 @@ test('v1.51 §41.5 device auth forwards environmentMode to createTunnelAuthoriza
   const hbCalls = [];
   const host = createDeviceAuthHost({
     platform: 'windows',
-    appVersion: '0.3.1',
+    appVersion: '0.3.2',
     store: saved,
     startLoopback: async () => loopback(),
     openExternal: async () => true,
@@ -714,7 +714,7 @@ test('Track A A1: device-auth wires onClockSkew to sanitized clock_skew_detected
     const baseClient = clientFactory([]);
     const host = createDeviceAuthHost({
       platform: 'windows',
-      appVersion: '0.3.1',
+      appVersion: '0.3.2',
       store: saved,
       startLoopback: async () => loopback(),
       openExternal: async () => true,
@@ -753,7 +753,7 @@ test('productionConfig performs single-shot reauthorizeOnce on 401 CONFIG_AUTHOR
   const baseFactory = clientFactory([]);
   const host = createDeviceAuthHost({
     platform: 'windows',
-    appVersion: '0.3.1',
+    appVersion: '0.3.2',
     store: saved,
     startLoopback: async () => loopback(),
     openExternal: async () => true,
@@ -813,7 +813,7 @@ test('v1.60 §48 device auth surfaces X-Noya-Exit-Pool-Digest on heartbeat and f
   const baseFactory = clientFactory([]);
   const host = createDeviceAuthHost({
     platform: 'windows',
-    appVersion: '0.3.1',
+    appVersion: '0.3.2',
     store: saved,
     startLoopback: async () => loopback(),
     openExternal: async () => true,

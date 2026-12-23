@@ -7,7 +7,7 @@
 <img src="desktop/assets/launch-slogan-v1.png" alt="Dingtu Multi-Platform AI Workbench" width="560" />
 
 <p>
-  <img src="https://img.shields.io/badge/Desktop-v0.3.1-2563EB?style=for-the-badge&logo=electron&logoColor=white" alt="Desktop v0.3.1" />
+  <img src="https://img.shields.io/badge/Desktop-v0.3.2-2563EB?style=for-the-badge&logo=electron&logoColor=white" alt="Desktop v0.3.2" />
   <img src="https://img.shields.io/badge/Android-v0.1.0-16A34A?style=for-the-badge&logo=android&logoColor=white" alt="Android v0.1.0" />
   <img src="https://img.shields.io/badge/Linux%20CLI-v0.1.0-0EA5E9?style=for-the-badge&logo=linux&logoColor=white" alt="Linux CLI v0.1.0" />
   <img src="https://img.shields.io/badge/AI%20Agents-17%20Supported-9333EA?style=for-the-badge" alt="17 AI Agents Supported" />
@@ -26,8 +26,8 @@
   <a href="#17-supported-ai-agents--applications">17 AI Tools</a> ·
   <a href="#open-source-boundary--stripped-modules">Open-Source Boundary</a> ·
   <a href="https://github.com/guowei-3399/dingtu-client/releases">Releases</a> ·
-  <a href="https://dingtu.noyapi.cn/demo?utm_source=github&utm_medium=readme_en&utm_campaign=oss_v031">Live UI Demo</a> ·
-  <a href="https://dingtu.noyapi.cn/download?utm_source=github&utm_medium=readme_en&utm_campaign=oss_v031"><strong>Full Official Edition</strong></a>
+  <a href="https://dingtu.noyapi.cn/demo?utm_source=github&utm_medium=readme_en&utm_campaign=oss_v032">Live UI Demo</a> ·
+  <a href="https://dingtu.noyapi.cn/download?utm_source=github&utm_medium=readme_en&utm_campaign=oss_v032"><strong>Full Official Edition</strong></a>
 </p>
 
 </div>
@@ -37,9 +37,9 @@
 > [!IMPORTANT]
 > **Open-Source Community Edition Notice:**
 >
-> 1. This repository publishes **Desktop `v0.3.1`**, **Android `v0.1.0`**, and **Linux Server CLI `v0.1.0`** under the **MIT License** for open-source learning, security auditing, and everyday multi-account isolation. It preserves the complete **Dingtu 2.0 multi-account switcher (with 4-tier account sort & OAuth rotated refresh-token snapshot sync), renderer CSP hardening, smart account relay recommendations (`smart-account-relay`) & floating-card one-click relay switching, ISP DPI handshake-reset awareness & `avoidEntryHosts` rotation, `:443 VLESS REALITY` policy validation, topology renew backoff, `direct-http`/`telemetry-sync` crash hardening, Win32 PID-tree exclusions, Defender-clean `dingtu-win-helper.exe` & one-click NSIS/portable targets, dual-slide cockpit rewards carousel (`marketingHub`), floating live quota cards (`floating-card`) & bottom-bar centered Codex capsule, MSIX non-VFS job dir & env sanitization, custom app launch paths (`app-launch-paths`), parallel multi-instance isolation, multi-exit scheduler (`exit-pool-scheduler` `17901..17916` with 3-tier failover, deferred fast-renew & sticky exit binding), thorough web container slot purge (`purgeSlot`), `502/503/504 SERVICE_UNAVAILABLE` handling, 17-tool AI Agent registry, live remaining traffic view, customer message center & ticket close ratings, isolated Chrome/Edge App-mode container engine, PKCE / RFC 8628 device-code auth, Ed25519 envelope verification, headless `agy` / `rotate` / `topup` / `renew`, and basic connectivity (`127.0.0.1:17899` on desktop & Linux CLI / basic `VpnService` on Android)**.
+> 1. This repository publishes **Desktop `v0.3.2`**, **Android `v0.1.0`**, and **Linux Server CLI `v0.1.0`** under the **MIT License** for open-source learning, security auditing, and everyday multi-account isolation. It preserves the complete **Dingtu 2.0 multi-account switcher (with 4-tier account sort, OAuth rotated refresh-token snapshot sync, Antigravity `2.39.0` dynamic client version/UA detection via `resolveInstalledAntigravityVersion`, and Claude Code device identity sync with telemetry cache cleanup), 1:1 `boundAccountId` exclusive instance binding, sanitized exit taint reporting (`reportExitTaintSignal`), privacy-safe crash frame extraction (`extractSanitizedMainFrameCode`), host topology probe `proxyProbeFailed` & force-probe queue dedup, MSIX Tier-2 host base env restoration (`restoreHostMsixBaseEnv`), Antigravity guest logo fix & `1300px` default main window width, renderer CSP hardening, smart account relay recommendations (`smart-account-relay`) & floating-card one-click relay switching, ISP DPI handshake-reset awareness & `avoidEntryHosts` rotation, `:443 VLESS REALITY` policy validation, topology renew backoff, `direct-http`/`telemetry-sync` crash hardening, Win32 PID-tree exclusions, Defender-clean `dingtu-win-helper.exe` & one-click NSIS/portable targets, dual-slide cockpit rewards carousel (`marketingHub`), floating live quota cards (`floating-card`) & bottom-bar centered Codex capsule, MSIX non-VFS job dir & env sanitization, custom app launch paths (`app-launch-paths`), parallel multi-instance isolation, multi-exit scheduler (`exit-pool-scheduler` `17901..17916` with 3-tier failover, deferred fast-renew & sticky exit binding), thorough web container slot purge (`purgeSlot`), `502/503/504 SERVICE_UNAVAILABLE` handling, 17-tool AI Agent registry, live remaining traffic view, customer message center & ticket close ratings, isolated Chrome/Edge App-mode container engine, PKCE / RFC 8628 device-code auth, Ed25519 envelope verification, headless `agy` / `rotate` / `topup` / `renew`, and basic connectivity (`127.0.0.1:17899` on desktop & Linux CLI / basic `VpnService` on Android)**.
 > 2. To maintain a clean open-source boundary, **all OS privilege-elevation, commercial sandbox-cage, and browser anti-detect/hardening modules are intentionally stripped**—including `account-cage` (JobObject / NTFS hardlink / WFP firewall / `Geo-Lock`), `macos-seatbelt-cage`, `wsl-cage-runtime`, Windows `strong_tun` (`dingtu-tun0`) UAC elevation (`tun-privilege`), zero-downtime dual-process relay (`loopback-relay`), CDP 0ms hardware fingerprint / Client Hints / CJK font masking (`anti-detect-fingerprint`), timezone/language/WebRTC/DNS leak overrides, the `browser.fingerprintCheck` diagnostic dialog, Android `strict_route`, QUIC rejection rules, and timezone/DoH leak-audit modules, as well as Linux CLI `strong_tun` (`dingtu-tun0` / `CAP_NET_ADMIN`) and `--tz-sync`.
-> 3. **Looking for out-of-the-box per-process strong TUN and full browser fingerprint hardening? Download the official full edition at [https://dingtu.noyapi.cn/download](https://dingtu.noyapi.cn/download?utm_source=github&utm_medium=readme_en&utm_campaign=oss_v031).**
+> 3. **Looking for out-of-the-box per-process strong TUN and full browser fingerprint hardening? Download the official full edition at [https://dingtu.noyapi.cn/download](https://dingtu.noyapi.cn/download?utm_source=github&utm_medium=readme_en&utm_campaign=oss_v032).**
 
 ---
 
@@ -48,12 +48,12 @@
 <table>
   <tr>
     <td align="center" width="40%">
-      <img src="docs/screenshots/desktop-overview.png" alt="Dingtu Desktop v0.3.1 overview and account quota view" width="100%" /><br/>
-      <sub><b>Desktop v0.3.1 · Connectivity Overview & Multi-Account Quotas</b></sub>
+      <img src="docs/screenshots/desktop-overview.png" alt="Dingtu Desktop v0.3.2 overview and account quota view" width="100%" /><br/>
+      <sub><b>Desktop v0.3.2 · Connectivity Overview & Multi-Account Quotas</b></sub>
     </td>
     <td align="center" width="40%">
-      <img src="docs/screenshots/desktop-17-ai-plaza.png" alt="Dingtu Desktop v0.3.1 17 AI tools plaza" width="100%" /><br/>
-      <sub><b>Desktop v0.3.1 · 17 AI Agents Plaza & Multi-Instance Launcher</b></sub>
+      <img src="docs/screenshots/desktop-17-ai-plaza.png" alt="Dingtu Desktop v0.3.2 17 AI tools plaza" width="100%" /><br/>
+      <sub><b>Desktop v0.3.2 · 17 AI Agents Plaza & Multi-Instance Launcher</b></sub>
     </td>
     <td align="center" width="20%">
       <img src="docs/screenshots/android-phone-connect-dark.png" alt="Dingtu Android v0.1.0 Jetpack Compose UI" width="140" /><br/>
@@ -166,10 +166,10 @@
 
 ## Open-Source Boundary & Stripped Modules
 
-| Capability | Open-Source Edition (GitHub `MIT`) | Full Official Edition ([dingtu.noyapi.cn/download](https://dingtu.noyapi.cn/download?utm_source=github&utm_medium=readme_en&utm_campaign=oss_v031)) |
+| Capability | Open-Source Edition (GitHub `MIT`) | Full Official Edition ([dingtu.noyapi.cn/download](https://dingtu.noyapi.cn/download?utm_source=github&utm_medium=readme_en&utm_campaign=oss_v032)) |
 | --- | --- | --- |
-| **OAuth2 PKCE + Ed25519 Verification & 10m Lease Renewal** | Included (`0.3.1` ISP DPI reset awareness & `avoidEntryHosts` rotation, `:443 VLESS REALITY` policy check, topology renew backoff, `direct-http`/`telemetry-sync` hardening, Defender-clean `dingtu-win-helper.exe` with PID-tree exclusion & Electron Fuses hardening) | Included |
-| **17 AI Tools, Atomic Switching, 5h/Weekly Quotas & Local TOTP** | Included (`0.3.1` `smart-account-relay` & floating-card relay switch, Antigravity switch auto-close/restore, Claude Code device ID sync, MSIX Tier-1/2 arg alignment & Keep-Alive TLS) | Included |
+| **OAuth2 PKCE + Ed25519 Verification & 10m Lease Renewal** | Included (`0.3.2` `reportExitTaintSignal`, `extractSanitizedMainFrameCode`, topology `proxyProbeFailed` & force-probe dedup, ISP DPI reset awareness & `avoidEntryHosts` rotation, `:443 VLESS REALITY` policy check, `direct-http`/`telemetry-sync` hardening, Defender-clean `dingtu-win-helper.exe` with PID-tree exclusion & Electron Fuses hardening) | Included |
+| **17 AI Tools, Atomic Switching, 5h/Weekly Quotas & Local TOTP** | Included (`0.3.2` Antigravity `2.39.0` dynamic UA/version detection, 1:1 `boundAccountId` exclusive binding, Claude Code device ID sync & cache cleanup, `smart-account-relay` & floating-card relay switch, MSIX Tier-2 `restoreHostMsixBaseEnv`, Antigravity guest logo fix & `1300px` main window) | Included |
 | **Customer Message Center, Priority Banners & Ticket Ratings** | Included (v1.33/v1.34 inbox, revocation card & 45s heartbeat) | Included |
 | **CLI / IDE / Web Partition Multi-Instance Isolation** | Included (Win/macOS CLI launch, `purgeSlot` web container purge, Codex token dedup & `agent.ensure` alias guard) | Included + OS/Browser Hardening |
 | **Desktop Network Modes** | `safe_tunnel` (`127.0.0.1:17899`) & `own_network` | Adds **`strong_tun`** per-process TUN routing |
@@ -184,7 +184,7 @@
 
 ```mermaid
 flowchart LR
-    subgraph Desktop["Desktop v0.3.1 (Electron)"]
+    subgraph Desktop["Desktop v0.3.2 (Electron)"]
         DUI["Workbench UI<br/>(Accounts / 17 AI / Multi-Instance)"]
         DIPC["Restricted IPC<br/>(desktop-ipc)"]
         DPXY["Ed25519 Verify & Lease<br/>(10m monotonic renewal)"]
@@ -225,7 +225,7 @@ cd desktop
 node electron/sync-renderer.cjs
 node electron/production-trust.mjs
 
-# Run all 529 desktop unit tests
+# Run all 534 desktop unit tests
 node --test --test-concurrency=2 *.test.mjs
 node --test --test-concurrency=2 electron/*.test.mjs
 node --test --test-concurrency=1 native/*.test.mjs
@@ -267,5 +267,5 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w -X main
 ## License & Official Full Edition
 
 - **License**: [MIT License](./LICENSE)
-- **Interactive Web Demo (No Login)**: [https://dingtu.noyapi.cn/demo](https://dingtu.noyapi.cn/demo?utm_source=github&utm_medium=readme_en&utm_campaign=oss_v031)
-- **Official Full Edition Download**: [https://dingtu.noyapi.cn/download](https://dingtu.noyapi.cn/download?utm_source=github&utm_medium=readme_en&utm_campaign=oss_v031)
+- **Interactive Web Demo (No Login)**: [https://dingtu.noyapi.cn/demo](https://dingtu.noyapi.cn/demo?utm_source=github&utm_medium=readme_en&utm_campaign=oss_v032)
+- **Official Full Edition Download**: [https://dingtu.noyapi.cn/download](https://dingtu.noyapi.cn/download?utm_source=github&utm_medium=readme_en&utm_campaign=oss_v032)

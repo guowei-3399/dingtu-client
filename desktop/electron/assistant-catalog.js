@@ -59,7 +59,7 @@
   }
   const previewApps=[
     // Retained 17 Core AI Apps & Containers (100% Cockpit Parity)
-    ['antigravity','Antigravity','coding',null,'https://antigravity.google/',false,'spark','blue'],
+    ['antigravity','Antigravity','coding','gemini','https://antigravity.google/',false,'spark','blue'],
     ['codex','Codex','coding','openai','https://github.com/openai/codex',false,'terminal','blue'],
     ['codex-desktop','Codex Desktop','coding','openai','https://chatgpt.com/codex',false,'code','blue'],
     ['copilot','GitHub Copilot','coding','copilot','https://github.com/features/copilot',false,'code','purple'],

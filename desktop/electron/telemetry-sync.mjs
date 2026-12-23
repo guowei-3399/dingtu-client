@@ -110,6 +110,26 @@ export function classifyProcessErrorCode(error, fallback = 'UNCAUGHT_EXCEPTION')
   return sanitizeCode(fallback) || 'UNCAUGHT_EXCEPTION';
 }
 
+export function extractSanitizedMainFrameCode(error) {
+  const stack = typeof error?.stack === 'string' ? error.stack : '';
+  if (!stack) return null;
+  const lines = stack.split(/\r?\n/);
+  for (const rawLine of lines) {
+    if (!rawLine || /node_modules/i.test(rawLine)) continue;
+    const match = rawLine.match(/(?:^|[/\\])electron[/\\]([a-z0-9-]+\.mjs):([0-9]{1,6})(?::[0-9]{1,6})?(?:\)|\s|$)/i);
+    if (!match) continue;
+    const base = match[1].toLowerCase();
+    const lineNum = match[2];
+    if (!/^[a-z0-9-]+\.mjs$/.test(base) || !/^[0-9]{1,6}$/.test(lineNum)) continue;
+    const full = `${base}.l${lineNum}`;
+    if (full.length <= 38) return full;
+    const shortBase = base.slice(0, -4);
+    const compact = `${shortBase}.l${lineNum}`;
+    return compact.length <= 38 ? compact : `${shortBase.slice(0, Math.max(1, 38 - lineNum.length - 2))}.l${lineNum}`;
+  }
+  return null;
+}
+
 export function measureTcpConnectMs(host, port, timeoutMs = 4000) {
   if (typeof host !== 'string' || !host.trim() || !Number.isSafeInteger(port) || port < 1 || port > 65535) {
     return Promise.resolve({ ok: false, durationMs: null, errorCode: 'INVALID_TARGET', errno: null });
@@ -240,7 +260,7 @@ export function measureProxyHttpLatency({
       tlsSocket = tls.connect({ socket, servername: targetHost, rejectUnauthorized: true }, () => {
         if (settled) return;
         tlsSocket.write(
-          `GET ${targetPath} HTTP/1.1\r\nHost: ${targetHost}\r\nUser-Agent: DingtuDesktop/0.3.1\r\nConnection: close\r\n\r\n`,
+          `GET ${targetPath} HTTP/1.1\r\nHost: ${targetHost}\r\nUser-Agent: DingtuDesktop/0.3.2\r\nConnection: close\r\n\r\n`,
         );
       });
       let ttfbMs = null;
@@ -293,7 +313,7 @@ export function createTelemetrySyncer({
   proxy,
   accounts,
   platform = ({ win32: 'windows', darwin: 'macos', linux: 'linux' }[process.platform] || 'windows'),
-  appVersion = '0.3.1',
+  appVersion = '0.3.2',
   now = Date.now,
   fastFlushDebounceMs = FAST_FLUSH_DEBOUNCE_MS,
   dataPlaneDedupWindowMs = DATA_PLANE_DEDUP_WINDOW_MS,
@@ -315,7 +335,7 @@ export function createTelemetrySyncer({
   const safePlatform = PLATFORM_SET.has(platform) ? platform : 'windows';
   const safeVersion = typeof appVersion === 'string' && appVersion.trim()
     ? appVersion.trim().slice(0, 32)
-    : '0.3.1';
+    : '0.3.2';
   const boundedDedupWindowMs = Number.isFinite(dataPlaneDedupWindowMs) && dataPlaneDedupWindowMs >= 0
     ? Math.min(300_000, Math.round(dataPlaneDedupWindowMs))
     : DATA_PLANE_DEDUP_WINDOW_MS;

@@ -14,7 +14,7 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import { LOCAL_PROXY, isAllowedDingtuProxyUrl } from './runtime-contract.mjs';
-import { getDefaultMsixJobDir, writeMsixLaunchJob } from './msix-launch-helper.mjs';
+import { MSIX_FORBIDDEN_CAGE_ENV_KEYS, getDefaultMsixJobDir, writeMsixLaunchJob } from './msix-launch-helper.mjs';
 import {
   OWN_NETWORK_PROXY_ENV_KEYS,
   SAFE_LAUNCH_AUGMENTATION_ENV_KEYS,
@@ -34,14 +34,16 @@ const allowedEnv = new Set([
 const safeBaseEnv = new Set([
   'PATH', 'Path', 'PATHEXT', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'TMPDIR',
   'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'HOME', 'HOMEDRIVE', 'HOMEPATH',
-  'PROGRAMDATA', 'ProgramFiles', 'ProgramFiles(x86)', 'CommonProgramFiles',
-  'CommonProgramFiles(x86)', 'ComSpec', 'OS', 'PROCESSOR_ARCHITECTURE',
+  'PROGRAMDATA', 'ProgramData', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432',
+  'CommonProgramFiles', 'CommonProgramFiles(x86)', 'CommonProgramW6432',
+  'ComSpec', 'OS', 'PROCESSOR_ARCHITECTURE',
   'PROCESSOR_ARCHITEW6432', 'NUMBER_OF_PROCESSORS', 'LANG', 'LC_ALL', 'LC_CTYPE',
-  'TERM', 'SHELL', 'USER', 'USERNAME', 'COMPUTERNAME', 'SYSTEMDRIVE', 'SystemDrive',
+  'TERM', 'SHELL', 'USER', 'USERNAME', 'USERDOMAIN', 'COMPUTERNAME', 'SYSTEMDRIVE', 'SystemDrive',
   'ALLUSERSPROFILE', 'PUBLIC', 'SESSIONNAME',
   'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_RUNTIME_DIR',
   'CODEX_HOME', 'NO_COLOR', 'CI', 'TERM_PROGRAM',
 ]);
+const safeBaseEnvUpper = new Set(Array.from(safeBaseEnv, k => k.toUpperCase()));
 const safeAugmentationEnvKeys = new Set(SAFE_LAUNCH_AUGMENTATION_ENV_KEYS);
 const token = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
 const AUMID_PATTERN = /^[A-Za-z0-9._-]+![A-Za-z0-9._-]+$/;
@@ -114,13 +116,36 @@ function validateApp(app) {
   return { template, argv: template.launch.argv.map(resolveArg), env };
 }
 
-function resolveEnvironment(templateEnv, base = {}) {
+function resolveEnvironment(templateEnv, base = {}, { platform: targetPlatform = process.platform } = {}) {
   const output = {};
+  const isWin = targetPlatform === 'win32';
   for (const [key, value] of Object.entries(base || {})) {
-    if (safeBaseEnv.has(key) && typeof value === 'string' && !/[\r\n\u0000]/.test(value)) output[key] = value;
+    const allowed = isWin ? safeBaseEnvUpper.has(String(key).toUpperCase()) : safeBaseEnv.has(key);
+    if (allowed && typeof value === 'string' && !/[\r\n\u0000]/.test(value)) output[key] = value;
   }
   for (const [key, value] of Object.entries(templateEnv)) output[key] = placeholder(value);
   return output;
+}
+
+export function restoreHostMsixBaseEnv(safeMsixEnv = {}, hostEnv = {}) {
+  const out = {};
+  if (safeMsixEnv && typeof safeMsixEnv === 'object' && !Array.isArray(safeMsixEnv)) {
+    for (const [k, v] of Object.entries(safeMsixEnv)) {
+      if (typeof k !== 'string' || !k || typeof v !== 'string') continue;
+      if (MSIX_FORBIDDEN_CAGE_ENV_KEYS.has(k.toUpperCase())) continue;
+      out[k] = v;
+    }
+  }
+  if (hostEnv && typeof hostEnv === 'object' && !Array.isArray(hostEnv)) {
+    for (const [rawKey, rawVal] of Object.entries(hostEnv)) {
+      if (typeof rawKey !== 'string' || !rawKey) continue;
+      const upperKey = rawKey.toUpperCase();
+      if (upperKey === 'KEYCHAIN_PATH' || !MSIX_FORBIDDEN_CAGE_ENV_KEYS.has(upperKey)) continue;
+      if (typeof rawVal !== 'string' || !rawVal || /[\r\n\u0000]/.test(rawVal)) continue;
+      out[upperKey] = rawVal;
+    }
+  }
+  return out;
 }
 
 function pushLocalAndDriveFallback(candidates, baseDir, ...segments) {
@@ -1268,7 +1293,7 @@ export function createAppLauncher({
     if (tier1.ok) return tier1.child;
 
     // Tier 2: PowerShell-free AppExecutionAlias direct spawn
-    const tier2 = await launchMsixTier2ExecutionAlias(appxMeta, effectiveMsixArgs, mergedEnv);
+    const tier2 = await launchMsixTier2ExecutionAlias(appxMeta, effectiveMsixArgs, restoreHostMsixBaseEnv(mergedEnv, env));
     if (tier2.ok) return tier2.child;
 
     // Tier 3: Fail closed under safe_tunnel or explicit env isolation

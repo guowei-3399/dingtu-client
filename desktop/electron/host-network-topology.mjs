@@ -483,6 +483,10 @@ export function createHostNetworkTopologyDetector({
   let cachedSnapshot = null;
   let cachedAtMs = 0;
   let inFlight = null;
+  let queuedForcePromise = null;
+  let lastValidSystemProxy = null;
+  let consecutiveProxyProbeFailures = 0;
+  const maxConsecutiveProxyProbeFailures = 2;
 
   async function queryOsRoutes(nics, physicalCandidates) {
     if (typeof execFileAsync !== 'function') {
@@ -528,16 +532,27 @@ export function createHostNetworkTopologyDetector({
         const { stdout } = await execFileAsync('reg.exe', [
           'query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings',
         ], { encoding: 'utf8', windowsHide: true, timeout: commandTimeoutMs });
-        return parseWindowsRegInternetSettings(stdout);
+        consecutiveProxyProbeFailures = 0;
+        return { ...parseWindowsRegInternetSettings(stdout), proxyProbeFailed: false };
       }
       if (platform === 'darwin' && typeof execFileAsync === 'function') {
         const { stdout } = await execFileAsync('/usr/sbin/scutil', ['--proxy'], {
           encoding: 'utf8', timeout: commandTimeoutMs,
         });
-        return parseDarwinScutilProxy(stdout);
+        consecutiveProxyProbeFailures = 0;
+        return { ...parseDarwinScutilProxy(stdout), proxyProbeFailed: false };
       }
-    } catch {}
-    return parseEnvProxy(env);
+      consecutiveProxyProbeFailures = 0;
+      return { ...parseEnvProxy(env), proxyProbeFailed: false };
+    } catch {
+      consecutiveProxyProbeFailures += 1;
+      const canReuseLast = Boolean(lastValidSystemProxy && consecutiveProxyProbeFailures <= maxConsecutiveProxyProbeFailures);
+      if (!canReuseLast) {
+        lastValidSystemProxy = null;
+      }
+      const fallbackOrLast = canReuseLast ? lastValidSystemProxy : parseEnvProxy(env);
+      return { ...fallbackOrLast, proxyProbeFailed: true };
+    }
   }
 
   async function runProbe() {
@@ -558,13 +573,26 @@ export function createHostNetworkTopologyDetector({
     });
     const selected = routeInfo.osRouteMatch || null;
     const physicalSource = selected ? 'os_route' : 'none';
+    const proxyProbeFailed = Boolean(sysProxyRaw.proxyProbeFailed);
 
-    const envProxy = !sysProxyRaw.detected ? parseEnvProxy(env) : null;
-    const effectiveProxy = sysProxyRaw.detected ? sysProxyRaw : (envProxy || sysProxyRaw);
+    const envProxy = !proxyProbeFailed && !sysProxyRaw.detected ? parseEnvProxy(env) : null;
+    const effectiveProxy = proxyProbeFailed
+      ? sysProxyRaw
+      : (sysProxyRaw.detected ? sysProxyRaw : (envProxy || sysProxyRaw));
     const suspectedClash = Boolean(
       effectiveProxy.suspectedClash
       || (effectiveProxy.detected && thirdPartyTun.interfaces.some(n => /meta|clash|mihomo/i.test(n))),
     );
+    const systemProxy = Object.freeze({
+      detected: Boolean(effectiveProxy.detected),
+      endpoint: effectiveProxy.endpoint || null,
+      port: Number.isInteger(effectiveProxy.port) ? effectiveProxy.port : null,
+      suspectedClash,
+      ...(proxyProbeFailed ? { proxyProbeFailed: true } : {}),
+    });
+    if (!proxyProbeFailed) {
+      lastValidSystemProxy = systemProxy;
+    }
 
     const snapshot = Object.freeze({
       probedAt: new Date(now()).toISOString(),
@@ -572,30 +600,40 @@ export function createHostNetworkTopologyDetector({
       physicalIpv4: selected?.ipv4 || null,
       physicalSource,
       routeProbeFailed: Boolean(routeInfo.routeProbeFailed),
+      proxyProbeFailed,
       thirdPartyTun,
-      systemProxy: Object.freeze({
-        detected: Boolean(effectiveProxy.detected),
-        endpoint: effectiveProxy.endpoint || null,
-        port: Number.isInteger(effectiveProxy.port) ? effectiveProxy.port : null,
-        suspectedClash,
-      }),
+      systemProxy,
     });
     cachedSnapshot = snapshot;
     cachedAtMs = now();
     return snapshot;
   }
 
-  async function probe({ forceRefresh = false } = {}) {
-    const t = now();
-    if (!forceRefresh && cachedSnapshot && Number.isFinite(cacheTtlMs) && cacheTtlMs > 0 && (t - cachedAtMs) < cacheTtlMs) {
-      return cachedSnapshot;
-    }
-    if (inFlight && !forceRefresh) return inFlight;
+  function startFreshProbe() {
     const p = runProbe().finally(() => {
       if (inFlight === p) inFlight = null;
     });
     inFlight = p;
     return p;
+  }
+
+  async function probe({ forceRefresh = false } = {}) {
+    if (inFlight) {
+      if (!forceRefresh) return inFlight;
+      if (!queuedForcePromise) {
+        const currentInFlight = inFlight;
+        queuedForcePromise = currentInFlight.catch(() => null).then(() => {
+          queuedForcePromise = null;
+          return inFlight || startFreshProbe();
+        });
+      }
+      return queuedForcePromise;
+    }
+    const t = now();
+    if (!forceRefresh && cachedSnapshot && Number.isFinite(cacheTtlMs) && cacheTtlMs > 0 && (t - cachedAtMs) < cacheTtlMs) {
+      return cachedSnapshot;
+    }
+    return startFreshProbe();
   }
 
   function getCached() {

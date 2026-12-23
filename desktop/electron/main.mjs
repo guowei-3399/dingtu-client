@@ -153,7 +153,7 @@ async function ensureLocksForLaunch() {
 async function createWindow() {
   const win = new BrowserWindow({
     show: false,
-    width: 1280, height: 860, minWidth: 960, minHeight: 640,
+    width: 1300, height: 860, minWidth: 960, minHeight: 640,
     backgroundColor: '#f5f6fb',
     icon: path.join(here, 'assets/branding/dingtu-round-transparent.png'),
     webPreferences: { preload: path.join(here, 'preload.cjs'), additionalArguments: [...preloadArguments], contextIsolation: true, sandbox: true, nodeIntegration: false, webSecurity: true },

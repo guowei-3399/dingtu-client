@@ -35,7 +35,7 @@ const readArgs = (kind, args) => {
  * factory must be the fixed-path control client; no renderer object is passed
  * into this module. The store is an OS-backed device-session store.
  */
-export function createDeviceAuthHost({ platform, appVersion = '0.3.1', deviceName = '定途桌面端', store, createClient, openExternal, onSessionInvalid, onSessionRefreshed, onAudit, onTelemetryEvent = null, onLatencySample = null, startLoopback = startPkceLoopback, now = Date.now, keyPair, callbackTimeoutMs, tunnelMinAccessTtlMs = 180_000 } = {}) {
+export function createDeviceAuthHost({ platform, appVersion = '0.3.2', deviceName = '定途桌面端', store, createClient, openExternal, onSessionInvalid, onSessionRefreshed, onAudit, onTelemetryEvent = null, onLatencySample = null, startLoopback = startPkceLoopback, now = Date.now, keyPair, callbackTimeoutMs, tunnelMinAccessTtlMs = 180_000 } = {}) {
   if (!platforms.has(platform) || typeof appVersion !== 'string' || !appVersion || typeof deviceName !== 'string' || !deviceName.trim() || !store || typeof store.load !== 'function' || typeof store.save !== 'function' || typeof store.clear !== 'function' || typeof store.available !== 'function' || typeof createClient !== 'function' || typeof openExternal !== 'function') throw fail('DEVICE_AUTH_CONFIGURATION_INVALID');
   if ((onSessionInvalid !== undefined && typeof onSessionInvalid !== 'function')
       || (onSessionRefreshed !== undefined && typeof onSessionRefreshed !== 'function')
@@ -671,11 +671,27 @@ export function createDeviceAuthHost({ platform, appVersion = '0.3.1', deviceNam
     return true;
   }
   function close() { closed = true; interruptLogin(); }
+  async function reportExitTaintSignal({ allocationId, providerFamily, signalType, httpStatus = null } = {}) {
+    if (closed) return { ok: false, skipped: true, reason: 'closed' };
+    try {
+      await ready;
+      if (closed || !record) return { ok: false, skipped: true, reason: 'signed_out' };
+      const res = await callAuthenticatedClient((api, devId) => {
+        if (typeof api?.reportExitTaintSignal !== 'function') {
+          return { ok: false, skipped: true, reason: 'unsupported' };
+        }
+        return api.reportExitTaintSignal({ deviceId: devId, allocationId, providerFamily, signalType, httpStatus });
+      });
+      return { ok: true, result: res };
+    } catch (error) {
+      return { ok: false, error: { code: error?.code || 'REQUEST_FAILED' } };
+    }
+  }
   return Object.freeze({
     ready, login, logout, cancelLogin, read,
     refresh: () => refreshSession({ notifyTunnel: true }),
     refreshIfExpiringWithin,
-    snapshot: status, productionConfig, sendTunnelHeartbeat, requestEmergencyExitFailover, getLastExitPoolDigest: () => lastObservedExitPoolDigest, close,
+    snapshot: status, productionConfig, sendTunnelHeartbeat, requestEmergencyExitFailover, reportExitTaintSignal, getLastExitPoolDigest: () => lastObservedExitPoolDigest, close,
     recentDiagnostics,
     syncTelemetry: payload => callAuthenticatedClient(api => api.syncTelemetry(payload)),
     listTickets: options => callAuthenticatedClient(api => api.listTickets(options)),

@@ -49,6 +49,7 @@ import {
   refreshKiroToken,
   resetCloudCodeEndpointHealth,
   sanitizeVerificationUrl,
+  ANTIGRAVITY_BASELINE_VERSION,
 } from './oauth-account-flow.mjs';
 
 test('oauth-account-flow exchanges, refreshes, and parses Cloud Code Antigravity quota with tier prioritization', async () => {
@@ -495,15 +496,22 @@ test('detectAuthorizedWebSession recognizes Manus, Meta Muse, and Gemini Web whi
 });
 
 test('Cockpit alignment: CLOUD_CODE_USER_AGENT, retrieveUserQuotaSummary 5h+Weekly+Argon+Carbon parsing, and exhaustion rounding', async () => {
+  const { resolveInstalledAntigravityVersion } = await import('./oauth-account-flow.mjs');
+  const expectedWinVer = resolveInstalledAntigravityVersion({ platform: 'win32' });
+  const expectedDarwinVer = resolveInstalledAntigravityVersion({ platform: 'darwin' });
+  const expectedHostVer = resolveInstalledAntigravityVersion({ platform: process.platform });
   assert.equal(
     buildCloudCodeUserAgent('win32', 'x64'),
-    'antigravity/2.36.0 (aidev_client; os_type=windows; arch=amd64; cl=1003475615)',
+    `antigravity/${expectedWinVer} (aidev_client; os_type=windows; arch=amd64; cl=1003475615)`,
   );
   assert.equal(
     buildCloudCodeUserAgent('darwin', 'arm64'),
-    'antigravity/2.36.0 (aidev_client; os_type=darwin; arch=arm64; cl=1003475615)',
+    `antigravity/${expectedDarwinVer} (aidev_client; os_type=darwin; arch=arm64; cl=1003475615)`,
   );
-  assert.match(CLOUD_CODE_USER_AGENT, /^antigravity\/2\.36\.0 \(aidev_client; os_type=(windows|darwin|linux); arch=(amd64|arm64); cl=1003475615\)$/);
+  assert.equal(
+    CLOUD_CODE_USER_AGENT,
+    buildCloudCodeUserAgent(process.platform, process.arch, expectedHostVer),
+  );
 
   // Summary failure vs valid empty summary (matches Cockpit quota_summary_tests.rs)
   assert.equal(parseQuotaSummaryResponse(null).stale, true);
@@ -1195,8 +1203,13 @@ test('fetchAntigravityQuota skips dead endpoint on loadCodeAssist network failur
 });
 
 test('fetchAntigravityQuota preserves HTTP 200 ineligibleTiers VALIDATION_REQUIRED even when models are non-empty, supports recursive URL extraction + goo.gle allowlist, and probeAntigravityValidationUrl is read-only', async () => {
-  // 1. UA alignment to antigravity/2.36.0
-  assert.match(buildLoadCodeAssistUserAgent('win32', 'x64'), /^antigravity\/2\.36\.0 windows\/amd64 /);
+  // 1. UA alignment to resolved Antigravity client version (>= 2.39.0 baseline)
+  const { resolveInstalledAntigravityVersion } = await import('./oauth-account-flow.mjs');
+  const expectedWinVer = resolveInstalledAntigravityVersion({ platform: 'win32' });
+  assert.equal(
+    buildLoadCodeAssistUserAgent('win32', 'x64'),
+    `antigravity/${expectedWinVer} windows/amd64 google-api-nodejs-client/10.3.0`,
+  );
 
   // 2. Allowlist covers goo.gle, *.goo.gle, accounts.youtube.com while rejecting http, creds, LAN IPs, phishing
   assert.equal(sanitizeVerificationUrl('https://goo.gle/antigravity-verify?id=1'), 'https://goo.gle/antigravity-verify?id=1');
@@ -2380,4 +2393,10 @@ test('createProxyKeepAliveAgent keeps persistent post-handshake error guards on 
     try { server.closeAllConnections?.(); } catch {}
     await new Promise(resolve => server.close(resolve));
   }
+});
+
+test('v0.3.2 Antigravity 2.39.0 baseline User-Agent builders', () => {
+  assert.equal(ANTIGRAVITY_BASELINE_VERSION, '2.39.0');
+  assert.match(buildCloudCodeUserAgent('win32', 'x64', '2.39.0'), /antigravity\/2\.39\.0/);
+  assert.match(buildLoadCodeAssistUserAgent('darwin', 'arm64', '2.39.0'), /antigravity\/2\.39\.0/);
 });

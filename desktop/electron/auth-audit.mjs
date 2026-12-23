@@ -9,6 +9,7 @@ export const AUTH_AUDIT_EVENTS = Object.freeze([
   'account_read_succeeded', 'account_read_failed',
   'tunnel_authorization_received', 'tunnel_authorization_reauthorized', 'tunnel_heartbeat_failed', 'proxy_start_requested', 'production_config_verified', 'proxy_start_failed',
   'proxy_renewal_started', 'proxy_renewal_succeeded', 'proxy_renewal_retry_scheduled', 'proxy_renewal_failed',
+  'proxy_supervisor_recycle', 'proxy_supervisor_recycle_succeeded', 'proxy_supervisor_recycle_failed',
   'proxy_fast_renewal_triggered', 'proxy_exit_probe_failed', 'proxy_isp_dpi_reset_detected',
   'proxy_process_exited', 'proxy_resume_renewal', 'proxy_lease_expired',
   'proxy_network_topology_changed', 'proxy_resume_auto_reconnect_started',
@@ -19,6 +20,7 @@ export const AUTH_AUDIT_EVENTS = Object.freeze([
   'antigravity_quota_probe', 'account_verification_detected',
   'account_verification_open', 'account_verification_complete',
   'oauth_browser_open', 'account_credentials_exported',
+  'msix_passthrough_unavailable', 'codex_token_refresh_failed', 'oauth_token_exchange_failed',
 ]);
 const events = new Set(AUTH_AUDIT_EVENTS);
 const ACCOUNT_VERIFY_AUDIT_EVENTS = new Set([
@@ -49,7 +51,7 @@ const codes = new Set([
   'UPSTREAM_SLOT_DEAD', 'EXIT_PROBE_FAILED', 'ISP_TLS_HANDSHAKE_RESET',
   'DATA_PLANE_UPSTREAM_REFUSED', 'DATA_PLANE_UPSTREAM_EOF', 'DATA_PLANE_UPSTREAM_RESET',
   'DATA_PLANE_UPSTREAM_TIMEOUT', 'DATA_PLANE_UPSTREAM_TLS_ERROR',
-  'THIRD_PARTY_TUN_CONFLICT', 'LOCAL_PROXY_NOT_READY',
+  'THIRD_PARTY_TUN_CONFLICT', 'LOCAL_PROXY_NOT_READY', 'MSIX_PROXY_PASSTHROUGH_UNAVAILABLE',
   'DESKTOP_OPERATION_FAILED', 'AGENT_STOP_FAILED', 'AGENT_STOP_UNAVAILABLE',
   'JS_TYPE_ERROR', 'JS_RANGE_ERROR', 'JS_REFERENCE_ERROR', 'JS_SYNTAX_ERROR',
   'IPC_UNCAUGHT', 'IPC_MESSAGE_INVALID', 'AGENT_ADAPTER_UNKNOWN',
@@ -100,6 +102,18 @@ function sanitizeAuditHostname(raw) {
 
 function isValidProbeStatus(value) {
   return Number.isSafeInteger(value) && (value === 0 || (value >= 100 && value <= 599));
+}
+
+function sanitizeAuditExcerpt(raw) {
+  if (typeof raw !== 'string') return null;
+  let cleaned = raw.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return null;
+  cleaned = cleaned
+    .replace(/[A-Za-z]:\\Users\\[^\\/\s"']+/gi, '<USER_DIR>')
+    .replace(/\/(?:Users|home)\/[^/\s"']+/g, '<USER_DIR>')
+    .replace(/Bearer\s+[A-Za-z0-9._~+/-]{8,}=*/gi, 'Bearer <REDACTED>')
+    .replace(/\b[A-Fa-f0-9]{48,}\b/g, '<HEX_REDACTED>');
+  return cleaned.slice(0, 512);
 }
 
 export function sanitizeAuthAudit(event, details = {}) {

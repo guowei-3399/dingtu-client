@@ -250,9 +250,8 @@ function projectClientRelease(raw) {
   let latest = null;
   if (raw.latest !== null && raw.latest !== undefined) {
     if (!object(raw.latest)) projectionError();
-    const allowedLatest = ['href', 'filename', 'version', 'channel', 'arch', 'commit', 'buttonLabel', 'bytes', 'sizeLabel', 'sha256', 'publishedAt'];
     for (const key of Object.keys(raw.latest)) {
-      if (/secret|token|password|api.?key|cookie|credential/i.test(key) || !allowedLatest.includes(key)) {
+      if (/secret|token|password|api.?key|cookie|credential/i.test(key)) {
         projectionError();
       }
     }

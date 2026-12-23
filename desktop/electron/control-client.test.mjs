@@ -697,14 +697,14 @@ test('v1.51 §41.5 createTunnelAuthorization and heartbeat validate and transmit
   // 2. Heartbeat omits environmentMode when unspecified, includes when valid, rejects invalid values
   await client.heartbeat({
     deviceId: 'dev_01',
-    clientVersion: '0.3.1',
+    clientVersion: '0.3.2',
     configRevision: 'cfg-rev-1',
     localProxyState: 'running',
   });
   for (const mode of ['safe_tunnel', 'own_network']) {
     await client.heartbeat({
       deviceId: 'dev_01',
-      clientVersion: '0.3.1',
+      clientVersion: '0.3.2',
       configRevision: 'cfg-rev-1',
       localProxyState: 'running',
       environmentMode: mode,
@@ -713,7 +713,7 @@ test('v1.51 §41.5 createTunnelAuthorization and heartbeat validate and transmit
   for (const badMode of ['strong_tun', 'tun', 'cf_worker', 'direct', 123]) {
     await assert.rejects(client.heartbeat({
       deviceId: 'dev_01',
-      clientVersion: '0.3.1',
+      clientVersion: '0.3.2',
       configRevision: null,
       localProxyState: 'running',
       environmentMode: badMode,
@@ -945,7 +945,7 @@ test('v1.60 §48 extracts X-Noya-Exit-Pool-Digest from 204 heartbeat/responses a
   );
 });
 
-test('v0.3.1 normalizeAvoidEntryHosts validates, deduplicates, lowercases, and enforces max 4 entries', () => {
+test('v0.3.2 normalizeAvoidEntryHosts validates, deduplicates, lowercases, and enforces max 4 entries', () => {
   assert.deepEqual(normalizeAvoidEntryHosts(undefined), undefined);
   assert.deepEqual(normalizeAvoidEntryHosts(['Edge-A.Example.COM', 'edge-a.example.com', '198.51.100.10', '[2001:db8::1]']), [
     'edge-a.example.com',
@@ -954,4 +954,36 @@ test('v0.3.1 normalizeAvoidEntryHosts validates, deduplicates, lowercases, and e
   ]);
   assert.throws(() => normalizeAvoidEntryHosts(['a.example', 'b.example', 'c.example', 'd.example', 'e.example']), { code: 'VALIDATION_ERROR' });
   assert.throws(() => normalizeAvoidEntryHosts(['bad host!']), { code: 'VALIDATION_ERROR' });
+});
+
+test('v0.3.2 reportExitTaintSignal validates allowlists and posts to tunnel/taint-signals', async () => {
+  const calls = [];
+  const client = createControlClient({
+    baseUrl: 'https://dingtu.noyapi.cn',
+    tokenProvider: async () => token,
+    fetch: async (url, init) => {
+      calls.push({ url: String(url), method: init?.method, body: JSON.parse(String(init?.body || '{}')) });
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+    },
+  });
+  const allocId = '11111111-1111-4111-8111-111111111111';
+  const res = await client.reportExitTaintSignal({
+    deviceId: 'dev_01',
+    allocationId: allocId,
+    providerFamily: 'Anthropic',
+    signalType: 'rate_limit_burst',
+    httpStatus: 429,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].url, /\/api\/v1\/client\/tunnel\/taint-signals$/);
+  assert.deepEqual(calls[0].body, {
+    deviceId: 'dev_01',
+    allocationId: allocId,
+    providerFamily: 'anthropic',
+    signalType: 'rate_limit_burst',
+    httpStatus: 429,
+  });
+  await assert.rejects(() => client.reportExitTaintSignal({ deviceId: 'dev_01', allocationId: allocId, providerFamily: 'evil', signalType: 'rate_limit_burst' }), { code: 'VALIDATION_ERROR' });
+  await assert.rejects(() => client.reportExitTaintSignal({ deviceId: 'dev_01', allocationId: 'not-uuid', providerFamily: 'openai', signalType: 'auth_challenge' }), { code: 'VALIDATION_ERROR' });
 });

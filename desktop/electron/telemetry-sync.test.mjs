@@ -7,13 +7,13 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { createLocalUsageScanner } from './local-usage-scanner.mjs';
-import {
-  createTelemetrySyncer,
+import { createTelemetrySyncer,
   computeEventFingerprint,
   classifyProcessErrorCode,
   measureTcpConnectMs,
   measureProxyHttpLatency,
   TELEMETRY_STAGES,
+  extractSanitizedMainFrameCode,
 } from './telemetry-sync.mjs';
 import { createControlClient } from './control-client.mjs';
 import { createDeviceAuthHost } from './device-auth.mjs';
@@ -692,4 +692,17 @@ test('telemetry-sync classifies LOCAL_PROXY_NOT_READY as warn and survives abrup
   assert.equal(probeRes.ok, false);
   await new Promise(resolve => setTimeout(resolve, 40));
   await new Promise(resolve => proxyServer.close(resolve));
+});
+
+test('v0.3.2 extractSanitizedMainFrameCode extracts only built-in electron basename and line number', () => {
+  const err = new Error('sensitive secret path C:\\Users\\Alice\\secret.txt');
+  err.stack = [
+    'TypeError: sensitive secret',
+    '    at foo (C:\\Users\\Alice\\app\\node_modules\\pkg\\index.js:12:3)',
+    '    at bar (file:///C:/Users/Alice/app/electron/production-proxy.mjs:142:9)',
+  ].join('\n');
+  assert.equal(extractSanitizedMainFrameCode(err), 'production-proxy.mjs.l142');
+  const nodeOnlyErr = new Error('no electron frame');
+  nodeOnlyErr.stack = 'Error: x\n    at baz (node:internal/process/task_queues:95:5)';
+  assert.equal(extractSanitizedMainFrameCode(nodeOnlyErr), null);
 });

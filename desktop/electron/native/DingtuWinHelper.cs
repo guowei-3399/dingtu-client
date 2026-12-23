@@ -16,8 +16,8 @@ using System.Web.Script.Serialization;
 [assembly: AssemblyDescription("Dingtu Desktop Native Windows Helper")]
 [assembly: AssemblyCompany("Dingtu / Noya")]
 [assembly: AssemblyProduct("定途 (Dingtu)")]
-[assembly: AssemblyVersion("0.3.1.0")]
-[assembly: AssemblyFileVersion("0.3.1.0")]
+[assembly: AssemblyVersion("0.3.2.0")]
+[assembly: AssemblyFileVersion("0.3.2.0")]
 
 internal static class DingtuWinHelperProgram
 {

@@ -16,7 +16,7 @@ test('profile creation separates a user alias from the operator app and stores n
   assert.deepEqual(profile, {
     version: 1, id: 'cc1', alias: 'cc1', appId: 'claude-code', appName: 'Claude Code', platform: 'linux',
     templateRevision: 3, adapter: 'env-launch', account: { provider: 'anthropic-claude', mode: 'config-dir', rotation: 'request-boundary', restart: 'new-session' },
-    credentialSlotIds: ['slot-1', 'slot-2'], status: 'ready', createdAt: '2024-10-27T03:33:20.000Z', updatedAt: '2024-10-27T03:33:20.000Z',
+    credentialSlotIds: ['slot-1', 'slot-2'], boundAccountId: null, status: 'ready', createdAt: '2024-10-27T03:33:20.000Z', updatedAt: '2024-10-27T03:33:20.000Z',
   });
   assert.doesNotMatch(JSON.stringify(profile), /token|password|secret|command|argv|credentialRef/i);
 });
@@ -69,4 +69,42 @@ test('profile store ensure idempotently reuses same-app aliases while blocking c
   );
   assert.equal(store.get('ag-main').appId, 'antigravity');
   assert.deepEqual(store.get('ag-main').credentialSlotIds, ['slot-2']);
+});
+
+test('profile store enforces 1:1 per-app boundAccountId uniqueness while allowing blank sandboxes and cross-app reuse', () => {
+  assert.throws(
+    () => buildAgentProfile({ alias: 'cx1', app: app({ appId: 'codex-desktop', name: 'Codex' }), credentialSlotIds: ['slot-1'], boundAccountId: 'BAD ACCOUNT!' }),
+    { code: 'PROFILE_BOUND_ACCOUNT_INVALID' },
+  );
+
+  const codexApp = app({ appId: 'codex-desktop', name: 'Codex' });
+  const claudeApp = app({ appId: 'claude-code', name: 'Claude Code' });
+  const store = createAgentProfileStore();
+
+  const boundA = store.create(buildAgentProfile({ alias: 'cx-a', app: codexApp, credentialSlotIds: ['slot-1'], boundAccountId: 'acct-a' }));
+  assert.equal(boundA.boundAccountId, 'acct-a');
+
+  // Same app + same boundAccountId on different alias MUST fail
+  assert.throws(
+    () => store.create(buildAgentProfile({ alias: 'cx-a-dup', app: codexApp, credentialSlotIds: ['slot-1'], boundAccountId: 'acct-a' })),
+    { code: 'PROFILE_ACCOUNT_ALREADY_BOUND' },
+  );
+  assert.throws(
+    () => store.ensure(buildAgentProfile({ alias: 'cx-a-dup', app: codexApp, credentialSlotIds: ['slot-1'], boundAccountId: 'acct-a' })),
+    { code: 'PROFILE_ACCOUNT_ALREADY_BOUND' },
+  );
+
+  // Different app + same boundAccountId IS allowed
+  const ccA = store.create(buildAgentProfile({ alias: 'cc-a', app: claudeApp, credentialSlotIds: ['slot-1'], boundAccountId: 'acct-a' }));
+  assert.equal(ccA.boundAccountId, 'acct-a');
+
+  // Multiple blank sandboxes (boundAccountId: null) on the same app ARE allowed
+  const blank1 = store.create(buildAgentProfile({ alias: 'cx-blank-1', app: codexApp, credentialSlotIds: ['slot-1'] }));
+  const blank2 = store.create(buildAgentProfile({ alias: 'cx-blank-2', app: codexApp, credentialSlotIds: ['slot-1'], boundAccountId: null }));
+  assert.equal(blank1.boundAccountId, null);
+  assert.equal(blank2.boundAccountId, null);
+
+  // ensure with preserveBoundAccount: true preserves existing exclusive binding
+  const preserved = store.ensure(buildAgentProfile({ alias: 'cx-a', app: codexApp, credentialSlotIds: ['slot-1'] }), { preserveBoundAccount: true });
+  assert.equal(preserved.boundAccountId, 'acct-a');
 });

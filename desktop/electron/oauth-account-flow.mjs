@@ -92,20 +92,189 @@ function orderCloudCodeEndpoints(endpoints, nowMs = Date.now()) {
   }
   return [...healthy, ...demoted];
 }
-export function buildCloudCodeUserAgent(platform = process.platform, arch = process.arch) {
-  const osType = platform === 'darwin' ? 'darwin' : platform === 'linux' ? 'linux' : 'windows';
-  const archType = arch === 'arm64' || arch === 'aarch64' ? 'arm64' : 'amd64';
-  return `antigravity/2.36.0 (aidev_client; os_type=${osType}; arch=${archType}; cl=1003475615)`;
+export const ANTIGRAVITY_BASELINE_VERSION = '2.39.0';
+const ANTIGRAVITY_VERSION_RE = /^([0-9]{1,2})\.([0-9]{1,4})\.([0-9]{1,4})(?:[-+][A-Za-z0-9._-]{1,24})?$/;
+let cachedAntigravityVersion = null;
+let cachedAntigravityVersionKey = null;
+
+function normalizeAntigravityVersion(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  const match = ANTIGRAVITY_VERSION_RE.exec(trimmed);
+  if (!match) return null;
+  const major = Number(match[1]);
+  // Reject Chromium/Electron host version markers such as 44.9.1.
+  if (!Number.isInteger(major) || major < 1 || major >= 20) return null;
+  return trimmed;
 }
-export function buildLoadCodeAssistUserAgent(platform = process.platform, arch = process.arch) {
+
+function readSmallRangeSync(filePath, start, length, fsApi = fsSync) {
+  if (typeof fsApi.openSync === 'function' && typeof fsApi.readSync === 'function' && typeof fsApi.closeSync === 'function') {
+    const fd = fsApi.openSync(filePath, 'r');
+    try {
+      const buf = Buffer.allocUnsafe(length);
+      let readTotal = 0;
+      while (readTotal < length) {
+        const n = fsApi.readSync(fd, buf, readTotal, length - readTotal, start + readTotal);
+        if (n <= 0) break;
+        readTotal += n;
+      }
+      return readTotal > 0 ? buf.subarray(0, readTotal) : null;
+    } finally {
+      try { fsApi.closeSync(fd); } catch {}
+    }
+  }
+  if (typeof fsApi.readFileSync === 'function') {
+    const full = fsApi.readFileSync(filePath);
+    const buf = Buffer.isBuffer(full) ? full : Buffer.from(full);
+    return buf.subarray(start, start + length);
+  }
+  return null;
+}
+
+export function readAntigravityVersionFromAsar(asarPath, fsApi = fsSync) {
+  if (typeof asarPath !== 'string' || !asarPath.trim()) return null;
+  try {
+    if (typeof fsApi.existsSync === 'function' && !fsApi.existsSync(asarPath)) return null;
+    const prefix = readSmallRangeSync(asarPath, 0, 16, fsApi);
+    if (!prefix || prefix.length < 16) return null;
+    const headerPickleSize = prefix.readUInt32LE(4);
+    const jsonLen = prefix.readUInt32LE(12);
+    if (!Number.isSafeInteger(headerPickleSize) || headerPickleSize < 8 || headerPickleSize > 16 * 1024 * 1024) return null;
+    if (!Number.isSafeInteger(jsonLen) || jsonLen < 2 || jsonLen > headerPickleSize) return null;
+    const headerJsonBuf = readSmallRangeSync(asarPath, 16, jsonLen, fsApi);
+    if (!headerJsonBuf || headerJsonBuf.length < jsonLen) return null;
+    const header = JSON.parse(headerJsonBuf.toString('utf8'));
+    const pkgMeta = header?.files?.['package.json'];
+    if (!pkgMeta || typeof pkgMeta !== 'object') return null;
+    const relOffset = Number(pkgMeta.offset);
+    const size = Number(pkgMeta.size);
+    if (!Number.isSafeInteger(relOffset) || relOffset < 0 || !Number.isSafeInteger(size) || size < 2 || size > 512 * 1024) {
+      return null;
+    }
+    const dataStart = 8 + headerPickleSize + relOffset;
+    const pkgBuf = readSmallRangeSync(asarPath, dataStart, size, fsApi);
+    if (!pkgBuf || pkgBuf.length < size) return null;
+    const pkg = JSON.parse(pkgBuf.toString('utf8'));
+    const pkgIdentity = `${String(pkg?.name || '')} ${String(pkg?.productName || '')}`;
+    if (!/antigravity/i.test(pkgIdentity)) return null;
+    return normalizeAntigravityVersion(pkg?.version);
+  } catch {
+    return null;
+  }
+}
+
+export function resetInstalledAntigravityVersionCache() {
+  cachedAntigravityVersion = null;
+  cachedAntigravityVersionKey = null;
+}
+
+function listAntigravityCandidateDirs({ platform = process.platform, env = process.env, installDir = null, executablePath = null } = {}) {
+  const dirs = [];
+  const pushDir = dir => {
+    if (typeof dir === 'string' && dir.trim()) {
+      const clean = dir.trim();
+      if (!dirs.includes(clean)) dirs.push(clean);
+    }
+  };
+  if (typeof installDir === 'string' && installDir.trim()) pushDir(installDir);
+  if (typeof executablePath === 'string' && executablePath.trim()) {
+    const cleanExe = executablePath.trim();
+    const pathImpl = platform === 'win32' ? path.win32 : path;
+    pushDir(pathImpl.dirname(cleanExe));
+    if (platform === 'darwin') {
+      pushDir(pathImpl.resolve(pathImpl.dirname(cleanExe), '..'));
+    }
+  }
+  if (platform === 'win32') {
+    const localAppData = typeof env?.LOCALAPPDATA === 'string' && env.LOCALAPPDATA.trim() ? env.LOCALAPPDATA.trim() : null;
+    const programFiles = typeof env?.ProgramFiles === 'string' && env.ProgramFiles.trim()
+      ? env.ProgramFiles.trim()
+      : (typeof env?.PROGRAMFILES === 'string' && env.PROGRAMFILES.trim() ? env.PROGRAMFILES.trim() : null);
+    if (localAppData) {
+      pushDir(path.win32.join(localAppData, 'Programs', 'antigravity'));
+      pushDir(path.win32.join(localAppData, 'Programs', 'Antigravity'));
+      pushDir(path.win32.join(localAppData, 'Programs', 'Antigravity IDE'));
+    }
+    if (programFiles) {
+      pushDir(path.win32.join(programFiles, 'Antigravity'));
+    }
+  } else if (platform === 'darwin') {
+    pushDir('/Applications/Antigravity.app/Contents');
+    const home = typeof env?.HOME === 'string' && env.HOME.trim() ? env.HOME.trim() : null;
+    if (home) pushDir(path.join(home, 'Applications', 'Antigravity.app', 'Contents'));
+  } else {
+    pushDir('/usr/share/antigravity');
+    pushDir('/opt/Antigravity');
+    pushDir('/opt/antigravity');
+  }
+  return dirs;
+}
+
+export function resolveInstalledAntigravityVersion({
+  platform = process.platform,
+  env = process.env,
+  installDir = null,
+  executablePath = null,
+  fsApi = fsSync,
+  bypassCache = false,
+} = {}) {
+  const explicitKey = `${platform}|${installDir || ''}|${executablePath || ''}|${env?.LOCALAPPDATA || ''}|${env?.HOME || ''}`;
+  if (!bypassCache && cachedAntigravityVersion && cachedAntigravityVersionKey === explicitKey) {
+    return cachedAntigravityVersion;
+  }
+  const pathImpl = platform === 'win32' ? path.win32 : path;
+  const dirs = listAntigravityCandidateDirs({ platform, env, installDir, executablePath });
+  let detected = null;
+  for (const dir of dirs) {
+    const resourcesDir = platform === 'darwin' && !/[\\/]Resources$/i.test(dir)
+      ? pathImpl.join(dir, 'Resources')
+      : pathImpl.join(dir, 'resources');
+    const unpackedPkg = pathImpl.join(resourcesDir, 'app', 'package.json');
+    try {
+      if (typeof fsApi.existsSync !== 'function' || fsApi.existsSync(unpackedPkg)) {
+        const raw = fsApi.readFileSync(unpackedPkg, 'utf8');
+        const pkg = JSON.parse(raw);
+        if (/antigravity/i.test(`${String(pkg?.name || '')} ${String(pkg?.productName || '')}`)) {
+          const ver = normalizeAntigravityVersion(pkg?.version);
+          if (ver) {
+            detected = ver;
+            break;
+          }
+        }
+      }
+    } catch {}
+    const asarVer = readAntigravityVersionFromAsar(pathImpl.join(resourcesDir, 'app.asar'), fsApi);
+    if (asarVer) {
+      detected = asarVer;
+      break;
+    }
+  }
+  const resolved = detected || ANTIGRAVITY_BASELINE_VERSION;
+  if (!bypassCache) {
+    cachedAntigravityVersion = resolved;
+    cachedAntigravityVersionKey = explicitKey;
+  }
+  return resolved;
+}
+
+export function buildCloudCodeUserAgent(platform = process.platform, arch = process.arch, version = null) {
   const osType = platform === 'darwin' ? 'darwin' : platform === 'linux' ? 'linux' : 'windows';
   const archType = arch === 'arm64' || arch === 'aarch64' ? 'arm64' : 'amd64';
-  return `antigravity/2.36.0 ${osType}/${archType} google-api-nodejs-client/10.3.0`;
+  const ver = normalizeAntigravityVersion(version) || resolveInstalledAntigravityVersion({ platform });
+  return `antigravity/${ver} (aidev_client; os_type=${osType}; arch=${archType}; cl=1003475615)`;
+}
+export function buildLoadCodeAssistUserAgent(platform = process.platform, arch = process.arch, version = null) {
+  const osType = platform === 'darwin' ? 'darwin' : platform === 'linux' ? 'linux' : 'windows';
+  const archType = arch === 'arm64' || arch === 'aarch64' ? 'arm64' : 'amd64';
+  const ver = normalizeAntigravityVersion(version) || resolveInstalledAntigravityVersion({ platform });
+  return `antigravity/${ver} ${osType}/${archType} google-api-nodejs-client/10.3.0`;
 }
 export const CLOUD_CODE_USER_AGENT = buildCloudCodeUserAgent();
 export const LOAD_CODE_ASSIST_USER_AGENT = buildLoadCodeAssistUserAgent();
 export const LOAD_CODE_ASSIST_X_GOOG_API_CLIENT = 'gl-node/22.21.1';
 export const ANTIGRAVITY_USER_AGENT = CLOUD_CODE_USER_AGENT;
+
 export function buildGeminiCliUserAgent(platform = process.platform, arch = process.arch) {
   return `GeminiCLI/0.1.22 (${platform}; ${arch})`;
 }

@@ -411,6 +411,9 @@ test('v1.67 §55.2 surgical credential-user-scope unlink preserves jetski fallba
     writeFileSync(claudeCfgPath, JSON.stringify({
       userID: 'old-machine-id',
       mcpServers: { demo: { command: 'npx' } },
+      cachedGrowthBookFeatures: { crossAccountFlag: true },
+      cachedStatsigGates: { crossAccountGate: true },
+      numStartups: 42,
       projects: { '/work': { trusted: true } },
     }), 'utf8');
     const synced = syncClaudeCodeDeviceIdentity({ ...generateDeviceIdentity(), machineId: 'a'.repeat(64) }, { homeDir });
@@ -418,7 +421,15 @@ test('v1.67 §55.2 surgical credential-user-scope unlink preserves jetski fallba
     const afterClaudeCfg = JSON.parse(readFileSync(claudeCfgPath, 'utf8'));
     assert.equal(afterClaudeCfg.userID, 'a'.repeat(64));
     assert.deepEqual(afterClaudeCfg.mcpServers, { demo: { command: 'npx' } });
+    assert.equal(afterClaudeCfg.cachedGrowthBookFeatures, undefined);
+    assert.equal(afterClaudeCfg.cachedStatsigGates, undefined);
+    assert.equal(afterClaudeCfg.numStartups, 1);
     assert.deepEqual(afterClaudeCfg.projects, { '/work': { trusted: true } });
+    assert.equal(typeof afterClaudeCfg.firstStartTime, 'string');
+
+    syncClaudeCodeDeviceIdentity(synced, { homeDir, preserveProjects: false });
+    const afterStripProjects = JSON.parse(readFileSync(claudeCfgPath, 'utf8'));
+    assert.equal(afterStripProjects.projects, undefined);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

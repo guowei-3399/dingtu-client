@@ -33,6 +33,7 @@ export const CLIENT_PATHS = Object.freeze({
   tunnelAuthorization: '/api/v1/client/tunnel/authorizations',
   tunnelHeartbeat: '/api/v1/client/tunnel/heartbeat',
   tunnelFailover: '/api/v1/client/tunnel/failover',
+  tunnelTaintSignals: '/api/v1/client/tunnel/taint-signals',
   tunnelStatus: '/api/v1/client/tunnel/status',
   telemetrySync: '/api/v1/client/telemetry/sync',
   tickets: '/api/v1/client/tickets',
@@ -461,6 +462,34 @@ export function createControlClient({ baseUrl, fetch: fetchImpl = directFetch, t
     },
     async getRelays() { return request(CLIENT_PATHS.relays); },
     async listDevices() { return request(CLIENT_PATHS.devices); },
+    async reportExitTaintSignal({ deviceId, allocationId, providerFamily, signalType, httpStatus } = {}) {
+      id(deviceId, '设备编号');
+      if (typeof allocationId !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(allocationId.trim())) {
+        fail('VALIDATION_ERROR', '出口分配标识无效。');
+      }
+      const normFamily = typeof providerFamily === 'string' ? providerFamily.trim().toLowerCase() : '';
+      if (!['openai', 'anthropic', 'google'].includes(normFamily)) {
+        fail('VALIDATION_ERROR', 'AI 平台族分类无效。');
+      }
+      const normSignal = typeof signalType === 'string' ? signalType.trim().toLowerCase() : '';
+      if (!['auth_challenge', 'account_restricted', 'rate_limit_burst'].includes(normSignal)) {
+        fail('VALIDATION_ERROR', '出口污点信号类型无效。');
+      }
+      const statusVal = httpStatus === undefined || httpStatus === null ? null : Number(httpStatus);
+      if (statusVal !== null && (!Number.isInteger(statusVal) || statusVal < 100 || statusVal > 599)) {
+        fail('VALIDATION_ERROR', 'HTTP 状态码无效。');
+      }
+      return request(CLIENT_PATHS.tunnelTaintSignals, {
+        method: 'POST',
+        body: {
+          deviceId: deviceId.trim(),
+          allocationId: allocationId.trim().toLowerCase(),
+          providerFamily: normFamily,
+          signalType: normSignal,
+          ...(statusVal !== null ? { httpStatus: statusVal } : {}),
+        },
+      });
+    },
     async createTunnelAuthorization(options) {
       let body = {};
       if (options !== undefined) {

@@ -366,3 +366,80 @@ test('DESK-NET-P2-4: detector sets routeProbeFailed: true when OS route probe fa
   assert.equal(okSnap.routeProbeFailed, false);
   assert.equal(okSnap.physicalInterface, '以太网');
 });
+
+test('probe serializes forceRefresh follow-up without parallel OS cmds and bounds reg failure carry-over to max 2 failures', async () => {
+  let execCalls = 0;
+  let routeCalls = 0;
+  let regCalls = 0;
+  let regShouldFail = false;
+  let activeNicIp = '192.168.1.4';
+  let releaseFirst = null;
+
+  const detector = createHostNetworkTopologyDetector({
+    platform: 'win32',
+    cacheTtlMs: 4_000,
+    env: {},
+    networkInterfaces: () => ({
+      '以太网': [{ family: 'IPv4', address: activeNicIp, internal: false }],
+    }),
+    execFileAsync: async cmd => {
+      execCalls += 1;
+      if (/route\.exe$/i.test(cmd)) {
+        const snapshotIp = activeNicIp;
+        routeCalls += 1;
+        if (routeCalls === 1) {
+          await new Promise(resolve => { releaseFirst = resolve; });
+        }
+        return {
+          stdout: `Active Routes:\n  0.0.0.0 0.0.0.0 192.168.1.1 ${snapshotIp} 25\n`,
+        };
+      }
+      regCalls += 1;
+      if (regShouldFail) {
+        throw new Error('reg timeout');
+      }
+      return {
+        stdout: 'ProxyEnable    REG_DWORD    0x1\nProxyServer    REG_SZ    127.0.0.1:7897\n',
+      };
+    },
+  });
+
+  // 1. P1 inFlight while P2 & P3 pass forceRefresh: true -> NO concurrent 2nd OS call, then ONE serial follow-up returns fresh IP
+  const p1 = detector.probe();
+  const p2 = detector.probe({ forceRefresh: true });
+  const p3 = detector.probe({ forceRefresh: true });
+  await new Promise(r => setImmediate(r));
+  assert.equal(routeCalls, 1, 'concurrent forceRefresh must NOT overlap first OS route cmd');
+  assert.equal(regCalls, 1);
+
+  activeNicIp = '172.20.10.2'; // network switched right before p1 resolves
+  releaseFirst?.();
+  const [s1, s2, s3] = await Promise.all([p1, p2, p3]);
+  assert.equal(s1.physicalIpv4, '192.168.1.4');
+  assert.equal(s2, s3, 'queued forceRefresh callers coalesce on single follow-up probe');
+  assert.equal(s2.physicalIpv4, '172.20.10.2', 'forceRefresh follow-up must return fresh switched IP');
+  assert.equal(routeCalls, 2);
+
+  // 2. Two consecutive reg.exe failures carry over lastValidSystemProxy; 3rd failure clears carry-over to false
+  regShouldFail = true;
+  const f1 = await detector.probe({ forceRefresh: true });
+  assert.equal(f1.proxyProbeFailed, true);
+  assert.equal(f1.systemProxy.detected, true);
+  assert.equal(f1.systemProxy.endpoint, '127.0.0.1:7897');
+
+  const f2 = await detector.probe({ forceRefresh: true });
+  assert.equal(f2.proxyProbeFailed, true);
+  assert.equal(f2.systemProxy.detected, true);
+  assert.equal(f2.systemProxy.endpoint, '127.0.0.1:7897');
+
+  const f3 = await detector.probe({ forceRefresh: true });
+  assert.equal(f3.proxyProbeFailed, true);
+  assert.equal(f3.systemProxy.detected, false, 'after >2 consecutive failures carry-over must expire');
+  assert.equal(f3.systemProxy.endpoint, null);
+
+  // Recovery resets consecutive failure count
+  regShouldFail = false;
+  const okAfter = await detector.probe({ forceRefresh: true });
+  assert.equal(okAfter.proxyProbeFailed, false);
+  assert.equal(okAfter.systemProxy.detected, true);
+});

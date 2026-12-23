@@ -525,7 +525,7 @@ test('projectTicketList accepts null, omitted, and valid nextCursor while reject
 test('projectMarketingHub / projectClientRead("marketingHub") rejects secret keys, sanitizes URLs, and ignores forward-compatible fields', () => {
   const projected = projectClientRead('marketingHub', {
     data_source: 'real',
-    latestVersions: { windows: '0.3.1' },
+    latestVersions: { windows: '0.3.2' },
     referralCode: 'DINGTU9X',
     pendingRewardDays: 7,
     futureServerBadge: 'ignored-forward-compat',
@@ -618,7 +618,7 @@ test('projectMarketingHub / projectClientRead("marketingHub") rejects secret key
   }
 });
 
-test('v0.3.1 projectProxyStatus projects safe fields including ispDpiResetDetected and drops unknown keys', () => {
+test('v0.3.2 projectProxyStatus projects safe fields including ispDpiResetDetected and drops unknown keys', () => {
   const projected = projectProxyStatus({
     state: 'running',
     host: '127.0.0.1',

@@ -37,14 +37,14 @@ test('v1.66 §54.1 static gate: zero Defender redlines in all runtime electron/*
   assert.deepEqual(violations, [], `Defender redlines detected in runtime modules: ${violations.join(', ')}`);
 });
 
-test('v1.66 §54.2 open-source helper C# has zero forbidden/commercial primitives and matches 0.3.1.0 metadata', () => {
+test('v1.66 §54.2 open-source helper C# has zero forbidden/commercial primitives and matches 0.3.2.0 metadata', () => {
   const csPath = path.join(electronDir, 'native', 'DingtuWinHelper.cs');
   assert.equal(existsSync(csPath), true, 'DingtuWinHelper.cs must exist');
   const csSrc = readFileSync(csPath, 'utf8');
   assert.match(csSrc, /\[assembly: AssemblyTitle\("Dingtu Windows Helper"\)\]/);
   assert.match(csSrc, /\[assembly: AssemblyProduct\("定途 \(Dingtu\)"\)\]/);
-  assert.match(csSrc, /\[assembly: AssemblyVersion\("0\.3\.1\.0"\)\]/);
-  assert.match(csSrc, /\[assembly: AssemblyFileVersion\("0\.3\.1\.0"\)\]/);
+  assert.match(csSrc, /\[assembly: AssemblyVersion\("0\.3\.2\.0"\)\]/);
+  assert.match(csSrc, /\[assembly: AssemblyFileVersion\("0\.3\.2\.0"\)\]/);
   assert.doesNotMatch(csSrc, /\bCREATE_SUSPENDED\b|\bResumeThread\b|0x1F0FFF|\bDefineDynamicAssembly\b/);
   assert.doesNotMatch(csSrc, /strong_tun|dingtu-tun0|RunTunCleanup|RunRelaunchElevated|CreateJobObjectW|\brunas\b/i);
 });
@@ -102,7 +102,7 @@ test('Windows packaging enforces Chrome-style oneClick per-user setup.exe plus a
   const portableTarget = targets.find(t => (typeof t === 'string' ? t : t?.target) === 'portable');
   const nsis = pkg?.build?.nsis || {};
   const portable = pkg?.build?.portable || {};
-  assert.equal(pkg.version, '0.3.1');
+  assert.equal(pkg.version, '0.3.2');
   assert.match(pkg?.scripts?.['pack:win:setup'] || '', /--win nsis portable --x64/);
   assert.ok(nsisTarget, 'build.win.target must include nsis');
   assert.ok(portableTarget, 'build.win.target must include portable');
