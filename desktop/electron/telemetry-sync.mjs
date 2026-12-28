@@ -41,6 +41,8 @@ const WARN_ERROR_CODES = new Set([
   'AUTHORIZATION_CANCELLED', 'PROXY_START_CANCELLED',
   'PROXY_START_PENDING', 'LOCAL_PROXY_NOT_READY', 'PERSONAL_SINGLE_OPEN_LIMIT',
   'LOCAL_INSTANCE_LIMIT_REACHED', 'PERSONAL_MULTI_LOGIN_FORBIDDEN',
+  'SYSTEM_PROXY_CONFLICT_DETECTED', 'AGENT_STOP_ELEVATION_REQUIRED',
+  'CLAUDE_EXIT_STICKY_BROKEN', 'CLAUDE_EXIT_ANTHROPIC_COOLDOWN', 'CLAUDE_EXIT_MANUAL_REBIND',
 ]);
 const NON_RETRYABLE_CODES = new Set([
   'ACCOUNT_DISABLED', 'SUBSCRIPTION_DISABLED', 'INSUFFICIENT_SCOPE',
@@ -48,7 +50,8 @@ const NON_RETRYABLE_CODES = new Set([
   'SESSION_INVALID', 'REFRESH_REPLAY', 'REFRESH_INVALID', 'AUTH_REQUIRED',
   'PROXY_CONFIG_INVALID', 'PROXY_BINARY_UNAVAILABLE', 'SECURE_STORE_UNAVAILABLE',
   'TELEMETRY_PRIVACY_VIOLATION', 'VALIDATION_ERROR', 'TOKEN_INVALID',
-  'ANTIGRAVITY_CREDENTIAL_TOO_LARGE',
+  'ANTIGRAVITY_CREDENTIAL_TOO_LARGE', 'AGENT_STOP_ELEVATION_REQUIRED',
+  'CLAUDE_EXIT_STICKY_BROKEN', 'CLAUDE_EXIT_ANTHROPIC_COOLDOWN', 'CLAUDE_EXIT_MANUAL_REBIND',
 ]);
 
 const normalizeEnvMode = raw => (ENVIRONMENT_MODES.includes(raw) ? raw : 'safe_tunnel');
@@ -77,7 +80,7 @@ export function deriveEventSeverity({ status = 'ok', errorCode = null, stage = n
   const cleanErr = sanitizeCode(errorCode);
   if (status === 'ok') return 'info';
   if (stage === 'config_verify' || stage === 'core_crash') return 'fatal';
-  if (cleanErr && FATAL_ERROR_CODES.has(cleanErr)) return 'fatal';
+  if (cleanErr && (FATAL_ERROR_CODES.has(cleanErr) || /^(?:UNCAUGHT|UNHANDLED)_/.test(cleanErr))) return 'fatal';
   if (status === 'warn' || (cleanErr && WARN_ERROR_CODES.has(cleanErr))) return 'warn';
   return 'error';
 }
@@ -93,9 +96,15 @@ export function deriveEventRetryable({ errorCode = null, httpStatus = null, stag
   return true;
 }
 
+const SAFE_PROCESS_ERRNO_CODES = new Set([
+  'EPERM', 'EACCES', 'ENOENT', 'EADDRINUSE', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'ENOMEM', 'ENOSPC',
+  'EPIPE', 'EOF', 'ECONNABORTED', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND', 'EAI_AGAIN', 'EBUSY',
+  'EINVAL', 'ESRCH', 'EMFILE', 'ENFILE', 'EXDEV', 'EISDIR', 'ENOTDIR', 'ENOTEMPTY', 'ABORT_ERR',
+]);
+
 /**
  * Strictly maps arbitrary runtime errors/rejections to a whitelisted uppercase error code.
- * Never reads err.message or err.stack so user paths, tokens, or prompts can never leak.
+ * Never echoes err.message or err.stack so user paths, tokens, or prompts can never leak.
  */
 export function classifyProcessErrorCode(error, fallback = 'UNCAUGHT_EXCEPTION') {
   const errName = typeof error?.name === 'string' ? error.name : '';
@@ -104,30 +113,99 @@ export function classifyProcessErrorCode(error, fallback = 'UNCAUGHT_EXCEPTION')
   if (errName === 'ReferenceError') return 'JS_REFERENCE_ERROR';
   if (errName === 'SyntaxError') return 'JS_SYNTAX_ERROR';
   const rawCode = typeof error?.code === 'string' ? error.code.trim().toUpperCase() : '';
-  if (['EPERM', 'EACCES', 'ENOENT', 'EADDRINUSE', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'ENOMEM', 'ENOSPC'].includes(rawCode)) {
+  if (rawCode && (SAFE_PROCESS_ERRNO_CODES.has(rawCode) || /^ERR_[A-Z0-9_]{1,40}$/.test(rawCode))) {
     return rawCode;
+  }
+  const msg = typeof error?.message === 'string' ? error.message.trim() : '';
+  if (msg) {
+    if (/^Object has been destroyed\b/i.test(msg)) return 'ELECTRON_OBJECT_DESTROYED';
+    if (/^Render frame was disposed\b/i.test(msg)) return 'ELECTRON_FRAME_DISPOSED';
+    if (/^WebContents was destroyed\b/i.test(msg)) return 'ELECTRON_WEBCONTENTS_DESTROYED';
   }
   return sanitizeCode(fallback) || 'UNCAUGHT_EXCEPTION';
 }
 
+function compactFrameCode(prefix, lineNum, stripExtRe = null) {
+  if (!prefix || !/^[0-9]{1,6}$/.test(lineNum)) return null;
+  const suffix = `.l${lineNum}`;
+  let candidate = `${prefix}${suffix}`;
+  if (candidate.length > 38 && stripExtRe) {
+    candidate = `${prefix.replace(stripExtRe, '')}${suffix}`;
+  }
+  if (candidate.length > 38) {
+    const cleanMod = (stripExtRe ? prefix.replace(stripExtRe, '') : prefix);
+    const keepLen = Math.max(1, 38 - suffix.length);
+    candidate = `${cleanMod.slice(0, keepLen).replace(/[._-]+$/, '') || 'f'}${suffix}`;
+  }
+  return /^[a-z0-9_.-]{1,38}$/.test(candidate) ? candidate : null;
+}
+
+/**
+ * Extracts a strict, privacy-safe module+line identifier from packaged (`app.asar` / `app.asar.unpacked`)
+ * or development (`electron/*.mjs`) stack frames, with fallback to built-in `node:*` / `electron/js2c/*` frames.
+ * Never leaks user paths, filenames outside built-ins, or error messages.
+ */
 export function extractSanitizedMainFrameCode(error) {
   const stack = typeof error?.stack === 'string' ? error.stack : '';
   if (!stack) return null;
   const lines = stack.split(/\r?\n/);
   for (const rawLine of lines) {
-    if (!rawLine || /node_modules/i.test(rawLine)) continue;
-    const match = rawLine.match(/(?:^|[/\\])electron[/\\]([a-z0-9-]+\.mjs):([0-9]{1,6})(?::[0-9]{1,6})?(?:\)|\s|$)/i);
+    if (!rawLine || !/^\s*at\s+/i.test(rawLine) || /node_modules/i.test(rawLine)) continue;
+    const match = rawLine.match(/(?:^|[/\\])(?:electron|app\.asar|app\.asar\.unpacked)[/\\]([a-z0-9-]+\.(?:mjs|cjs|js)):([0-9]{1,6})(?::[0-9]{1,6})?(?:\)|\s|$)/i);
     if (!match) continue;
-    const base = match[1].toLowerCase();
-    const lineNum = match[2];
-    if (!/^[a-z0-9-]+\.mjs$/.test(base) || !/^[0-9]{1,6}$/.test(lineNum)) continue;
-    const full = `${base}.l${lineNum}`;
-    if (full.length <= 38) return full;
-    const shortBase = base.slice(0, -4);
-    const compact = `${shortBase}.l${lineNum}`;
-    return compact.length <= 38 ? compact : `${shortBase.slice(0, Math.max(1, 38 - lineNum.length - 2))}.l${lineNum}`;
+    const formatted = compactFrameCode(match[1].toLowerCase(), match[2], /\.(?:mjs|cjs|js)$/);
+    if (formatted) return formatted;
+  }
+  for (const rawLine of lines) {
+    if (!rawLine || !/^\s*at\s+/i.test(rawLine)) continue;
+    const js2cMatch = rawLine.match(/electron[/\\]js2c[/\\]([a-z0-9_-]+)(?:\.js)?:([0-9]{1,6})(?::[0-9]{1,6})?(?:\)|\s|$)/i);
+    if (js2cMatch) {
+      const mod = js2cMatch[1].toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+      const formatted = compactFrameCode(`js2c-${mod}`, js2cMatch[2]);
+      if (formatted) return formatted;
+    }
+    const nodeMatch = rawLine.match(/node:([a-z0-9/_-]+):([0-9]{1,6})(?::[0-9]{1,6})?(?:\)|\s|$)/i);
+    if (nodeMatch) {
+      const mod = nodeMatch[1].toLowerCase().replace(/\//g, '-').replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+      const formatted = compactFrameCode(`node-${mod}`, nodeMatch[2]);
+      if (formatted) return formatted;
+    }
   }
   return null;
+}
+
+/**
+ * Enriches generic UNCAUGHT_EXCEPTION / UNHANDLED_REJECTION codes with a sanitized frame suffix
+ * (e.g. UNCAUGHT_MAIN_L1460, UNCAUGHT_NODE_NET_L1234), strictly matching `^[A-Z0-9_]{2,64}$`.
+ */
+export function buildSanitizedUncaughtErrorCode(baseCode, frame) {
+  const cleanBase = sanitizeCode(baseCode) || 'UNCAUGHT_EXCEPTION';
+  if ((cleanBase !== 'UNCAUGHT_EXCEPTION' && cleanBase !== 'UNHANDLED_REJECTION') || typeof frame !== 'string' || !frame.trim()) {
+    return cleanBase;
+  }
+  const cleanFrame = frame.trim().toLowerCase();
+  const stripped = cleanFrame.replace(/\.(?:mjs|cjs|js)(?=\.l[0-9]{1,6}$)/, '');
+  const lineMatch = stripped.match(/\.l([0-9]{1,6})$/);
+  const prefix = cleanBase === 'UNCAUGHT_EXCEPTION' ? 'UNCAUGHT_' : 'UNHANDLED_';
+  const upperToken = stripped
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  if (!upperToken) return cleanBase;
+  let combined = `${prefix}${upperToken}`;
+  if (combined.length > 64 && lineMatch) {
+    const lineSuffix = `_L${lineMatch[1]}`;
+    const modUpper = stripped.slice(0, stripped.length - (lineMatch[0].length))
+      .toUpperCase()
+      .replace(/[^A-Z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '');
+    const maxModLen = Math.max(1, 64 - prefix.length - lineSuffix.length);
+    const trimmedMod = modUpper.slice(0, maxModLen).replace(/_+$/g, '') || 'MOD';
+    combined = `${prefix}${trimmedMod}${lineSuffix}`;
+  } else if (combined.length > 64) {
+    combined = combined.slice(0, 64).replace(/_+$/g, '');
+  }
+  return /^[A-Z0-9_]{2,64}$/.test(combined) ? combined : cleanBase;
 }
 
 export function measureTcpConnectMs(host, port, timeoutMs = 4000) {
@@ -260,7 +338,7 @@ export function measureProxyHttpLatency({
       tlsSocket = tls.connect({ socket, servername: targetHost, rejectUnauthorized: true }, () => {
         if (settled) return;
         tlsSocket.write(
-          `GET ${targetPath} HTTP/1.1\r\nHost: ${targetHost}\r\nUser-Agent: DingtuDesktop/0.3.2\r\nConnection: close\r\n\r\n`,
+          `GET ${targetPath} HTTP/1.1\r\nHost: ${targetHost}\r\nUser-Agent: DingtuDesktop/0.3.3\r\nConnection: close\r\n\r\n`,
         );
       });
       let ttfbMs = null;
@@ -313,7 +391,7 @@ export function createTelemetrySyncer({
   proxy,
   accounts,
   platform = ({ win32: 'windows', darwin: 'macos', linux: 'linux' }[process.platform] || 'windows'),
-  appVersion = '0.3.2',
+  appVersion = '0.3.3',
   now = Date.now,
   fastFlushDebounceMs = FAST_FLUSH_DEBOUNCE_MS,
   dataPlaneDedupWindowMs = DATA_PLANE_DEDUP_WINDOW_MS,
@@ -335,7 +413,7 @@ export function createTelemetrySyncer({
   const safePlatform = PLATFORM_SET.has(platform) ? platform : 'windows';
   const safeVersion = typeof appVersion === 'string' && appVersion.trim()
     ? appVersion.trim().slice(0, 32)
-    : '0.3.2';
+    : '0.3.3';
   const boundedDedupWindowMs = Number.isFinite(dataPlaneDedupWindowMs) && dataPlaneDedupWindowMs >= 0
     ? Math.min(300_000, Math.round(dataPlaneDedupWindowMs))
     : DATA_PLANE_DEDUP_WINDOW_MS;

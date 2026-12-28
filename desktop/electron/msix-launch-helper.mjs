@@ -14,6 +14,7 @@ import path from 'node:path';
 import {
   SAFE_LAUNCH_GEO_ENV_KEYS,
   SAFE_LAUNCH_PROXY_ENV_KEYS,
+  isClaudeDesktopForbiddenCliSwitch,
 } from './safe-environment.mjs';
 
 export const MSIX_LAUNCH_JOB_ARG_PREFIX = '--dingtu-msix-launch-job=';
@@ -159,11 +160,28 @@ export function isAllowedMsixArg(arg) {
 }
 
 /**
- * Filters a candidate MSIX launch arg list down to allowlisted Electron proxy/debugging flags.
+ * Returns true if `executable` targets Claude Desktop MSIX binary or execution alias.
  */
-export function filterMsixSafeArgs(rawArgs = []) {
+export function isClaudeDesktopMsixExecutable(executable) {
+  if (typeof executable !== 'string' || hasControlChars(executable)) return false;
+  const trimmed = executable.trim();
+  if (!trimmed) return false;
+  const normalized = path.win32.normalize(trimmed);
+  return /(?:^|[\\/])Claude_[^\\/:*?"<>|]+[\\/]app[\\/]Claude\.exe$/i.test(normalized)
+    || /(?:^|[\\/])claude-desktop\.exe$/i.test(normalized);
+}
+
+/**
+ * Filters a candidate MSIX launch arg list down to allowlisted Electron proxy/debugging flags,
+ * additionally stripping switches forbidden by Claude Desktop 4.23118.0+.
+ */
+export function filterMsixSafeArgs(rawArgs = [], { executable = '' } = {}) {
   if (!Array.isArray(rawArgs)) return [];
-  return rawArgs.filter(isAllowedMsixArg);
+  const allowlisted = rawArgs.filter(isAllowedMsixArg);
+  if (!isClaudeDesktopMsixExecutable(executable)) {
+    return allowlisted;
+  }
+  return allowlisted.filter(arg => !isClaudeDesktopForbiddenCliSwitch(arg) && arg !== '--remote-debugging-address=127.0.0.1');
 }
 
 /**
@@ -267,7 +285,7 @@ export function writeMsixLaunchJob({
   if (allowArbitraryExecutableForTest !== true && !isAllowedMsixExecutable(executable, baseEnv)) {
     throw fail('MSIX_EXECUTABLE_NOT_ALLOWED', 'MSIX 启动目标不在受控商店版应用白名单内。');
   }
-  const cleanArgs = filterMsixSafeArgs(args);
+  const cleanArgs = filterMsixSafeArgs(args, { executable });
   const safeEnv = filterMsixSafeEnv(env);
   const jobId = crypto.randomUUID();
   const jobPath = path.join(jobDir, `msix-job-${jobId}.json`);
@@ -344,7 +362,7 @@ export function runMsixLaunchHelperFromArgv(argv = process.argv, {
     }
 
     // Never trust JSON job.receiptPath; receiptPath is deterministically bound to jobPath UUID above.
-    const cleanArgs = filterMsixSafeArgs(job.args);
+    const cleanArgs = filterMsixSafeArgs(job.args, { executable });
     const safePatch = filterMsixSafeEnv(job.env);
     for (const dirCandidate of [safePatch.CODEX_HOME, safePatch.CLAUDE_CONFIG_DIR]) {
       if (dirCandidate) {

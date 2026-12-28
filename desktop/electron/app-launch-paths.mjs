@@ -30,6 +30,51 @@ const VALID_SOURCES = new Set(['detected', 'manual']);
 const VALID_KINDS = new Set(['exe', 'appx']);
 const AUMID_PATTERN = /^[A-Za-z0-9._-]+![A-Za-z0-9._-]+$/;
 const WIN_EXECUTABLE_EXT_RE = /\.(?:exe|cmd|bat|com)$/i;
+const MSIX_STORE_APP_IDS = new Set(['codex-desktop', 'claude-desktop']);
+
+export const FORBIDDEN_DETECTED_SHELL_EXES = Object.freeze([
+  'powershell.exe',
+  'pwsh.exe',
+  'cmd.exe',
+  'wscript.exe',
+  'cscript.exe',
+  'mshta.exe',
+  'explorer.exe',
+  'wt.exe',
+  'conhost.exe',
+  'rundll32.exe',
+]);
+
+const FORBIDDEN_DETECTED_SHELL_SET = new Set(FORBIDDEN_DETECTED_SHELL_EXES);
+const FORBIDDEN_DETECTED_SCRIPT_EXT_RE = /\.(?:ps1|vbs|js|wsf|hta|lnk)$/i;
+
+/**
+ * Returns true if `rawPath` points to a generic Windows shell/script host (e.g. `powershell.exe`,
+ * `cmd.exe`, `.ps1`, `.lnk`) that must never be cached or launched as an auto-detected IDE/agent binary.
+ */
+export function isForbiddenDetectedShellPath(rawPath) {
+  const cleaned = cleanPathString(rawPath);
+  if (!cleaned) return false;
+  const base = path.win32.basename(cleaned).toLowerCase();
+  return FORBIDDEN_DETECTED_SHELL_SET.has(base) || FORBIDDEN_DETECTED_SCRIPT_EXT_RE.test(base);
+}
+
+function isPoisonedDetectedEntry(appId, entry, targetPlatform = process.platform) {
+  if (!entry || entry.source !== 'detected') return false;
+  if (isForbiddenDetectedShellPath(entry.path)) return true;
+  if (targetPlatform === 'win32' && MSIX_STORE_APP_IDS.has(appId)) {
+    if (entry.kind !== 'appx' && /[\\/]WindowsApps[\\/]/i.test(entry.path)) {
+      return true;
+    }
+    if (
+      /\.(?:cmd|bat)$/i.test(entry.path)
+      || /[\\/](?:\.local[\\/]bin|npm|pnpm|bun|volta|\.cargo[\\/]bin|node_modules)[\\/]/i.test(entry.path)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 const fail = (code, message) => Object.assign(new Error(message), { code });
 
@@ -162,6 +207,7 @@ export function createAppLaunchPathStore({
     if (loaded) return;
     loaded = true;
     if (!filePath || !exists(filePath)) return;
+    let evictedPoisoned = false;
     try {
       const parsed = JSON.parse(readFile(filePath, 'utf8'));
       if (!parsed || typeof parsed !== 'object' || parsed.version !== 1) return;
@@ -173,11 +219,19 @@ export function createAppLaunchPathStore({
       for (const [id, value] of Object.entries(rawEntries)) {
         if (!managedAppIdSet.has(id)) continue;
         const normalized = normalizeEntry(value, fallbackIso);
-        if (normalized) entries[id] = normalized;
+        if (!normalized) continue;
+        if (isPoisonedDetectedEntry(id, normalized, platform)) {
+          evictedPoisoned = true;
+          continue;
+        }
+        entries[id] = normalized;
       }
     } catch {
       entries = Object.create(null);
       scannedAt = null;
+    }
+    if (evictedPoisoned) {
+      try { persist(); } catch {}
     }
   }
 
@@ -223,6 +277,11 @@ export function createAppLaunchPathStore({
     if (typeof appId !== 'string' || !managedAppIdSet.has(appId)) return null;
     const entry = entries[appId];
     if (!entry) return null;
+    if (isPoisonedDetectedEntry(appId, entry, platform)) {
+      delete entries[appId];
+      try { persist(); } catch {}
+      return null;
+    }
     if (!isEntryValid(entry)) return null;
     return entry;
   }
@@ -252,8 +311,14 @@ export function createAppLaunchPathStore({
       updatedAt: currentIso(),
     }, currentIso());
     if (!normalized) return null;
+    if (isPoisonedDetectedEntry(appId, normalized, platform)) return null;
     if (!isEntryValid(normalized)) return null;
-    const changed = !existing || existing.path !== normalized.path || existing.source !== normalized.source;
+    const changed = !existing
+      || existing.path !== normalized.path
+      || existing.source !== normalized.source
+      || existing.kind !== normalized.kind
+      || (existing.aumid || null) !== (normalized.aumid || null)
+      || (existing.executionAlias || null) !== (normalized.executionAlias || null);
     entries[appId] = normalized;
     try { persist(); } catch {}
     if (changed) notifyChange({ action: 'detected', appId, entry: normalized });

@@ -1,6 +1,6 @@
 {
   "name": "dingtu-desktop",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -34,6 +34,7 @@
       "app-launcher.mjs",
       "app-launch-paths.mjs",
       "msix-launch-helper.mjs",
+      "desktop-session-seeder.mjs",
       "app-process-restarter.mjs",
       "agent-supervisor.mjs",
       "agent-profiles.mjs",

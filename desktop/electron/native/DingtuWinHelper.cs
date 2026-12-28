@@ -16,8 +16,8 @@ using System.Web.Script.Serialization;
 [assembly: AssemblyDescription("Dingtu Desktop Native Windows Helper")]
 [assembly: AssemblyCompany("Dingtu / Noya")]
 [assembly: AssemblyProduct("定途 (Dingtu)")]
-[assembly: AssemblyVersion("0.3.2.0")]
-[assembly: AssemblyFileVersion("0.3.2.0")]
+[assembly: AssemblyVersion("0.3.3.0")]
+[assembly: AssemblyFileVersion("0.3.3.0")]
 
 internal static class DingtuWinHelperProgram
 {
@@ -60,6 +60,10 @@ internal static class DingtuWinHelperProgram
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, int dwProcessId);
+
+    [DllImport("kernel32.dll", EntryPoint = "QueryFullProcessImageNameW", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryFullProcessImageNameW(IntPtr hProcess, uint dwFlags, StringBuilder lpExeName, ref uint lpdwSize);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -140,6 +144,12 @@ internal static class DingtuWinHelperProgram
     {
         if (dict == null || !dict.ContainsKey(key) || dict[key] == null) return null;
         return Convert.ToString(dict[key]);
+    }
+
+    private static bool GetBool(Dictionary<string, object> dict, string key, bool fallback)
+    {
+        if (dict == null || !dict.ContainsKey(key) || dict[key] == null) return fallback;
+        try { return Convert.ToBoolean(dict[key]); } catch { return fallback; }
     }
 
     private static int GetInt(Dictionary<string, object> dict, string key, int fallback)
@@ -460,12 +470,14 @@ internal static class DingtuWinHelperProgram
     private sealed class AppMatchRule
     {
         public string BaseName;
+        public Regex ImageRegex;
         public Regex PathRegex;
     }
 
-    private static List<AppMatchRule> ParseAppRules(Dictionary<string, object> req, out HashSet<string> baseNames)
+    private static List<AppMatchRule> ParseAppRules(Dictionary<string, object> req, out HashSet<string> baseNames, out List<Regex> imageRegexes)
     {
         baseNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        imageRegexes = new List<Regex>();
         List<AppMatchRule> rules = new List<AppMatchRule>();
         object rawRulesObj = req != null && req.ContainsKey("rules") ? req["rules"] : null;
         IEnumerable rawRules = rawRulesObj as IEnumerable;
@@ -475,22 +487,87 @@ internal static class DingtuWinHelperProgram
             Dictionary<string, object> r = item as Dictionary<string, object>;
             if (r == null) continue;
             string img = GetString(r, "image");
-            if (string.IsNullOrWhiteSpace(img)) continue;
-            string baseName = Regex.Replace(img.Trim(), "\\.exe$", "", RegexOptions.IgnoreCase);
-            if (string.IsNullOrEmpty(baseName)) continue;
+            string imgPat = GetString(r, "imagePattern");
+            string baseName = !string.IsNullOrWhiteSpace(img)
+                ? Regex.Replace(img.Trim(), "\\.exe$", "", RegexOptions.IgnoreCase)
+                : "";
+            Regex imgRx = null;
+            if (!string.IsNullOrWhiteSpace(imgPat))
+            {
+                try { imgRx = new Regex(imgPat.Trim(), RegexOptions.IgnoreCase); } catch { }
+            }
+            if (string.IsNullOrEmpty(baseName) && imgRx == null) continue;
             string pat = GetString(r, "pathPattern");
             Regex rx = null;
             if (!string.IsNullOrEmpty(pat))
             {
                 try { rx = new Regex(pat, RegexOptions.IgnoreCase); } catch { }
             }
-            baseNames.Add(baseName);
+            if (imgRx != null)
+            {
+                imageRegexes.Add(imgRx);
+            }
+            else
+            {
+                baseNames.Add(baseName);
+            }
             AppMatchRule mr = new AppMatchRule();
             mr.BaseName = baseName;
+            mr.ImageRegex = imgRx;
             mr.PathRegex = rx;
             rules.Add(mr);
         }
         return rules;
+    }
+
+    private static bool RuleMatchesProcessName(AppMatchRule rule, string pname)
+    {
+        if (rule == null || string.IsNullOrEmpty(pname)) return false;
+        if (rule.ImageRegex != null)
+        {
+            if (rule.ImageRegex.IsMatch(pname) || rule.ImageRegex.IsMatch(pname + ".exe"))
+            {
+                return true;
+            }
+        }
+        if (!string.IsNullOrEmpty(rule.BaseName))
+        {
+            return string.Equals(pname, rule.BaseName, StringComparison.OrdinalIgnoreCase);
+        }
+        return false;
+    }
+
+    private static string TryResolveProcessImagePath(Process p, int pid)
+    {
+        try
+        {
+            string modPath = p.MainModule.FileName ?? "";
+            if (!string.IsNullOrEmpty(modPath)) return modPath;
+        }
+        catch { }
+        IntPtr hProc = IntPtr.Zero;
+        try
+        {
+            hProc = OpenProcess(ProcessQueryLimitedInfo, false, pid);
+            if (hProc != IntPtr.Zero)
+            {
+                StringBuilder sb = new StringBuilder(1024);
+                uint sz = (uint)sb.Capacity;
+                if (QueryFullProcessImageNameW(hProc, 0u, sb, ref sz) && sz > 0)
+                {
+                    return sb.ToString();
+                }
+            }
+        }
+        catch { }
+        finally
+        {
+            if (hProc != IntPtr.Zero)
+            {
+                try { CloseHandle(hProc); } catch { }
+            }
+        }
+        return "";
     }
 
     private static void ExpandExcludePidTrees(HashSet<int> roots)
@@ -544,10 +621,10 @@ internal static class DingtuWinHelperProgram
         }
     }
 
-    private static HashSet<int> ParseExcludePids(Dictionary<string, object> req)
+    private static HashSet<int> ParseIntSetField(Dictionary<string, object> req, string key)
     {
-        HashSet<int> seedRoots = new HashSet<int>();
-        object rawObj = req != null && req.ContainsKey("excludePids") ? req["excludePids"] : null;
+        HashSet<int> result = new HashSet<int>();
+        object rawObj = req != null && req.ContainsKey(key) ? req[key] : null;
         IEnumerable items = rawObj as IEnumerable;
         if (items != null)
         {
@@ -556,22 +633,38 @@ internal static class DingtuWinHelperProgram
                 int pid;
                 if (item != null && int.TryParse(Convert.ToString(item), out pid) && pid > 0)
                 {
-                    seedRoots.Add(pid);
+                    result.Add(pid);
                 }
             }
         }
-        ExpandExcludePidTrees(seedRoots);
-        seedRoots.Add(Process.GetCurrentProcess().Id);
-        return seedRoots;
+        return result;
     }
 
-    private static List<Process> FindMatchingAppProcesses(List<AppMatchRule> rules, HashSet<string> baseNames, HashSet<int> excludePids)
+    private static HashSet<int> ParseExcludePids(Dictionary<string, object> req)
+    {
+        // Only caller-specified isolation roots (excludeTreePids / legacy excludePids) are expanded into child trees.
+        // Self-protection PIDs (selfPids: [process.pid, process.ppid] and helper self PID) are exact PIDs ONLY and MUST NOT expand.
+        HashSet<int> treeRoots = req != null && req.ContainsKey("excludeTreePids")
+            ? ParseIntSetField(req, "excludeTreePids")
+            : ParseIntSetField(req, "excludePids");
+        ExpandExcludePidTrees(treeRoots);
+
+        HashSet<int> selfExact = ParseIntSetField(req, "selfPids");
+        foreach (int sPid in selfExact)
+        {
+            treeRoots.Add(sPid);
+        }
+        treeRoots.Add(Process.GetCurrentProcess().Id);
+        return treeRoots;
+    }
+
+    private static List<Process> FindMatchingAppProcesses(List<AppMatchRule> rules, HashSet<string> baseNames, List<Regex> imageRegexes, HashSet<int> excludePids)
     {
         List<Process> matched = new List<Process>();
-        if (baseNames.Count == 0) return matched;
+        if (rules.Count == 0) return matched;
         HashSet<int> seenIds = new HashSet<int>();
         List<Process> pool = new List<Process>();
-        if (baseNames.Count <= 3)
+        if ((imageRegexes == null || imageRegexes.Count == 0) && baseNames.Count > 0 && baseNames.Count <= 3)
         {
             foreach (string bn in baseNames)
             {
@@ -594,33 +687,33 @@ internal static class DingtuWinHelperProgram
                 int pid = p.Id;
                 if (pid <= 0 || excludePids.Contains(pid) || !seenIds.Add(pid)) continue;
                 string pname = p.ProcessName ?? "";
-                if (!baseNames.Contains(pname) || selfGuard.IsMatch(pname)) continue;
+                if (selfGuard.IsMatch(pname)) continue;
 
+                List<AppMatchRule> nameMatchedRules = new List<AppMatchRule>();
                 bool needsPath = false;
                 for (int j = 0; j < rules.Count; j++)
                 {
-                    if (string.Equals(pname, rules[j].BaseName, StringComparison.OrdinalIgnoreCase) && rules[j].PathRegex != null)
+                    if (RuleMatchesProcessName(rules[j], pname))
                     {
-                        needsPath = true;
-                        break;
+                        nameMatchedRules.Add(rules[j]);
+                        if (rules[j].PathRegex != null) needsPath = true;
                     }
                 }
+                if (nameMatchedRules.Count == 0) continue;
+
                 string exePath = "";
                 if (needsPath)
                 {
-                    try { exePath = p.MainModule.FileName ?? ""; } catch { exePath = ""; }
+                    exePath = TryResolveProcessImagePath(p, pid);
                     if (!string.IsNullOrEmpty(exePath) && selfGuard.IsMatch(exePath)) continue;
                 }
-                for (int j = 0; j < rules.Count; j++)
+                for (int j = 0; j < nameMatchedRules.Count; j++)
                 {
-                    if (string.Equals(pname, rules[j].BaseName, StringComparison.OrdinalIgnoreCase))
+                    if (nameMatchedRules[j].PathRegex == null || (!string.IsNullOrEmpty(exePath) && nameMatchedRules[j].PathRegex.IsMatch(exePath)))
                     {
-                        if (rules[j].PathRegex == null || (!string.IsNullOrEmpty(exePath) && rules[j].PathRegex.IsMatch(exePath)))
-                        {
-                            keep = true;
-                            matched.Add(p);
-                            break;
-                        }
+                        keep = true;
+                        matched.Add(p);
+                        break;
                     }
                 }
             }
@@ -648,13 +741,82 @@ internal static class DingtuWinHelperProgram
     {
         Dictionary<string, object> req = ReadStdinJsonObject();
         HashSet<string> baseNames;
-        List<AppMatchRule> rules = ParseAppRules(req, out baseNames);
+        List<Regex> imageRegexes;
+        List<AppMatchRule> rules = ParseAppRules(req, out baseNames, out imageRegexes);
         HashSet<int> excludePids = ParseExcludePids(req);
-        List<Process> matched = FindMatchingAppProcesses(rules, baseNames, excludePids);
+        bool includeDetails = GetBool(req, "includeDetails", false);
+        List<Process> matched = FindMatchingAppProcesses(rules, baseNames, imageRegexes, excludePids);
         int count = matched.Count;
+        List<Dictionary<string, object>> details = null;
+        if (includeDetails && count > 0)
+        {
+            Dictionary<int, int> parentByPid = new Dictionary<int, int>();
+            Dictionary<int, string> cmdByPid = new Dictionary<int, string>();
+            try
+            {
+                List<string> clauses = new List<string>();
+                for (int i = 0; i < matched.Count && clauses.Count < 128; i++)
+                {
+                    try { clauses.Add("ProcessId=" + Convert.ToString(matched[i].Id)); } catch { }
+                }
+                if (clauses.Count > 0)
+                {
+                    string query = "SELECT ProcessId, ParentProcessId, CommandLine FROM Win32_Process WHERE " + string.Join(" OR ", clauses.ToArray());
+                    using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(query))
+                    {
+                        foreach (ManagementObject row in searcher.Get())
+                        {
+                            try
+                            {
+                                int wPid = Convert.ToInt32(row["ProcessId"]);
+                                int wPpid = Convert.ToInt32(row["ParentProcessId"]);
+                                string wCmd = Convert.ToString(row["CommandLine"] ?? "");
+                                parentByPid[wPid] = wPpid;
+                                cmdByPid[wPid] = wCmd;
+                            }
+                            catch { }
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            details = new List<Dictionary<string, object>>();
+            for (int i = 0; i < matched.Count && details.Count < 128; i++)
+            {
+                try
+                {
+                    int pid = matched[i].Id;
+                    string pname = matched[i].ProcessName ?? "";
+                    int ppid = parentByPid.ContainsKey(pid) ? parentByPid[pid] : 0;
+                    string cmd = cmdByPid.ContainsKey(pid) ? cmdByPid[pid] : "";
+                    bool isChromium = Regex.IsMatch(cmd, "(?:^|[\\s\"])--type=", RegexOptions.IgnoreCase);
+                    bool isAuxiliary = isChromium || Regex.IsMatch(
+                        cmd,
+                        "(?:^|[\\s\"])(?:--import=|--ms-enable-electron-run-as-node)|sidecar_sdk|register_loader\\.js",
+                        RegexOptions.IgnoreCase
+                    );
+                    Dictionary<string, object> entry = new Dictionary<string, object>();
+                    entry["pid"] = pid;
+                    entry["parentPid"] = ppid;
+                    entry["name"] = pname;
+                    entry["isChromiumSubprocess"] = isChromium;
+                    entry["isAuxiliarySubprocess"] = isAuxiliary;
+                    entry["hasUpdatedFlag"] = Regex.IsMatch(cmd, "(?:^|\\s)--updated(?:\\s|$)", RegexOptions.IgnoreCase);
+                    entry["hasProxyServerFlag"] = Regex.IsMatch(cmd, "(?:^|\\s)--proxy-server=", RegexOptions.IgnoreCase);
+                    entry["hasDingtuProxyPort"] = Regex.IsMatch(cmd, "(?:127\\.0\\.0\\.1|localhost):17(?:899|9(?:0[1-9]|1[0-6]))(?:\\b|/|$)", RegexOptions.IgnoreCase);
+                    details.Add(entry);
+                }
+                catch { }
+            }
+        }
         DisposeProcessList(matched);
         Dictionary<string, object> res = new Dictionary<string, object>();
         res["count"] = count;
+        if (details != null)
+        {
+            res["processes"] = details;
+        }
         WriteJson(res);
         return 0;
     }
@@ -663,23 +825,25 @@ internal static class DingtuWinHelperProgram
     {
         Dictionary<string, object> req = ReadStdinJsonObject();
         HashSet<string> baseNames;
-        List<AppMatchRule> rules = ParseAppRules(req, out baseNames);
+        List<Regex> imageRegexes;
+        List<AppMatchRule> rules = ParseAppRules(req, out baseNames, out imageRegexes);
         HashSet<int> excludePids = ParseExcludePids(req);
         int graceMs = Math.Max(200, Math.Min(5000, GetInt(req, "gracefulTimeoutMs", 1800)));
         int settleMs = Math.Max(0, Math.Min(2000, GetInt(req, "settleMs", 400)));
 
-        if (baseNames.Count == 0)
+        if (rules.Count == 0)
         {
             Dictionary<string, object> empty = new Dictionary<string, object>();
             empty["closedCount"] = 0;
             empty["forcedCount"] = 0;
             empty["remainingCount"] = 0;
+            empty["accessDeniedCount"] = 0;
             empty["timedOut"] = false;
             WriteJson(empty);
             return 0;
         }
 
-        List<Process> initial = FindMatchingAppProcesses(rules, baseNames, excludePids);
+        List<Process> initial = FindMatchingAppProcesses(rules, baseNames, imageRegexes, excludePids);
         if (initial.Count == 0)
         {
             DisposeProcessList(initial);
@@ -687,6 +851,7 @@ internal static class DingtuWinHelperProgram
             none["closedCount"] = 0;
             none["forcedCount"] = 0;
             none["remainingCount"] = 0;
+            none["accessDeniedCount"] = 0;
             none["timedOut"] = false;
             WriteJson(none);
             return 0;
@@ -700,16 +865,17 @@ internal static class DingtuWinHelperProgram
         DisposeProcessList(initial);
 
         Stopwatch sw = Stopwatch.StartNew();
-        List<Process> lingering = FindMatchingAppProcesses(rules, baseNames, excludePids);
+        List<Process> lingering = FindMatchingAppProcesses(rules, baseNames, imageRegexes, excludePids);
         while (lingering.Count > 0 && sw.ElapsedMilliseconds < graceMs)
         {
             DisposeProcessList(lingering);
             Thread.Sleep(120);
-            lingering = FindMatchingAppProcesses(rules, baseNames, excludePids);
+            lingering = FindMatchingAppProcesses(rules, baseNames, imageRegexes, excludePids);
         }
 
         int closedCount = Math.Max(0, initialCount - lingering.Count);
         int forcedCount = 0;
+        HashSet<int> accessDeniedPids = new HashSet<int>();
         if (lingering.Count > 0)
         {
             List<string> tkArgs = new List<string>();
@@ -719,8 +885,9 @@ internal static class DingtuWinHelperProgram
             {
                 try
                 {
+                    int pid = lingering[i].Id;
                     tkArgs.Add("/PID");
-                    tkArgs.Add(Convert.ToString(lingering[i].Id));
+                    tkArgs.Add(Convert.ToString(pid));
                 }
                 catch { }
             }
@@ -745,14 +912,36 @@ internal static class DingtuWinHelperProgram
             if (closedCount > 0 && settleMs > 0) Thread.Sleep(settleMs);
         }
 
-        List<Process> finalProcs = FindMatchingAppProcesses(rules, baseNames, excludePids);
+        List<Process> finalProcs = FindMatchingAppProcesses(rules, baseNames, imageRegexes, excludePids);
         int remainingCount = finalProcs.Count;
+        int accessDeniedCount = 0;
+        for (int i = 0; i < finalProcs.Count; i++)
+        {
+            int pid = 0;
+            try { pid = finalProcs[i].Id; } catch { pid = 0; }
+            if (pid <= 0) continue;
+            if (accessDeniedPids.Contains(pid))
+            {
+                accessDeniedCount++;
+                continue;
+            }
+            IntPtr hProc = OpenProcess(0x0001u, false, pid);
+            if (hProc == IntPtr.Zero)
+            {
+                if (Marshal.GetLastWin32Error() == 5) accessDeniedCount++;
+            }
+            else
+            {
+                try { CloseHandle(hProc); } catch { }
+            }
+        }
         DisposeProcessList(finalProcs);
 
         Dictionary<string, object> result = new Dictionary<string, object>();
         result["closedCount"] = closedCount;
         result["forcedCount"] = forcedCount;
         result["remainingCount"] = remainingCount;
+        result["accessDeniedCount"] = accessDeniedCount;
         result["timedOut"] = false;
         WriteJson(result);
         return 0;

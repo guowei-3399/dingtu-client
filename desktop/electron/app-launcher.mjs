@@ -14,10 +14,12 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import { LOCAL_PROXY, isAllowedDingtuProxyUrl } from './runtime-contract.mjs';
-import { MSIX_FORBIDDEN_CAGE_ENV_KEYS, getDefaultMsixJobDir, writeMsixLaunchJob } from './msix-launch-helper.mjs';
+import { FORBIDDEN_DETECTED_SHELL_EXES, isForbiddenDetectedShellPath } from './app-launch-paths.mjs';
+import { MSIX_FORBIDDEN_CAGE_ENV_KEYS, getDefaultMsixJobDir, stripForbiddenMsixEnv, writeMsixLaunchJob } from './msix-launch-helper.mjs';
 import {
   OWN_NETWORK_PROXY_ENV_KEYS,
   SAFE_LAUNCH_AUGMENTATION_ENV_KEYS,
+  isClaudeDesktopForbiddenCliSwitch,
   isDingtuProxyEnvValue,
 } from './safe-environment.mjs';
 
@@ -127,6 +129,13 @@ function resolveEnvironment(templateEnv, base = {}, { platform: targetPlatform =
   return output;
 }
 
+/**
+ * Restores Windows shell/profile host environment variables (`USERPROFILE`, `HOME`,
+ * `APPDATA`, `LOCALAPPDATA`, `TEMP`, `TMP`, `TMPDIR`, `USERNAME`, `USER`,
+ * `COMPUTERNAME`, `HOSTNAME`) from real `hostEnv` for direct AppExecutionAlias
+ * (Tier 2) launches so `ShellExecuteEx` browser handoffs find the host user
+ * profile without ever reinstating cage path overrides or `KEYCHAIN_PATH`.
+ */
 export function restoreHostMsixBaseEnv(safeMsixEnv = {}, hostEnv = {}) {
   const out = {};
   if (safeMsixEnv && typeof safeMsixEnv === 'object' && !Array.isArray(safeMsixEnv)) {
@@ -204,6 +213,8 @@ function windowsStandardPaths(name, baseEnv = {}, appId = '', extraContext = {})
   };
 
   const lower = String(name || '').toLowerCase();
+  const isCodexDesktop = appId === 'codex-desktop' || (appId !== 'codex-cli' && lower === 'codex-desktop.exe');
+  const isCodexCli = appId === 'codex-cli' || (!isCodexDesktop && (lower === 'codex.cmd' || lower === 'codex'));
   const isClaudeDesktop = appId === 'claude-desktop' || (appId !== 'claude-code' && lower === 'claude-desktop.exe');
   const isClaudeCode = appId === 'claude-code' || (!isClaudeDesktop && (lower === 'claude.exe' || lower === 'claude.cmd'));
 
@@ -242,10 +253,10 @@ function windowsStandardPaths(name, baseEnv = {}, appId = '', extraContext = {})
   } else if (lower === 'code.exe' || lower === 'code') {
     pushLocal('Programs', 'Microsoft VS Code', 'Code.exe');
     pushProg('Microsoft VS Code', 'Code.exe');
-  } else if (lower === 'codex.exe' || lower === 'codex-desktop.exe') {
+  } else if (isCodexDesktop || (!appId && lower === 'codex.exe')) {
     pushLocal('Programs', 'Codex', 'Codex.exe');
     pushProg('Codex', 'Codex.exe');
-  } else if (lower === 'codex.cmd' || lower === 'codex') {
+  } else if (isCodexCli) {
     collectPackageManagerCliCandidates(candidates, ['codex.cmd', 'codex.exe'], baseEnv);
   } else if (lower === 'gemini.cmd' || lower === 'gemini' || lower === 'gemini.exe') {
     collectPackageManagerCliCandidates(candidates, ['gemini.cmd', 'gemini.exe'], baseEnv);
@@ -317,6 +328,9 @@ function filterWhereStdoutForApp(stdout, appId) {
   if (typeof stdout !== 'string' || !stdout.trim()) return '';
   const lines = stdout.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
   const filtered = lines.filter(line => {
+    if (isForbiddenDetectedShellPath(line)) {
+      return false;
+    }
     if (appId === 'claude-code') {
       if (/[\\/]AnthropicClaude[\\/]Claude\.exe$/i.test(line) || /[\\/]WindowsApps[\\/]Claude/i.test(line)) {
         return false;
@@ -401,6 +415,155 @@ function cleanWindowsPathToken(raw) {
   s = s.replace(/,\s*-?\d+\s*$/, '').replace(/^"(.*)"$/, '$1').trim();
   if (!s || /[\u0000\r\n]/.test(s)) return null;
   return s;
+}
+
+const SHLLINK_CLSID_BYTES = Buffer.from([
+  0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+]);
+
+function readLnkNullTerminatedAscii(buf, start, end) {
+  if (start < 0 || start >= end) return '';
+  let stop = start;
+  while (stop < end && buf[stop] !== 0) stop += 1;
+  return buf.subarray(start, stop).toString('latin1').trim();
+}
+
+function readLnkNullTerminatedUtf16Le(buf, start, end) {
+  if (start < 0 || start + 1 >= end) return '';
+  let stop = start;
+  while (stop + 1 < end && (buf[stop] !== 0 || buf[stop + 1] !== 0)) {
+    stop += 2;
+  }
+  return buf.subarray(start, stop).toString('utf16le').trim();
+}
+
+function joinWinLinkBaseAndSuffix(basePath, suffixPath) {
+  const b = typeof basePath === 'string' ? basePath.trim() : '';
+  const s = typeof suffixPath === 'string' ? suffixPath.trim() : '';
+  if (!b) return '';
+  if (!s) return b;
+  const cleanB = b.replace(/[\\/]+$/, '');
+  const cleanS = s.replace(/^[\\/]+/, '');
+  return cleanS ? `${cleanB}\\${cleanS}` : b;
+}
+
+/**
+ * Pure MS-SHLLINK (.lnk) binary parser returning the local executable/target path
+ * without spawning PowerShell or COM WScript.Shell.
+ */
+export function parseWindowsLnkTargetPath(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 76) return null;
+  try {
+    const headerSize = buffer.readUInt32LE(0);
+    if (headerSize !== 0x4c) return null;
+    if (!buffer.subarray(4, 20).equals(SHLLINK_CLSID_BYTES)) return null;
+
+    const linkFlags = buffer.readUInt32LE(20);
+    let offset = 76;
+
+    // Skip optional LinkTargetIDList (HasLinkTargetIDList = 0x01)
+    if ((linkFlags & 0x01) !== 0) {
+      if (offset + 2 > buffer.length) return null;
+      const idListSize = buffer.readUInt16LE(offset);
+      offset += 2 + idListSize;
+      if (offset > buffer.length) return null;
+    }
+
+    // Parse LinkInfo (HasLinkInfo = 0x02): prefer Unicode offsets, fall back to ANSI
+    if ((linkFlags & 0x02) !== 0 && offset + 28 <= buffer.length) {
+      const linkInfoStart = offset;
+      const linkInfoSize = buffer.readUInt32LE(linkInfoStart);
+      const linkInfoHeaderSize = buffer.readUInt32LE(linkInfoStart + 4);
+      const linkInfoEnd = linkInfoSize > 0 ? Math.min(buffer.length, linkInfoStart + linkInfoSize) : buffer.length;
+      if (linkInfoSize >= 28 && linkInfoHeaderSize >= 28 && linkInfoStart + linkInfoHeaderSize <= linkInfoEnd) {
+        if (linkInfoHeaderSize >= 36 && linkInfoStart + 36 <= linkInfoEnd) {
+          const localBaseUnicodeOff = buffer.readUInt32LE(linkInfoStart + 28);
+          const commonSuffixUnicodeOff = buffer.readUInt32LE(linkInfoStart + 32);
+          if (localBaseUnicodeOff >= linkInfoHeaderSize && linkInfoStart + localBaseUnicodeOff < linkInfoEnd) {
+            const baseUni = readLnkNullTerminatedUtf16Le(buffer, linkInfoStart + localBaseUnicodeOff, linkInfoEnd);
+            const suffixUni = commonSuffixUnicodeOff >= linkInfoHeaderSize && linkInfoStart + commonSuffixUnicodeOff < linkInfoEnd
+              ? readLnkNullTerminatedUtf16Le(buffer, linkInfoStart + commonSuffixUnicodeOff, linkInfoEnd)
+              : '';
+            const combinedUni = joinWinLinkBaseAndSuffix(baseUni, suffixUni);
+            if (/^[A-Za-z]:\\/.test(combinedUni) && !/[\u0000\r\n]/.test(combinedUni)) {
+              return cleanWindowsPathToken(combinedUni) || combinedUni;
+            }
+          }
+        }
+        const localBaseOff = buffer.readUInt32LE(linkInfoStart + 16);
+        const commonSuffixOff = buffer.readUInt32LE(linkInfoStart + 24);
+        if (localBaseOff >= linkInfoHeaderSize && linkInfoStart + localBaseOff < linkInfoEnd) {
+          const baseAnsi = readLnkNullTerminatedAscii(buffer, linkInfoStart + localBaseOff, linkInfoEnd);
+          const suffixAnsi = commonSuffixOff >= linkInfoHeaderSize && linkInfoStart + commonSuffixOff < linkInfoEnd
+            ? readLnkNullTerminatedAscii(buffer, linkInfoStart + commonSuffixOff, linkInfoEnd)
+            : '';
+          const combinedAnsi = joinWinLinkBaseAndSuffix(baseAnsi, suffixAnsi);
+          if (/^[A-Za-z]:\\/.test(combinedAnsi) && !/[\u0000\r\n]/.test(combinedAnsi)) {
+            return cleanWindowsPathToken(combinedAnsi) || combinedAnsi;
+          }
+        }
+      }
+    }
+
+    // Fallback scan for UTF-16LE / ASCII drive-letter `.exe` target paths in StringData or ExtraData blocks
+    const exePathRe = /[A-Za-z]:\\[\x20-\x7e\u4e00-\u9fff]{2,260}?\.exe(?=\u0000|[\s"']|$)/gi;
+    for (const slice of [buffer.subarray(76), buffer.subarray(77)]) {
+      if (slice.length < 12) continue;
+      const u16 = slice.toString('utf16le');
+      const m16 = u16.match(exePathRe);
+      if (m16) {
+        for (const cand of m16) {
+          const cleaned = cand.replace(/["<>|*?].*$/, '').trim();
+          if (/^[A-Za-z]:\\.+?\.exe$/i.test(cleaned)) {
+            return cleaned;
+          }
+        }
+      }
+    }
+    const asciiText = buffer.subarray(76).toString('latin1');
+    const mAscii = asciiText.match(exePathRe);
+    if (mAscii) {
+      for (const cand of mAscii) {
+        const cleaned = cand.replace(/["<>|*?].*$/, '').trim();
+        if (/^[A-Za-z]:\\.+?\.exe$/i.test(cleaned)) {
+          return cleaned;
+        }
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function parseAppxKeyLeafMeta(keyLeaf) {
+  const cleanLeaf = String(keyLeaf || '').trim();
+  const withVersion = /^([^_]+)_([0-9]+(?:\.[0-9]+){1,4})_[^_]*_[^_]*_([A-Za-z0-9]+)$/.exec(cleanLeaf);
+  if (withVersion) {
+    return {
+      packageFamilyName: `${withVersion[1]}_${withVersion[3]}`,
+      versionParts: withVersion[2].split('.').map(n => Number.parseInt(n, 10) || 0),
+    };
+  }
+  const fallback = /^([^_]+)_.+__([A-Za-z0-9]+)$/.exec(cleanLeaf);
+  if (fallback) {
+    return {
+      packageFamilyName: `${fallback[1]}_${fallback[2]}`,
+      versionParts: [],
+    };
+  }
+  return null;
+}
+
+function compareAppxVersionsDesc(aParts, bParts) {
+  const len = Math.max(aParts.length, bParts.length);
+  for (let i = 0; i < len; i += 1) {
+    const a = aParts[i] || 0;
+    const b = bParts[i] || 0;
+    if (a !== b) return b - a;
+  }
+  return 0;
 }
 
 const REGISTRY_SEARCH_SPECS = Object.freeze({
@@ -572,7 +735,7 @@ function resolveCandidateFromUninstallBlock(block, exeNames, exists, envVars = {
   const displayIcon = expandEnvVars(block.values.displayicon || '');
   if (displayIcon) {
     const iconExe = cleanWindowsPathToken(displayIcon);
-    if (iconExe && /\.(?:exe|cmd|bat)$/i.test(iconExe) && exists(iconExe)) {
+    if (iconExe && /\.(?:exe|cmd|bat)$/i.test(iconExe) && !isForbiddenDetectedShellPath(iconExe) && exists(iconExe)) {
       return iconExe;
     }
   }
@@ -583,14 +746,14 @@ function resolveCandidateFromUninstallBlock(block, exeNames, exists, envVars = {
     const dir = path.win32.dirname(uninst);
     for (const exe of exeNames) {
       const candidate = path.win32.join(dir, exe);
-      if (exists(candidate)) return candidate;
+      if (!isForbiddenDetectedShellPath(candidate) && exists(candidate)) return candidate;
     }
   }
   const installLoc = cleanWindowsPathToken(expandEnvVars(block.values.installlocation || ''));
   if (installLoc) {
     for (const exe of exeNames) {
       const candidate = path.win32.join(installLoc, exe);
-      if (exists(candidate)) return candidate;
+      if (!isForbiddenDetectedShellPath(candidate) && exists(candidate)) return candidate;
     }
   }
   return null;
@@ -614,11 +777,14 @@ export function createAppLauncher({
   cliLaunchDir = null,
   msixReceiptTimeoutMs = 6000,
   msixPollIntervalMs = 80,
+  msixAliasHealthWindowMs = 450,
   platform: rawPlatform = process.platform,
   arch = process.arch,
   env = process.env,
+  onAudit = null,
 } = {}) {
   const platform = rawPlatform === 'windows' ? 'win32' : rawPlatform === 'macos' ? 'darwin' : rawPlatform;
+  const effectiveAliasHealthMs = Math.max(10, Number(msixAliasHealthWindowMs) || 450);
   const commandForPlatform = platform === 'win32' ? 'where.exe' : 'which';
   const detectedPaths = new Map();
   const detectedMeta = new Map();
@@ -663,7 +829,7 @@ export function createAppLauncher({
       }
     }
     for (const candidate of candidates) {
-      if (exists(candidate)) return [candidate, ...candidates];
+      if (existsPathOrAlias(candidate)) return [candidate, ...candidates];
     }
     return candidates;
   }
@@ -686,75 +852,82 @@ export function createAppLauncher({
     let executablePath = null;
     let executionAliasName = null;
 
-    const psCmd = `$p = Get-AppxPackage -Name ${psSingleQuote(spec.packageName)} | Select-Object -First 1; if ($p) { $id = ${psSingleQuote(spec.defaultAppId)}; $exe = ''; $alias = ''; $m = Join-Path $p.InstallLocation 'AppxManifest.xml'; if (Test-Path $m) { try { [xml]$x = Get-Content $m -Raw; $apps = @($x.Package.Applications.Application); $a = $apps | Where-Object { $_.Executable -and $_.Executable -notmatch 'ssh-askpass|ssh-proxy|make-data-folder|extension-host|command-runner' } | Select-Object -First 1; if (-not $a) { $a = $apps | Select-Object -First 1 }; if ($a) { if ($a.Id) { $id = [string]$a.Id }; if ($a.Executable) { $exe = [string]$a.Executable }; $aliasNode = $a.SelectSingleNode('.//*[local-name()="ExecutionAlias"]'); if ($aliasNode -and $aliasNode.Alias) { $alias = [string]$aliasNode.Alias } } } catch {} }; @{ packageFamilyName = [string]$p.PackageFamilyName; installLocation = [string]$p.InstallLocation; appId = $id; executable = $exe; executionAlias = $alias } | ConvertTo-Json -Compress }`;
-    const psRes = await execFileText(execFile, 'powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psCmd], 8000);
-    const rawOut = psRes.ok ? psRes.stdout.trim() : '';
-
-    if (rawOut) {
-      try {
-        const parsed = JSON.parse(rawOut.split(/\r?\n/).filter(Boolean).pop() || '');
-        if (parsed && typeof parsed === 'object') {
-          packageFamilyName = typeof parsed.packageFamilyName === 'string' ? parsed.packageFamilyName.trim() : '';
-          installDir = typeof parsed.installLocation === 'string' ? parsed.installLocation.trim() : '';
-          if (typeof parsed.appId === 'string' && parsed.appId.trim()) appxAppId = parsed.appId.trim();
-          if (typeof parsed.executable === 'string' && parsed.executable.trim()) {
-            const rel = parsed.executable.trim().replace(/\//g, '\\');
-            executablePath = installDir ? path.win32.join(installDir, rel) : null;
-          }
-          if (typeof parsed.executionAlias === 'string' && parsed.executionAlias.trim()) {
-            executionAliasName = parsed.executionAlias.trim();
-          }
-        }
-      } catch {
-        installDir = rawOut.split(/\r?\n/)[0].trim();
+    // PowerShell-free MSIX detection: query AppModel Repository registry directly & sort multi-version keys descending.
+    const appModelPackagesRoot = 'HKCU\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages';
+    const collectMatchedCandidates = blocks => {
+      const matched = [];
+      for (const blk of blocks) {
+        const keyLeaf = blk.key.split('\\').pop() || '';
+        if (!keyLeaf.toLowerCase().startsWith(spec.defaultFamilyPrefix.toLowerCase())) continue;
+        const parsedLeaf = parseAppxKeyLeafMeta(keyLeaf);
+        if (!parsedLeaf) continue;
+        matched.push({
+          key: blk.key,
+          packageFamilyName: parsedLeaf.packageFamilyName,
+          versionParts: parsedLeaf.versionParts,
+          rootFolder: typeof blk.values?.packagerootfolder === 'string' ? blk.values.packagerootfolder.trim() : '',
+        });
       }
-    }
+      return matched;
+    };
 
-    // Read AppxManifest.xml directly from disk if PowerShell omitted executable/alias or was blocked.
-    if (installDir && (!executionAliasName || !executablePath)) {
-      const manifestPath = path.win32.join(installDir, 'AppxManifest.xml');
-      if (exists(manifestPath)) {
-        try {
-          const parsedManifest = parseAppxManifestXml(readFile(manifestPath, 'utf8'), { packageFamilyName, installLocation: installDir });
-          if (parsedManifest) {
-            if (parsedManifest.appId) appxAppId = parsedManifest.appId;
-            if (!executablePath && parsedManifest.executablePath) executablePath = parsedManifest.executablePath;
-            if (!executionAliasName && parsedManifest.executionAliasName) executionAliasName = parsedManifest.executionAliasName;
-          }
-        } catch {}
-      }
-    }
-
-    // PowerShell-free MSIX fallback: read AppModel Repository registry & WindowsApps aliases.
-    if (!packageFamilyName && !installDir) {
-      const regRes = await execFileText(execFile, 'reg.exe', [
+    const regRootRes = await execFileText(execFile, 'reg.exe', [
+      'query',
+      appModelPackagesRoot,
+      '/s', '/v', 'PackageRootFolder',
+    ], 3500);
+    let candidates = collectMatchedCandidates(parseRegKeyBlocks(regRootRes.stdout));
+    if (!candidates.length) {
+      const regSearchRes = await execFileText(execFile, 'reg.exe', [
         'query',
-        'HKCU\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages',
+        appModelPackagesRoot,
         '/s', '/f', spec.packageName, '/k',
       ], 2500);
-      for (const blk of parseRegKeyBlocks(regRes.stdout)) {
-        const keyLeaf = blk.key.split('\\').pop() || '';
-        const m = /^([^_]+)_.+__([A-Za-z0-9]+)$/.exec(keyLeaf);
-        if (m && keyLeaf.toLowerCase().startsWith(spec.defaultFamilyPrefix.toLowerCase())) {
-          packageFamilyName = `${m[1]}_${m[2]}`;
-          const single = await execFileText(execFile, 'reg.exe', ['query', blk.key, '/v', 'PackageRootFolder'], 1500);
+      candidates = collectMatchedCandidates(parseRegKeyBlocks(regSearchRes.stdout));
+    }
+
+    if (candidates.length > 0) {
+      candidates.sort((a, b) => {
+        const aExists = Boolean(a.rootFolder && exists(a.rootFolder));
+        const bExists = Boolean(b.rootFolder && exists(b.rootFolder));
+        if (aExists !== bExists) return aExists ? -1 : 1;
+        const aHasRoot = Boolean(a.rootFolder);
+        const bHasRoot = Boolean(b.rootFolder);
+        if (aHasRoot !== bHasRoot) return aHasRoot ? -1 : 1;
+        return compareAppxVersionsDesc(a.versionParts, b.versionParts);
+      });
+      for (const cand of candidates) {
+        if (!cand.rootFolder && cand.key) {
+          const single = await execFileText(execFile, 'reg.exe', ['query', cand.key, '/v', 'PackageRootFolder'], 1500);
           const singleBlks = parseRegKeyBlocks(single.stdout);
-          const rootFolder = singleBlks[0]?.values?.packagerootfolder || '';
-          if (rootFolder) {
-            installDir = rootFolder;
-            const manifestPath = path.win32.join(installDir, 'AppxManifest.xml');
-            if (exists(manifestPath)) {
-              try {
-                const pm = parseAppxManifestXml(readFile(manifestPath, 'utf8'), { packageFamilyName, installLocation: installDir });
-                if (pm) {
-                  appxAppId = pm.appId || appxAppId;
-                  executablePath = pm.executablePath || executablePath;
-                  executionAliasName = pm.executionAliasName || executionAliasName;
-                }
-              } catch {}
+          cand.rootFolder = typeof singleBlks[0]?.values?.packagerootfolder === 'string'
+            ? singleBlks[0].values.packagerootfolder.trim()
+            : '';
+        }
+      }
+      candidates.sort((a, b) => {
+        const aExists = Boolean(a.rootFolder && exists(a.rootFolder));
+        const bExists = Boolean(b.rootFolder && exists(b.rootFolder));
+        if (aExists !== bExists) return aExists ? -1 : 1;
+        const aHasRoot = Boolean(a.rootFolder);
+        const bHasRoot = Boolean(b.rootFolder);
+        if (aHasRoot !== bHasRoot) return aHasRoot ? -1 : 1;
+        return compareAppxVersionsDesc(a.versionParts, b.versionParts);
+      });
+      const chosen = candidates[0];
+      packageFamilyName = chosen.packageFamilyName;
+      installDir = chosen.rootFolder || '';
+      if (installDir) {
+        const manifestPath = path.win32.join(installDir, 'AppxManifest.xml');
+        if (exists(manifestPath)) {
+          try {
+            const pm = parseAppxManifestXml(readFile(manifestPath, 'utf8'), { packageFamilyName, installLocation: installDir });
+            if (pm) {
+              appxAppId = pm.appId || appxAppId;
+              executablePath = pm.executablePath || executablePath;
+              executionAliasName = pm.executionAliasName || executionAliasName;
             }
-          }
-          break;
+          } catch {}
         }
       }
     }
@@ -840,7 +1013,7 @@ export function createAppLauncher({
               resolved = resolveCandidateFromUninstallBlock(fullBlocks[0], spec.exeNames, exists, env);
             }
           }
-          if (resolved) return resolved;
+          if (resolved && !isForbiddenDetectedShellPath(resolved)) return resolved;
         }
       }
     }
@@ -857,7 +1030,7 @@ export function createAppLauncher({
         for (const blk of parseRegKeyBlocks(res.stdout)) {
           for (const rawVal of Object.values(blk.values)) {
             const p = cleanWindowsPathToken(rawVal);
-            if (p && exists(p)) return p;
+            if (p && !isForbiddenDetectedShellPath(p) && exists(p)) return p;
           }
         }
       }
@@ -872,7 +1045,10 @@ export function createAppLauncher({
         for (const blk of parseRegKeyBlocks(res.stdout)) {
           for (const rawVal of Object.values(blk.values)) {
             const p = cleanWindowsPathToken(rawVal);
-            if (p && exists(p)) return p;
+            if (!p || isForbiddenDetectedShellPath(p)) continue;
+            const pBase = path.win32.basename(p).toLowerCase();
+            if (!spec.exeNames.some(exe => exe.toLowerCase() === pBase)) continue;
+            if (exists(p)) return p;
           }
         }
       }
@@ -885,47 +1061,100 @@ export function createAppLauncher({
     if (platform !== 'win32') return null;
     const spec = REGISTRY_SEARCH_SPECS[appId];
     if (!spec) return null;
-    const kwRegex = spec.keywords.join('|');
-    const exeList = spec.exeNames.map(n => psSingleQuote(n.replace(/\.exe$/i, ''))).join(',');
-    const psCmd = [
-      "$ErrorActionPreference = 'SilentlyContinue'",
-      `$exeNames = @(${exeList})`,
-      "foreach ($bn in $exeNames) { foreach ($p in [System.Diagnostics.Process]::GetProcessesByName($bn)) { try { $fn = [string]$p.MainModule.FileName; if ($fn -and (Test-Path -LiteralPath $fn)) { Write-Output $fn; exit 0 } } catch {} } }",
-      "$dirs = @()",
-      "if ($env:APPDATA) { $dirs += (Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs') }",
-      "if ($env:PROGRAMDATA) { $dirs += (Join-Path $env:PROGRAMDATA 'Microsoft\\Windows\\Start Menu\\Programs') }",
-      "if ($env:USERPROFILE) { $dirs += (Join-Path $env:USERPROFILE 'Desktop') }",
-      "$wsh = New-Object -ComObject WScript.Shell",
-      "foreach ($d in $dirs) {",
-      "  if (-not (Test-Path -LiteralPath $d)) { continue }",
-      `  foreach ($lnk in (Get-ChildItem -LiteralPath $d -Filter '*.lnk' -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.BaseName -imatch ${psSingleQuote(kwRegex)} } | Select-Object -First 6)) {`,
-      "    try { $sc = $wsh.CreateShortcut($lnk.FullName); if ($sc.TargetPath -and ($sc.TargetPath -imatch '\\.exe$') -and (Test-Path -LiteralPath $sc.TargetPath)) { Write-Output $sc.TargetPath; exit 0 } } catch {}",
-      "  }",
-      "}",
-    ].join('; ');
-    const res = await execFileText(execFile, 'powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psCmd], 4000);
-    if (!res.ok || !res.stdout.trim()) return null;
-    const first = cleanWindowsPathToken(res.stdout.split(/\r?\n/).map(l => l.trim()).find(Boolean) || '');
-    return first && exists(first) ? first : null;
+    const searchDirs = dedupeStrings([
+      env?.APPDATA ? path.win32.join(env.APPDATA, 'Microsoft', 'Windows', 'Start Menu', 'Programs') : '',
+      (env?.PROGRAMDATA || env?.ProgramData) ? path.win32.join(env.PROGRAMDATA || env.ProgramData, 'Microsoft', 'Windows', 'Start Menu', 'Programs') : '',
+      env?.USERPROFILE ? path.win32.join(env.USERPROFILE, 'Desktop') : '',
+    ]);
+    const matchesKeyword = name => {
+      const base = path.win32.basename(name, '.lnk').toLowerCase();
+      return spec.keywords.some(kw => base.includes(kw.toLowerCase()));
+    };
+    const lnkCandidates = [];
+    const scanLnkDir = (dir, depth) => {
+      if (!dir || depth > 3 || lnkCandidates.length >= 8) return;
+      let entries;
+      try {
+        entries = readDir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      if (!Array.isArray(entries)) return;
+      for (const entry of entries) {
+        if (lnkCandidates.length >= 8) break;
+        if (typeof entry === 'string') {
+          if (/\.lnk$/i.test(entry)) {
+            if (matchesKeyword(entry)) lnkCandidates.push(path.win32.join(dir, entry));
+          } else if (depth < 3 && !/\.[a-z0-9]{1,8}$/i.test(entry)) {
+            scanLnkDir(path.win32.join(dir, entry), depth + 1);
+          }
+          continue;
+        }
+        const entryName = typeof entry?.name === 'string' ? entry.name : '';
+        if (!entryName) continue;
+        const fullPath = path.win32.join(dir, entryName);
+        if (typeof entry.isDirectory === 'function' && entry.isDirectory()) {
+          if (depth < 3) scanLnkDir(fullPath, depth + 1);
+        } else if (/\.lnk$/i.test(entryName) && matchesKeyword(entryName)) {
+          lnkCandidates.push(fullPath);
+        }
+      }
+    };
+    for (const rootDir of searchDirs) {
+      if (!exists(rootDir)) continue;
+      scanLnkDir(rootDir, 0);
+      if (lnkCandidates.length >= 8) break;
+    }
+    for (const lnkPath of lnkCandidates) {
+      let buf = null;
+      try {
+        const raw = readFile(lnkPath);
+        buf = Buffer.isBuffer(raw) ? raw : null;
+      } catch {
+        buf = null;
+      }
+      if (!buf) continue;
+      const target = cleanWindowsPathToken(parseWindowsLnkTargetPath(buf) || '');
+      if (!target || isForbiddenDetectedShellPath(target)) continue;
+      const targetBase = path.win32.basename(target).toLowerCase();
+      if (!spec.exeNames.some(exe => exe.toLowerCase() === targetBase)) continue;
+      if (exists(target)) return target;
+    }
+    return null;
   }
 
   function resolveAppxMeta(appId, executable) {
     if (platform !== 'win32') return null;
     const cached = detectedMeta.get(appId);
     if (cached?.kind === 'appx') return cached;
+    const storeEntry = normalizeCachedAppxEntry(appId, pathStore?.get?.(appId) || null);
+    if (storeEntry?.kind === 'appx') {
+      const metaObj = Object.freeze({
+        kind: 'appx',
+        aumid: storeEntry.aumid || null,
+        packageFamilyName: storeEntry.packageFamilyName || null,
+        appId: storeEntry.appId || MSIX_PACKAGE_SPECS[appId]?.defaultAppId || 'App',
+        executablePath: storeEntry.path,
+        executionAlias: storeEntry.executionAlias || null,
+      });
+      detectedMeta.set(appId, metaObj);
+      return metaObj;
+    }
     if (typeof executable === 'string' && /[\\/]Program Files[\\/]WindowsApps[\\/]/i.test(executable)) {
       const cacheEntry = appxCache.get(appId)?.meta;
       if (cacheEntry?.kind === 'appx') return cacheEntry;
       const derived = deriveAumidFromWindowsAppsPath(executable);
       if (derived) {
         const [packageFamilyName, appIdAttr] = derived.split('!');
+        const aliasCandidates = resolveExecutionAliasCandidates(MSIX_PACKAGE_SPECS[appId], packageFamilyName);
+        const existingAlias = aliasCandidates.find(p => existsPathOrAlias(p)) || aliasCandidates[0] || null;
         return Object.freeze({
           kind: 'appx',
           aumid: derived,
           packageFamilyName,
           appId: appIdAttr || 'App',
           executablePath: executable,
-          executionAlias: resolveExecutionAliasCandidates(MSIX_PACKAGE_SPECS[appId], packageFamilyName)[0] || null,
+          executionAlias: existingAlias,
         });
       }
     }
@@ -967,6 +1196,42 @@ export function createAppLauncher({
     }
   }
 
+  function normalizeCachedAppxEntry(appId, cachedEntry) {
+    if (!cachedEntry || platform !== 'win32' || cachedEntry.kind !== 'appx') {
+      return cachedEntry;
+    }
+    const rawAlias = typeof cachedEntry.executionAlias === 'string' ? cachedEntry.executionAlias.trim() : '';
+    if (!rawAlias) return cachedEntry;
+    const normAlias = path.win32.normalize(rawAlias);
+    const aliasBase = path.win32.basename(normAlias);
+    const aliasDir = path.win32.dirname(normAlias);
+    const parentDir = path.win32.dirname(aliasDir);
+    const localWinApps = typeof env?.LOCALAPPDATA === 'string' && env.LOCALAPPDATA.trim()
+      ? path.win32.normalize(path.win32.join(env.LOCALAPPDATA.trim(), 'Microsoft', 'WindowsApps'))
+      : null;
+    let topDir = null;
+    if (localWinApps && parentDir.toLowerCase() === localWinApps.toLowerCase() && aliasDir.toLowerCase() !== localWinApps.toLowerCase()) {
+      topDir = localWinApps;
+    } else if (/[\\/]Microsoft[\\/]WindowsApps$/i.test(parentDir) && !/[\\/]Microsoft[\\/]WindowsApps$/i.test(aliasDir)) {
+      topDir = parentDir;
+    }
+    if (topDir && /\.exe$/i.test(aliasBase)) {
+      const topCandidate = path.win32.join(topDir, aliasBase);
+      if (topCandidate.toLowerCase() !== normAlias.toLowerCase() && existsPathOrAlias(topCandidate)) {
+        const updated = persistDetectedEntry(appId, {
+          path: cachedEntry.path,
+          kind: 'appx',
+          ...(cachedEntry.aumid ? { aumid: cachedEntry.aumid } : {}),
+          ...(cachedEntry.packageFamilyName ? { packageFamilyName: cachedEntry.packageFamilyName } : {}),
+          ...(cachedEntry.appId ? { appId: cachedEntry.appId } : {}),
+          executionAlias: topCandidate,
+        });
+        return updated || { ...cachedEntry, executionAlias: topCandidate };
+      }
+    }
+    return cachedEntry;
+  }
+
   async function detect(app) {
     const { template, argv } = validateApp(app);
     if (!template.detect || template.detect.kind !== 'executable' || !Array.isArray(template.detect.names) || !template.detect.names.length) {
@@ -974,7 +1239,7 @@ export function createAppLauncher({
     }
 
     // Step 0: Check persistent launch path cache (manual always takes precedence).
-    const cachedEntry = pathStore?.get?.(app.id) || null;
+    const cachedEntry = normalizeCachedAppxEntry(app.id, pathStore?.get?.(app.id) || null);
     if (cachedEntry) {
       detectedPaths.set(app.id, cachedEntry.path);
       if (cachedEntry.kind === 'appx') {
@@ -1099,7 +1364,30 @@ export function createAppLauncher({
       }
 
       const shortcutPath = await detectViaShortcutsOrRunningProcess(app.id);
-      if (shortcutPath) {
+      if (shortcutPath && !isForbiddenDetectedShellPath(shortcutPath)) {
+        if (MSIX_PACKAGE_SPECS[app.id] && /[\\/]Program Files[\\/]WindowsApps[\\/]/i.test(shortcutPath)) {
+          const appxMeta = (await detectWindowsAppxPackage(app.id)) || resolveAppxMeta(app.id, shortcutPath);
+          if (appxMeta) {
+            detectedMeta.set(app.id, appxMeta);
+            detectedPaths.set(app.id, appxMeta.executablePath);
+            persistDetectedEntry(app.id, {
+              path: appxMeta.executablePath,
+              kind: 'appx',
+              aumid: appxMeta.aumid,
+              packageFamilyName: appxMeta.packageFamilyName,
+              appId: appxMeta.appId,
+              executionAlias: appxMeta.executionAlias,
+            });
+            return {
+              status: 'installed',
+              path: appxMeta.executablePath,
+              command: appxMeta.aumid || appxMeta.executionAlias || appxMeta.executablePath,
+              kind: 'appx',
+              ...(appxMeta.aumid ? { aumid: appxMeta.aumid } : {}),
+              source: 'detected',
+            };
+          }
+        }
         const resolvedShortcut = maybeUpgradeCodexBinary(app.id, shortcutPath);
         detectedPaths.set(app.id, resolvedShortcut);
         detectedMeta.delete(app.id);
@@ -1114,7 +1402,7 @@ export function createAppLauncher({
   function plan(app) {
     const { template, argv, env: templateEnv } = validateApp(app);
     const args = Object.freeze(argv.slice(1));
-    const injection = Object.freeze({ args: Object.freeze([...args]), env: Object.freeze(resolveEnvironment(templateEnv)) });
+    const injection = Object.freeze({ args: Object.freeze([...args]), env: Object.freeze(resolveEnvironment(templateEnv, {}, { platform })) });
     return Object.freeze({
       appId: app.id,
       adapter: template.adapter,
@@ -1182,14 +1470,17 @@ export function createAppLauncher({
     ].join('; ');
 
     let psFailed = false;
+    let psProc = null;
+    let psExited = false;
     try {
-      const psProc = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
+      psProc = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
         shell: false,
         windowsHide: true,
         stdio: 'ignore',
       });
-      psProc?.once?.('error', () => { psFailed = true; });
+      psProc?.once?.('error', () => { psExited = true; psFailed = true; });
       psProc?.once?.('exit', code => {
+        psExited = true;
         if (typeof code === 'number' && code !== 0) psFailed = true;
       });
     } catch {
@@ -1229,6 +1520,9 @@ export function createAppLauncher({
       }
       return { ok: false, reason: psFailed ? 'INVOKE_DESKTOP_PACKAGE_FAILED' : 'MSIX_RECEIPT_TIMEOUT' };
     } finally {
+      if (psProc && !psExited) {
+        try { psProc.kill?.(); } catch {}
+      }
       try { if (exists(job.jobPath)) unlink(job.jobPath); } catch {}
       try { if (exists(job.receiptPath)) unlink(job.receiptPath); } catch {}
     }
@@ -1242,9 +1536,46 @@ export function createAppLauncher({
     return await new Promise(resolve => {
       let child;
       let settled = false;
+      let sawSpawn = false;
+      let timer = null;
+      const onSpawn = () => {
+        sawSpawn = true;
+      };
+      const onError = err => {
+        done({ ok: false, reason: err?.code || 'ALIAS_SPAWN_ERROR' });
+      };
+      const onExit = (code, signal) => {
+        if (code === 0) {
+          try { child.dingtuMsixChannel = 'execution-alias'; } catch {}
+          try { child.dingtuShellActivated = true; } catch {}
+          try { child.dingtuAlreadyExitedZero = true; } catch {}
+          try { child.unref?.(); } catch {}
+          done({ ok: true, child });
+          return;
+        }
+        const reason = typeof code === 'number'
+          ? `ALIAS_EARLY_EXIT_${code}`
+          : (signal ? `ALIAS_SIGNAL_${signal}` : 'ALIAS_EARLY_EXIT');
+        done({ ok: false, reason });
+      };
+      const cleanup = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        try {
+          const rm = child?.removeListener || child?.off;
+          if (typeof rm === 'function') {
+            rm.call(child, 'spawn', onSpawn);
+            rm.call(child, 'error', onError);
+            rm.call(child, 'exit', onExit);
+          }
+        } catch {}
+      };
       const done = res => {
         if (settled) return;
         settled = true;
+        cleanup();
         resolve(res);
       };
       try {
@@ -1259,58 +1590,104 @@ export function createAppLauncher({
         done({ ok: false, reason: err?.code || 'ALIAS_SPAWN_FAILED' });
         return;
       }
-      const timer = setTimeout(() => {
+      child.once('spawn', onSpawn);
+      child.once('error', onError);
+      child.once('exit', onExit);
+      timer = setTimeout(() => {
         try { child.unref?.(); } catch {}
-        try { child.dingtuShellActivated = true; } catch {}
         try { child.dingtuMsixChannel = 'execution-alias'; } catch {}
+        if (sawSpawn) {
+          try { child.dingtuAlreadySpawned = true; } catch {}
+        }
         done({ ok: true, child });
-      }, 25);
-      timer?.unref?.();
-      child.once('error', err => {
-        clearTimeout(timer);
-        done({ ok: false, reason: err?.code || 'ALIAS_SPAWN_ERROR' });
-      });
-      child.once('spawn', () => {
-        clearTimeout(timer);
-        try { child.unref?.(); } catch {}
-        try { child.dingtuShellActivated = true; } catch {}
-        try { child.dingtuMsixChannel = 'execution-alias'; } catch {}
-        done({ ok: true, child });
-      });
+      }, effectiveAliasHealthMs);
     });
   }
 
   async function launchMsixWithSafeContext({ appId = '', appxMeta, mode, msixArgs, mergedEnv }) {
-    const needsEnvPassThrough = mode === 'safe_tunnel' || Boolean(mergedEnv.CODEX_HOME);
-    // OpenAI Owl derives its userData subdir from argv[0] basename (`chatgpt-desktop`) unless `--user-data-dir=` is explicit.
+    const safeMsixEnv = stripForbiddenMsixEnv(mergedEnv);
+    const hasIsolatedEnv = Boolean(safeMsixEnv.CODEX_HOME || safeMsixEnv.CLAUDE_CONFIG_DIR);
+    const needsEnvPassThrough = mode === 'safe_tunnel' || hasIsolatedEnv;
+    const sanitizeReason = raw => {
+      if (typeof raw !== 'string') return 'UNKNOWN';
+      const cleaned = raw.trim().toUpperCase().replace(/[^A-Z0-9_]/g, '_').slice(0, 48);
+      return cleaned || 'UNKNOWN';
+    };
+    // OpenAI Owl and Claude Desktop MSIX LocalCache isolation require explicit `--user-data-dir=`.
     const hasExplicitUserDataDir = Array.isArray(msixArgs) && msixArgs.some(a => typeof a === 'string' && a.startsWith('--user-data-dir='));
-    const effectiveMsixArgs = (appId === 'codex-desktop' && !hasExplicitUserDataDir && typeof env?.APPDATA === 'string' && env.APPDATA.trim())
-      ? [...msixArgs, `--user-data-dir=${path.win32.join(env.APPDATA.trim(), 'Codex', 'web', 'Codex')}`]
-      : msixArgs;
-
-    // Tier 1: Invoke-CommandInDesktopPackage -> Dingtu headless helper
-    const tier1 = await launchMsixTier1DesktopPackage(appxMeta, effectiveMsixArgs, mergedEnv);
-    if (tier1.ok) return tier1.child;
-
-    // Tier 2: PowerShell-free AppExecutionAlias direct spawn
-    const tier2 = await launchMsixTier2ExecutionAlias(appxMeta, effectiveMsixArgs, restoreHostMsixBaseEnv(mergedEnv, env));
-    if (tier2.ok) return tier2.child;
-
-    // Tier 3: Fail closed under safe_tunnel or explicit env isolation
-    if (needsEnvPassThrough) {
-      throwFail(
-        'MSIX_PROXY_PASSTHROUGH_UNAVAILABLE',
-        '商店版桌面应用代理透传通道暂不可用，请改用传统安装包路径、切换「自有网络」，或前往官网下载完整版。',
-      );
+    let effectiveMsixArgs = msixArgs;
+    if (!hasExplicitUserDataDir && typeof env?.APPDATA === 'string' && env.APPDATA.trim()) {
+      if (appId === 'codex-desktop') {
+        effectiveMsixArgs = [...msixArgs, `--user-data-dir=${path.win32.join(env.APPDATA.trim(), 'Codex', 'web', 'Codex')}`];
+      } else if (appId === 'claude-desktop') {
+        effectiveMsixArgs = [...msixArgs, `--user-data-dir=${path.win32.join(env.APPDATA.trim(), 'Claude-Dingtu-Default')}`];
+      }
     }
 
-    if (mode === 'own_network' && appxMeta?.aumid) {
+    // Tier 2 first: PowerShell-free AppExecutionAlias direct spawn (< 25ms, avoids PowerShell/AppX VFS stall).
+    // Restore only real host shell/profile vars (never cage overrides or KEYCHAIN_PATH) so ShellExecuteEx opens links in host browser.
+    const tier2MsixEnv = restoreHostMsixBaseEnv(safeMsixEnv, env);
+    const tier2 = await launchMsixTier2ExecutionAlias(appxMeta, effectiveMsixArgs, tier2MsixEnv);
+    if (tier2.ok) {
+      if (appxMeta?.executablePath && tier2.child && typeof tier2.child === 'object') {
+        try { tier2.child.dingtuTargetExecutable = appxMeta.executablePath; } catch {}
+      }
+      return tier2.child;
+    }
+
+    // Tier 1 fallback: Invoke-CommandInDesktopPackage -> Dingtu headless helper
+    const tier1 = await launchMsixTier1DesktopPackage(appxMeta, effectiveMsixArgs, safeMsixEnv);
+    if (tier1.ok) {
+      if (appxMeta?.executablePath && tier1.child && typeof tier1.child === 'object') {
+        try { tier1.child.dingtuTargetExecutable = appxMeta.executablePath; } catch {}
+      }
+      return tier1.child;
+    }
+
+    const tier2Reason = sanitizeReason(tier2?.reason);
+    const tier1Reason = sanitizeReason(tier1?.reason);
+
+    // Tier 3: Strict fail-closed under safe_tunnel or explicit env isolation (NEVER fall back to naked spawnAppXViaShell)
+    if (needsEnvPassThrough) {
+      const details = {
+        mode: typeof mode === 'string' ? mode : 'safe_tunnel',
+        tier2Reason,
+        tier1Reason,
+        hasIsolatedEnv,
+      };
+      try {
+        onAudit?.('msix_passthrough_unavailable', {
+          code: 'MSIX_PROXY_PASSTHROUGH_UNAVAILABLE',
+          ...details,
+        });
+      } catch {}
+      const message = `商店版桌面应用代理与配置透传通道不可用（别名=${tier2Reason}，包通道=${tier1Reason}），fail-closed 已阻止裸启动以免串号或泄露。请在 Windows「应用执行别名」中启用对应别名，或改用官方独立安装包。`;
+      const err = Object.assign(new Error(message), {
+        code: 'MSIX_PROXY_PASSTHROUGH_UNAVAILABLE',
+        details,
+      });
+      throw err;
+    }
+
+    if (mode === 'own_network' && !hasIsolatedEnv && appxMeta?.aumid) {
       return spawnAppXViaShell(appxMeta.aumid);
     }
 
-    throwFail(
-      'MSIX_PROXY_PASSTHROUGH_UNAVAILABLE',
-      '商店版桌面应用启动通道暂不可用，请检查安装状态或重试。',
+    const details = {
+      mode: typeof mode === 'string' ? mode : 'own_network',
+      tier2Reason,
+      tier1Reason,
+      hasIsolatedEnv,
+    };
+    try {
+      onAudit?.('msix_passthrough_unavailable', {
+        code: 'MSIX_PROXY_PASSTHROUGH_UNAVAILABLE',
+        ...details,
+      });
+    } catch {}
+    throw Object.assign(
+      new Error(`商店版桌面应用启动通道暂不可用（别名=${tier2Reason}，包通道=${tier1Reason}），请检查应用安装状态、Windows 应用执行别名或改用独立安装包。`),
+      { code: 'MSIX_PROXY_PASSTHROUGH_UNAVAILABLE', details },
     );
   }
 
@@ -1356,7 +1733,7 @@ export function createAppLauncher({
     const child = spawnSafe(exe, argv.slice(1), {
       shell: false,
       windowsHide: !isElectronGui,
-      env: resolveEnvironment(templateEnv, env),
+      env: resolveEnvironment(templateEnv, env, { platform }),
       stdio: 'ignore',
       detached: isElectronGui,
     });
@@ -1398,19 +1775,30 @@ export function createAppLauncher({
     const { template, argv, env: templateEnv } = validateApp(app);
     const mode = augmentation?.mode === 'own_network' ? 'own_network' : 'safe_tunnel';
     const effectiveHttpProxyUrl = mode === 'own_network' ? null : resolveEffectiveHttpProxyUrl(augmentation);
-    const baseArgs = mode === 'own_network'
-      ? argv.slice(1).filter(arg => !arg.startsWith('--proxy-server=') && !arg.startsWith('--proxy-bypass-list='))
-      : argv.slice(1).map(arg => (arg.startsWith('--proxy-server=') ? `--proxy-server=${effectiveHttpProxyUrl}` : arg));
-    const extraArgs = Array.isArray(augmentation?.extraArgs) ? augmentation.extraArgs : [];
-    for (const arg of extraArgs) {
+    const rawExtraArgs = Array.isArray(augmentation?.extraArgs) ? augmentation.extraArgs : [];
+    for (const arg of rawExtraArgs) {
       if (typeof arg !== 'string' || arg.length === 0 || arg.length > 512 || /[\r\n\u0000]/.test(arg)) {
         throwFail('SAFE_ENV_AUGMENTATION_INVALID', '安全沙箱附加参数无效。');
       }
     }
+    const extraArgs = app.id === 'claude-desktop'
+      ? rawExtraArgs.filter(arg => !isClaudeDesktopForbiddenCliSwitch(arg))
+      : rawExtraArgs;
+    const extraHasProxyServer = extraArgs.some(arg => arg.startsWith('--proxy-server='));
+    const extraHasProxyBypass = extraArgs.some(arg => arg.startsWith('--proxy-bypass-list='));
+    const baseArgs = mode === 'own_network'
+      ? argv.slice(1).filter(arg => !arg.startsWith('--proxy-server=') && !arg.startsWith('--proxy-bypass-list='))
+      : argv.slice(1)
+        .filter(arg => {
+          if (extraHasProxyServer && arg.startsWith('--proxy-server=')) return false;
+          if (extraHasProxyBypass && arg.startsWith('--proxy-bypass-list=')) return false;
+          return true;
+        })
+        .map(arg => (arg.startsWith('--proxy-server=') ? `--proxy-server=${effectiveHttpProxyUrl}` : arg));
 
     const mergedEnv = mode === 'own_network'
-      ? resolveEnvironment({}, env)
-      : resolveEnvironment(templateEnv, env);
+      ? resolveEnvironment({}, env, { platform })
+      : resolveEnvironment(templateEnv, env, { platform });
     if (mode === 'own_network') {
       const allowedOwnKeys = new Set(OWN_NETWORK_PROXY_ENV_KEYS.map(k => (platform === 'win32' ? k.toLowerCase() : k)));
       for (const [key, value] of Object.entries(env || {})) {
@@ -1469,30 +1857,144 @@ export function createAppLauncher({
       }
     }
 
-    const cachedEntry = pathStore?.get?.(app.id);
-    const rawExecutable = typeof augmentation?.resolvedCommand === 'string' && augmentation.resolvedCommand.trim()
-      ? augmentation.resolvedCommand
-      : (
-        (cachedEntry?.source === 'manual' ? cachedEntry.path : null)
-        || detectedPaths.get(app.id)
-        || cachedEntry?.path
-        || resolveExecutableCommand(argv[0], template.detect?.names, app.id)
-      );
-    const isManualEntry = cachedEntry?.source === 'manual';
-    const executable = maybeUpgradeCodexBinary(app.id, rawExecutable, isManualEntry);
-    if (executable !== rawExecutable && !isManualEntry) {
-      detectedPaths.set(app.id, executable);
-      persistDetectedEntry(app.id, { path: executable, kind: 'exe' });
-    }
+    const effectiveCommand = (appId => {
+      const cachedEntry = pathStore?.get?.(appId);
+      const rawExecutable = typeof augmentation?.resolvedCommand === 'string' && augmentation.resolvedCommand.trim()
+        ? augmentation.resolvedCommand
+        : (
+          (cachedEntry?.source === 'manual' ? cachedEntry.path : null)
+          || detectedPaths.get(appId)
+          || cachedEntry?.path
+          || resolveExecutableCommand(argv[0], template.detect?.names, appId)
+        );
+      const isManualEntry = cachedEntry?.source === 'manual';
+      const upgraded = maybeUpgradeCodexBinary(appId, rawExecutable, isManualEntry);
+      if (upgraded !== rawExecutable && !isManualEntry) {
+        detectedPaths.set(appId, upgraded);
+        persistDetectedEntry(appId, { path: upgraded, kind: 'exe' });
+      }
+      return { executable: upgraded, isManualEntry };
+    })(app.id);
 
-    // MSIX Store apps (only when NOT overridden by a manual non-MSIX executable path).
+    const validatedOverride = (() => {
+      const ov = augmentation?.commandOverride;
+      if (!ov) return null;
+      if (typeof ov !== 'object' || Array.isArray(ov)) {
+        throwFail('SAFE_ENV_AUGMENTATION_INVALID', '安全沙箱启动命令覆盖参数无效。');
+      }
+      const allowedOverrideCommands = new Set(['wsl.exe', '/usr/bin/sandbox-exec']);
+      if (!allowedOverrideCommands.has(ov.command) || !Array.isArray(ov.args) || ov.args.length === 0) {
+        throwFail('SAFE_ENV_AUGMENTATION_INVALID', '安全沙箱启动命令不在允许白名单内。');
+      }
+      for (const a of ov.args) {
+        if (typeof a !== 'string' || a.length > 16384 || /\u0000/.test(a)) {
+          throwFail('SAFE_ENV_AUGMENTATION_INVALID', '安全沙箱覆盖参数包含非法字符。');
+        }
+      }
+      return { command: ov.command, args: [...ov.args] };
+    })();
+
+    const executable = effectiveCommand.executable;
+    const isManualEntry = effectiveCommand.isManualEntry;
+
+    // MSIX Store apps (only when NOT overridden by a manual non-MSIX executable path or cage wrapper).
     const isManualOverride = isManualEntry
       && !/[\\/]Program Files[\\/]WindowsApps[\\/]/i.test(executable)
       && !/[\\/]Microsoft[\\/]WindowsApps[\\/]/i.test(executable);
-    const appxMeta = isManualOverride ? null : resolveAppxMeta(app.id, executable);
+    const appxMeta = (validatedOverride || isManualOverride) ? null : resolveAppxMeta(app.id, executable);
     if (appxMeta) {
       const msixArgs = [...baseArgs, ...extraArgs];
       return launchMsixWithRescan({ appId: app.id, initialMeta: appxMeta, mode, msixArgs, mergedEnv });
+    }
+
+    const isElectronGui = template.adapter === 'electron-launch';
+    const guiJobLaunchFn = augmentation?.windowsJobHandle?.launchInJob || augmentation?.windowsJobHandle?.launchSuspendedInJob;
+    const spawnElectronGuiTarget = (targetExe, targetArgs) => {
+      if (isElectronGui && !validatedOverride && platform === 'win32' && typeof guiJobLaunchFn === 'function') {
+        const spawnCwd = /[\\/]/.test(targetExe) ? path.win32.dirname(targetExe) : undefined;
+        const launched = guiJobLaunchFn({
+          command: targetExe,
+          args: targetArgs,
+          cwd: spawnCwd,
+          env: mergedEnv,
+          newConsole: false,
+          isGui: true,
+        });
+        if (launched && typeof launched.then === 'function') {
+          return launched.then(child => {
+            if (targetExe && child && typeof child === 'object') {
+              try { child.dingtuTargetExecutable = targetExe; } catch {}
+            }
+            return child;
+          });
+        }
+        if (targetExe && launched && typeof launched === 'object') {
+          try { launched.dingtuTargetExecutable = targetExe; } catch {}
+        }
+        return launched;
+      }
+      const child = spawnSafe(targetExe, targetArgs, {
+        shell: false,
+        windowsHide: !isElectronGui,
+        env: mergedEnv,
+        stdio: 'ignore',
+        detached: isElectronGui,
+      });
+      if (isElectronGui) { try { child.unref?.(); } catch {} }
+      if (targetExe && child && typeof child === 'object') {
+        try { child.dingtuTargetExecutable = targetExe; } catch {}
+      }
+      return child;
+    };
+
+    if (
+      platform === 'win32'
+      && MSIX_PACKAGE_SPECS[app.id]
+      && !validatedOverride
+      && !isManualOverride
+      && (!pathLike(executable) || /[\\/]WindowsApps[\\/]/i.test(executable))
+    ) {
+      const msixArgs = [...baseArgs, ...extraArgs];
+      return (async () => {
+        const scannedMeta = await detectWindowsAppxPackage(app.id);
+        if (scannedMeta) {
+          detectedMeta.set(app.id, scannedMeta);
+          detectedPaths.set(app.id, scannedMeta.executablePath);
+          persistDetectedEntry(app.id, {
+            path: scannedMeta.executablePath,
+            kind: 'appx',
+            aumid: scannedMeta.aumid,
+            packageFamilyName: scannedMeta.packageFamilyName,
+            appId: scannedMeta.appId,
+            executionAlias: scannedMeta.executionAlias,
+          });
+          return launchMsixWithRescan({ appId: app.id, initialMeta: scannedMeta, mode, msixArgs, mergedEnv });
+        }
+        const regCandidate = await detectViaWindowsRegistry(app.id);
+        const regPath = regCandidate
+          && !isForbiddenDetectedShellPath(regCandidate)
+          && !/[\\/]WindowsApps[\\/]/i.test(regCandidate)
+          ? regCandidate
+          : null;
+        const shortcutCandidate = regPath ? null : await detectViaShortcutsOrRunningProcess(app.id);
+        const foundExe = regPath || (
+          shortcutCandidate
+            && !isForbiddenDetectedShellPath(shortcutCandidate)
+            && !/[\\/]WindowsApps[\\/]/i.test(shortcutCandidate)
+            ? shortcutCandidate
+            : null
+        );
+        if (foundExe) {
+          detectedMeta.delete(app.id);
+          detectedPaths.set(app.id, foundExe);
+          persistDetectedEntry(app.id, { path: foundExe, kind: 'exe' });
+          return spawnElectronGuiTarget(foundExe, msixArgs);
+        }
+        throwFail(
+          'APP_NOT_INSTALLED',
+          `未在本机检测到已安装的 ${app.name || app.id}，请先安装应用或在工作台中手动指定启动路径。`,
+        );
+      })();
     }
 
     const effectiveProxyPort = (() => {
@@ -1516,7 +2018,8 @@ export function createAppLauncher({
         .replace(/[\r\n\u0000%&|<>^"]/g, '')
         .slice(0, 48);
       const windowTitle = `定途 · ${safeTitle || app.id}`;
-      const allArgs = [...baseArgs, ...extraArgs];
+      const allArgs = validatedOverride ? validatedOverride.args : [...baseArgs, ...extraArgs];
+      const launchTargetExe = validatedOverride ? validatedOverride.command : executable;
       const launchCwd = resolveInteractiveCwd(env, 'win32', exists);
       const escapeBatchValue = value => String(value ?? '').replace(/[\r\n\u0000]/g, '').replace(/%/g, '%%');
       const escapeBatchEcho = value => String(value ?? '')
@@ -1549,8 +2052,8 @@ export function createAppLauncher({
         .filter(key => safeAugmentationEnvKeys.has(key) || allowedEnv.has(key))
         .map(key => `set "${key}=${escapeBatchValue(mergedEnv[key])}"`);
       const cmdInvoke = allArgs.length
-        ? `call ${quoteBatchArg(executable)} ${allArgs.map(quoteBatchArg).join(' ')}`
-        : `call ${quoteBatchArg(executable)}`;
+        ? `call ${quoteBatchArg(launchTargetExe)} ${allArgs.map(quoteBatchArg).join(' ')}`
+        : `call ${quoteBatchArg(launchTargetExe)}`;
       const batchLines = [
         '@echo off',
         'chcp 65001 >nul',
@@ -1582,6 +2085,16 @@ export function createAppLauncher({
       const cmdPath = path.join(launchRootDir, cmdFileName);
       writeFile(cmdPath, batchContent, { encoding: 'utf8', mode: 0o700 });
 
+      const launchJobFn = augmentation?.windowsJobHandle?.launchInJob || augmentation?.windowsJobHandle?.launchSuspendedInJob;
+      if (typeof launchJobFn === 'function') {
+        return launchJobFn({
+          command: 'cmd.exe',
+          args: ['/k', 'call', cmdPath],
+          cwd: launchCwd || undefined,
+          env: mergedEnv,
+          newConsole: true,
+        });
+      }
       const child = spawnSafe(
         'cmd.exe',
         ['/c', 'start', '""', 'cmd.exe', '/k', 'call', `"${cmdPath}"`],
@@ -1601,13 +2114,33 @@ export function createAppLauncher({
     }
 
     if (platform === 'darwin' && template.adapter === 'env-launch' && augmentation?.interactiveTerminal !== false) {
-      const allArgs = [...baseArgs, ...extraArgs];
+      const allArgs = validatedOverride ? validatedOverride.args : [...baseArgs, ...extraArgs];
+      const launchTargetExe = validatedOverride ? validatedOverride.command : executable;
       const launchCwd = resolveInteractiveCwd(env, 'darwin', exists);
+      const isCageTracked = Boolean(augmentation?.cageTracked || validatedOverride?.command === '/usr/bin/sandbox-exec');
+      if (isCageTracked) {
+        const child = spawnSafe(launchTargetExe, allArgs, {
+          shell: false,
+          windowsHide: true,
+          detached: true,
+          ...(launchCwd ? { cwd: launchCwd } : {}),
+          env: mergedEnv,
+          stdio: 'ignore',
+        });
+        try {
+          if (Number.isSafeInteger(child?.pid) && child.pid > 0) {
+            child.dingtuProcessGroupId = child.pid;
+          }
+          child.dingtuShellActivated = true;
+          child.unref?.();
+        } catch {}
+        return child;
+      }
       const envPrefix = Object.keys(mergedEnv)
         .filter(key => safeAugmentationEnvKeys.has(key))
         .map(key => `${key}=${posixSingleQuote(mergedEnv[key])}`)
         .join(' ');
-      const execCmd = [posixSingleQuote(executable), ...allArgs.map(posixSingleQuote)].join(' ');
+      const execCmd = [posixSingleQuote(launchTargetExe), ...allArgs.map(posixSingleQuote)].join(' ');
       const darwinStripCmds = augmentation?.stripDingtuProxyOnly
         ? [
             ...(stripKeys.length ? [`unset ${stripKeys.join(' ')}`] : []),
@@ -1635,19 +2168,26 @@ export function createAppLauncher({
       return child;
     }
 
-    const isElectronGui = template.adapter === 'electron-launch';
-    const child = spawnSafe(executable, [...baseArgs, ...extraArgs], {
-      shell: false,
-      windowsHide: !isElectronGui,
-      env: mergedEnv,
-      stdio: 'ignore',
-      detached: isElectronGui,
-    });
-    if (isElectronGui) { try { child.unref?.(); } catch {} }
-    return child;
+    const spawnExe = validatedOverride ? validatedOverride.command : executable;
+    const spawnArgs = validatedOverride ? validatedOverride.args : [...baseArgs, ...extraArgs];
+    return spawnElectronGuiTarget(spawnExe, spawnArgs);
   }
 
-  return Object.freeze({ detect, plan, launch, launchWithSafeContext });
+  function resolveCommandPath(app) {
+    try {
+      const { template, argv } = validateApp(app);
+      const cachedEntry = pathStore?.get?.(app.id);
+      const rawExecutable = (cachedEntry?.source === 'manual' ? cachedEntry.path : null)
+        || detectedPaths.get(app.id)
+        || cachedEntry?.path
+        || resolveExecutableCommand(argv[0], template.detect?.names, app.id);
+      return rawExecutable || argv[0];
+    } catch {
+      return null;
+    }
+  }
+
+  return Object.freeze({ detect, plan, launch, launchWithSafeContext, resolveCommandPath });
 }
 
 export { resolveEnvironment };

@@ -35,7 +35,7 @@ const readArgs = (kind, args) => {
  * factory must be the fixed-path control client; no renderer object is passed
  * into this module. The store is an OS-backed device-session store.
  */
-export function createDeviceAuthHost({ platform, appVersion = '0.3.2', deviceName = '定途桌面端', store, createClient, openExternal, onSessionInvalid, onSessionRefreshed, onAudit, onTelemetryEvent = null, onLatencySample = null, startLoopback = startPkceLoopback, now = Date.now, keyPair, callbackTimeoutMs, tunnelMinAccessTtlMs = 180_000 } = {}) {
+export function createDeviceAuthHost({ platform, appVersion = '0.3.3', deviceName = '定途桌面端', store, createClient, openExternal, onSessionInvalid, onSessionRefreshed, onAudit, onTelemetryEvent = null, onLatencySample = null, startLoopback = startPkceLoopback, now = Date.now, keyPair, callbackTimeoutMs, tunnelMinAccessTtlMs = 180_000 } = {}) {
   if (!platforms.has(platform) || typeof appVersion !== 'string' || !appVersion || typeof deviceName !== 'string' || !deviceName.trim() || !store || typeof store.load !== 'function' || typeof store.save !== 'function' || typeof store.clear !== 'function' || typeof store.available !== 'function' || typeof createClient !== 'function' || typeof openExternal !== 'function') throw fail('DEVICE_AUTH_CONFIGURATION_INVALID');
   if ((onSessionInvalid !== undefined && typeof onSessionInvalid !== 'function')
       || (onSessionRefreshed !== undefined && typeof onSessionRefreshed !== 'function')
@@ -521,12 +521,19 @@ export function createDeviceAuthHost({ platform, appVersion = '0.3.2', deviceNam
     if (closed || callEpoch !== epoch || !record || record.device.id !== deviceId) throw fail('AUTH_REQUIRED', '设备会话已结束。');
     return clone(value);
   }
-  async function sendTunnelHeartbeat({ configRevision = null, localProxyState = 'unknown', errorCode = null, environmentMode = undefined, timeoutMs, skipRefresh = false } = {}) {
+  async function sendTunnelHeartbeat({ configRevision = null, localProxyState = 'unknown', errorCode = null, environmentMode = undefined, pinnedExitAllocationIds = undefined, timeoutMs, skipRefresh = false } = {}) {
     if (closed) return { ok: false, skipped: true, reason: 'closed' };
     if (!heartbeatStates.has(localProxyState)) return { ok: false, skipped: true, reason: 'invalid_state' };
     const safeEnvironmentMode = typeof environmentMode === 'string' && ['safe_tunnel', 'own_network'].includes(environmentMode)
       ? environmentMode
       : undefined;
+    const safePinnedIds = Array.isArray(pinnedExitAllocationIds)
+      ? [...new Set(
+        pinnedExitAllocationIds
+          .filter(v => typeof v === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(v.trim()))
+          .map(v => v.trim().toLowerCase()),
+      )].slice(0, 16)
+      : null;
     if (!skipRefresh) {
       await ready;
       if (closed || !record) return { ok: false, skipped: true, reason: 'signed_out' };
@@ -564,6 +571,7 @@ export function createDeviceAuthHost({ platform, appVersion = '0.3.2', deviceNam
         localProxyState,
         errorCode: safeErrorCode,
         ...(safeEnvironmentMode ? { environmentMode: safeEnvironmentMode } : {}),
+        ...(safePinnedIds && safePinnedIds.length > 0 ? { pinnedExitAllocationIds: safePinnedIds } : {}),
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       });
     };

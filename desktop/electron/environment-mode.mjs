@@ -14,6 +14,7 @@ export function createEnvironmentModeController({
   platform = process.platform,
   stopTunnel = async () => {},
   closeBrowsers = async () => {},
+  onModeChange = null,
   onAudit = () => {},
 } = {}) {
   if (!ENVIRONMENT_MODES.includes(initialMode)) {
@@ -66,6 +67,7 @@ export function createEnvironmentModeController({
         exitGeo = null;
       }
       mode = nextMode;
+      try { onModeChange?.({ from: previous, to: nextMode }); } catch {}
       audit('environment_mode_changed', { from: previous, to: nextMode });
       return snapshot();
     });

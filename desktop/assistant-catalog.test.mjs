@@ -12,3 +12,43 @@ test('catalog accepts operator-defined account rotation metadata and websocket p
 
 test('catalog rejects operator templates that contain arbitrary scripts, unknown proxy variables or unsafe account modes',()=>{for(const mutate of [x=>{x.apps[0].platforms.linux.launch.env.PATH='{{local.path}'},x=>{x.apps[0].platforms.linux.launch.env.WS_PROXY='https://operator.example'},x=>{x.apps[0].platforms.linux.account={provider:'x',mode:'shell',rotation:'request-boundary',restart:'required'}},x=>{x.apps[0].platforms.linux.launch.argv=['powershell','-Command','evil'] }]){const copy=structuredClone(good);copy.apps[0].platforms.linux={status:'beta',adapter:'app-server',templateRevision:2,detect:null,launch:{kind:'exec',argv:['codex'],env:{HTTP_PROXY:'{{local.http}}'}},packageName:null,openUri:null,verifiedAt:null,verifiedClientVersion:null,notes:'test'};mutate(copy);assert.throws(()=>api.normalize(copy,'linux'));}});
 test('catalog rejects unsafe URLs, ids, checksums and malformed templates',()=>{const escapedName=structuredClone(good);escapedName.apps[0].name='<img src=x onerror=alert(1)>';assert.equal(api.normalize(escapedName,'linux').apps[0].name,escapedName.apps[0].name);for(const mutate of [x=>{x.apps[0].officialUrl='javascript:alert(1)'},x=>{x.apps[0].logo.sha256='short'},x=>{x.apps[0].platforms.linux.status='verified'},x=>{x.apps[0].platforms.linux.launch={kind:'exec',argv:['sh -c evil'],env:{}}}]){const copy=structuredClone(good);mutate(copy);assert.throws(()=>api.normalize(copy,'linux'));}});
+
+test('previewApps orders all 17 apps into the 5 official product families and normalize sorts remote apps into family order',()=>{
+  const families=api.productFamilies();
+  assert.deepEqual(families.map(f=>f.label),[
+    'Anthropic · Claude',
+    'OpenAI · Codex & ChatGPT',
+    'Google · Antigravity & Gemini',
+    'xAI · Grok',
+    'AI 编程 IDE & 智能体',
+  ]);
+  const expectedOrder=[
+    'claude-desktop','claude-code','claude',
+    'codex-desktop','codex','chatgpt',
+    'antigravity','gemini-cli','gemini-web',
+    'grok','grok-cli',
+    'cursor','windsurf','copilot','kiro','manus','metamuse',
+  ];
+  const preview=api.previewApps();
+  assert.equal(preview.length,17);
+  assert.deepEqual(preview.map(a=>a.id),expectedOrder);
+  assert.equal(preview[0].familyLabel,'Anthropic · Claude');
+  assert.equal(preview[3].familyLabel,'OpenAI · Codex & ChatGPT');
+  assert.equal(preview[6].familyLabel,'Google · Antigravity & Gemini');
+  assert.equal(preview[9].familyLabel,'xAI · Grok');
+  assert.equal(preview[11].familyLabel,'AI 编程 IDE & 智能体');
+
+  const shuffled=structuredClone(good);
+  shuffled.platform='windows';
+  shuffled.apps=[...expectedOrder].reverse().map(appId=>({
+    appId,
+    name:appId,
+    category:'coding',
+    featured:false,
+    officialUrl:'https://example.com/'+appId,
+    logo:{assetId:'openai',sha256:'b'.repeat(64),mime:'image/png'},
+    platforms:{windows:template,macos:template,linux:template,ios:template,android:template},
+  }));
+  const normalized=api.normalize(shuffled,'windows');
+  assert.deepEqual(normalized.apps.map(a=>a.id),expectedOrder);
+});

@@ -532,7 +532,7 @@ export function createControlClient({ baseUrl, fetch: fetchImpl = directFetch, t
     },
     async getTunnelConfig() { return request(CLIENT_PATHS.tunnelConfig); },
     getLastExitPoolDigest() { return lastExitPoolDigest; },
-    async heartbeat({ deviceId, clientVersion, configRevision = null, localProxyState = 'unknown', errorCode = null, environmentMode, timeoutMs: requestTimeoutMs } = {}) {
+    async heartbeat({ deviceId, clientVersion, configRevision = null, localProxyState = 'unknown', errorCode = null, environmentMode, pinnedExitAllocationIds = undefined, timeoutMs: requestTimeoutMs } = {}) {
       id(deviceId, '设备编号');
       if (typeof clientVersion !== 'string' || !/^[0-9A-Za-z.+_-]{1,64}$/.test(clientVersion)) fail('VALIDATION_ERROR', '客户端版本无效。');
       if (!validConfigRevision(configRevision)) fail('VALIDATION_ERROR', '配置版本无效。');
@@ -542,11 +542,30 @@ export function createControlClient({ baseUrl, fetch: fetchImpl = directFetch, t
           fail('VALIDATION_ERROR', '连接环境模式无效。');
         }
       }
+      let cleanPinnedIds = null;
+      if (pinnedExitAllocationIds !== undefined && pinnedExitAllocationIds !== null) {
+        if (!Array.isArray(pinnedExitAllocationIds)) fail('VALIDATION_ERROR', '固定出口标识列表无效。');
+        const seenPinned = new Set();
+        const normalizedPinned = [];
+        for (const rawAlloc of pinnedExitAllocationIds) {
+          if (typeof rawAlloc !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(rawAlloc.trim())) {
+            fail('VALIDATION_ERROR', '固定出口标识格式无效。');
+          }
+          const clean = rawAlloc.trim().toLowerCase();
+          if (!seenPinned.has(clean)) {
+            seenPinned.add(clean);
+            normalizedPinned.push(clean);
+            if (normalizedPinned.length >= 16) break;
+          }
+        }
+        if (normalizedPinned.length > 0) cleanPinnedIds = normalizedPinned;
+      }
       const res = await request(CLIENT_PATHS.tunnelHeartbeat, { method: 'POST', timeoutMs: requestTimeoutMs, returnMeta: true, body: {
         deviceId, clientVersion: clientVersion.trim(), configRevision,
         localProxy: { host: LOCAL_PROXY.host, port: LOCAL_PROXY.port, state: localProxyState },
         errorCode: errorCode ?? null,
         ...(typeof environmentMode === 'string' ? { environmentMode } : {}),
+        ...(cleanPinnedIds ? { pinnedExitAllocationIds: cleanPinnedIds } : {}),
       } });
       if (res && typeof res === 'object' && 'data' in res) {
         if (res.exitPoolDigest) {

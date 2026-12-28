@@ -125,3 +125,101 @@ test('app launch path store invalidates stale WindowsApps appx path even when st
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('app launch path store evicts poisoned detected shell wrapper / non-appx WindowsApps entries on load & get while keeping manual overrides', async () => {
+  const { FORBIDDEN_DETECTED_SHELL_EXES, isForbiddenDetectedShellPath } = await import('./app-launch-paths.mjs');
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'dingtu-poison-'));
+  try {
+    const storeFile = path.join(tmp, 'app-launch-paths.json');
+    const psExe = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
+    const rawWinAppsExe = 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1209.2770.0_x64__2p2nqsd0c76g0\\app\\ChatGPT.exe';
+    const validAntigravityExe = path.join(tmp, 'Antigravity.exe');
+    const customCmdWrapper = path.join(tmp, 'CustomWrapper.cmd');
+    writeFileSync(validAntigravityExe, 'MZ');
+    writeFileSync(customCmdWrapper, '@echo off');
+
+    assert.equal(isForbiddenDetectedShellPath(psExe), true);
+    assert.equal(isForbiddenDetectedShellPath('D:\\cc\\cxapp.ps1'), true);
+    assert.equal(isForbiddenDetectedShellPath(validAntigravityExe), false);
+
+    // Seed poisoned detected entries + valid manual override + valid detected entry
+    writeFileSync(storeFile, JSON.stringify({
+      version: 1,
+      scannedAt: '2026-12-12T18:09:23.788Z',
+      entries: {
+        'codex-desktop': {
+          path: psExe,
+          source: 'detected',
+          kind: 'exe',
+          updatedAt: '2026-12-12T18:09:23.788Z',
+        },
+        'claude-desktop': {
+          path: 'C:\\Program Files\\WindowsApps\\Claude_1.0.0_x64__pzs8sxrjxfjjc\\app\\Claude.exe',
+          source: 'detected',
+          kind: 'exe',
+          updatedAt: '2026-12-12T18:09:23.788Z',
+        },
+        antigravity: {
+          path: validAntigravityExe,
+          source: 'detected',
+          kind: 'exe',
+          updatedAt: '2026-12-12T18:09:23.788Z',
+        },
+        cursor: {
+          path: customCmdWrapper,
+          source: 'manual',
+          kind: 'exe',
+          updatedAt: '2026-12-12T18:09:23.788Z',
+        },
+      },
+    }, null, 2));
+
+    const store = createAppLaunchPathStore({
+      filePath: storeFile,
+      platform: 'win32',
+      exists: p => [storeFile, psExe, rawWinAppsExe, validAntigravityExe, customCmdWrapper, 'C:\\Program Files\\WindowsApps\\Claude_1.0.0_x64__pzs8sxrjxfjjc\\app\\Claude.exe'].includes(p),
+      stat: () => ({ isFile: () => true, isDirectory: () => false }),
+    });
+
+    assert.equal(store.get('codex-desktop'), null, 'poisoned powershell.exe detected entry must be evicted');
+    assert.equal(store.getRaw('codex-desktop'), null, 'evicted entry must also be purged from raw entries');
+    assert.equal(store.get('claude-desktop'), null, 'raw WindowsApps exe without appx metadata must be evicted');
+    assert.equal(store.get('antigravity')?.path, validAntigravityExe);
+    assert.equal(store.get('cursor')?.path, customCmdWrapper, 'valid manual override must remain intact');
+
+    // Disk file must have scrubbed the poisoned entries immediately during load()
+    const scrubbedOnDisk = JSON.parse(readFileSync(storeFile, 'utf8'));
+    assert.equal(scrubbedOnDisk.entries['codex-desktop'], undefined);
+    assert.equal(scrubbedOnDisk.entries['claude-desktop'], undefined);
+    assert.equal(scrubbedOnDisk.entries.antigravity?.path, validAntigravityExe);
+
+    // setDetected rejects all FORBIDDEN_DETECTED_SHELL_EXES and non-appx WindowsApps paths
+    for (const shellExe of FORBIDDEN_DETECTED_SHELL_EXES) {
+      assert.equal(store.setDetected('codex-desktop', { path: `C:\\Windows\\System32\\${shellExe}`, kind: 'exe' }), null);
+    }
+    assert.equal(store.setDetected('codex-desktop', { path: rawWinAppsExe, kind: 'exe' }), null);
+
+    // LocalAppData WindowsApps alias stored without kind='appx' and CLI .cmd wrappers are also poisoned for MSIX GUI apps
+    const localAliasExe = 'C:\\Users\\Demo\\AppData\\Local\\Microsoft\\WindowsApps\\OpenAI.Codex_2p2nqsd0c76g0\\chatgpt-desktop.exe';
+    const npmCodexCmd = 'C:\\Users\\Demo\\AppData\\Roaming\\npm\\codex.cmd';
+    writeFileSync(storeFile, JSON.stringify({
+      version: 1,
+      entries: {
+        'codex-desktop': { path: npmCodexCmd, source: 'detected', kind: 'exe', updatedAt: '2026-12-12T19:00:00Z' },
+        'claude-desktop': { path: localAliasExe, source: 'detected', kind: 'exe', updatedAt: '2026-12-12T19:00:00Z' },
+      },
+    }, null, 2));
+    const store2 = createAppLaunchPathStore({
+      filePath: storeFile,
+      platform: 'win32',
+      exists: p => [storeFile, localAliasExe, npmCodexCmd].includes(p),
+      stat: () => ({ isFile: () => true, isDirectory: () => false }),
+    });
+    assert.equal(store2.get('codex-desktop'), null, 'CLI .cmd wrapper must be evicted from MSIX desktop store');
+    assert.equal(store2.get('claude-desktop'), null, 'WindowsApps alias with kind=exe must be evicted from MSIX desktop store');
+    assert.equal(store2.setDetected('codex-desktop', { path: npmCodexCmd, kind: 'exe' }), null);
+    assert.equal(store2.setDetected('codex-desktop', { path: localAliasExe, kind: 'exe' }), null);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

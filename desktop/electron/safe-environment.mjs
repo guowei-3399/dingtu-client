@@ -159,6 +159,35 @@ export const SAFE_LAUNCH_PROFILE_ENV_KEYS = Object.freeze([
   'XDG_CONFIG_HOME',
 ]);
 
+export const CLAUDE_DESKTOP_FORBIDDEN_CLI_SWITCHES = Object.freeze([
+  'remote-debugging-port',
+  'remote-debugging-pipe',
+  'ignore-certificate-errors',
+  'ignore-certificate-errors-spki-list',
+  'host-resolver-rules',
+  'host-rules',
+  'disable-web-security',
+  'log-net-log',
+  'net-log-capture-mode',
+  'ssl-key-log-file',
+  'renderer-cmd-prefix',
+  'utility-cmd-prefix',
+  'gpu-launcher',
+  'zygote-cmd-prefix',
+]);
+
+/**
+ * Returns true if `arg` passes a switch blocked by Claude Desktop 4.23118.0+.
+ */
+export function isClaudeDesktopForbiddenCliSwitch(arg) {
+  if (typeof arg !== 'string') return false;
+  const trimmed = arg.trim();
+  if (!trimmed.startsWith('-')) return false;
+  const normalized = trimmed.replace(/^-+/, '').toLowerCase();
+  if (!normalized) return false;
+  return CLAUDE_DESKTOP_FORBIDDEN_CLI_SWITCHES.some(sw => normalized.startsWith(sw));
+}
+
 export const SAFE_LAUNCH_RELAY_ENV_KEYS = Object.freeze([
   'ANTHROPIC_BASE_URL',
   'OPENAI_BASE_URL',

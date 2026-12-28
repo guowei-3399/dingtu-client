@@ -43,39 +43,70 @@
     kiro:{icon:'spark',color:'purple'},
     'grok-cli':{icon:'terminal',color:'orange'},
   });
+  const PRODUCT_FAMILIES=Object.freeze([
+    Object.freeze({id:'anthropic',label:'Anthropic · Claude',appIds:Object.freeze(['claude-desktop','claude-code','claude'])}),
+    Object.freeze({id:'openai',label:'OpenAI · Codex & ChatGPT',appIds:Object.freeze(['codex-desktop','codex','chatgpt'])}),
+    Object.freeze({id:'google',label:'Google · Antigravity & Gemini',appIds:Object.freeze(['antigravity','gemini-cli','gemini-web'])}),
+    Object.freeze({id:'xai',label:'xAI · Grok',appIds:Object.freeze(['grok','grok-cli'])}),
+    Object.freeze({id:'ide_agents',label:'AI 编程 IDE & 智能体',appIds:Object.freeze(['cursor','windsurf','copilot','kiro','manus','metamuse'])}),
+  ]);
+  const FAMILY_META_BY_APP_ID=(()=>{
+    const map=Object.create(null);
+    let order=0;
+    for(const family of PRODUCT_FAMILIES){
+      for(const appId of family.appIds){
+        map[appId]=Object.freeze({familyId:family.id,familyLabel:family.label,order:order++});
+      }
+    }
+    return Object.freeze(map);
+  })();
+  const familyMetaForApp=(appId,fallbackIndex=0)=>FAMILY_META_BY_APP_ID[appId]||{familyId:'ide_agents',familyLabel:'AI 编程 IDE & 智能体',order:1000+fallbackIndex};
   function normalize(payload,platform){
     if(!payload||payload.data_source!=='real'||!Number.isSafeInteger(payload.catalogRevision)||payload.catalogRevision<1||typeof payload.generatedAt!=='string'||!Number.isFinite(Date.parse(payload.generatedAt))||typeof payload.checksum!=='string'||!/^[0-9a-f]{64}$/.test(payload.checksum)||payload.platform!==platform||!Array.isArray(payload.apps))throw new Error('CATALOG_INVALID');
     const seen=new Set();
-    const apps=payload.apps.map(item=>{
+    const apps=payload.apps.map((item,idx)=>{
       if(!item||!safeId(item.appId)||seen.has(item.appId)||!text(item.name,160)||!CATEGORY.includes(item.category)||typeof item.featured!=='boolean'||!item.logo||!safeId(item.logo.assetId)||!/^[0-9a-f]{64}$/.test(item.logo.sha256)||!ASSET_MIME[item.logo.mime]||!https(item.officialUrl)||!item.platforms)throw new Error('CATALOG_INVALID');
       seen.add(item.appId);const template=validateTemplate(item.platforms[platform]);const status=template.status;if(status==='hidden')return null;
       const mode=status==='verified'?'verified':status==='beta'?'beta':'unverified';
       const preset=VISUAL_PRESETS[item.appId]||{icon:'grid',color:'blue'};
-      return {id:item.appId,name:item.name,short:item.name,category:item.category==='coding'?'编程':item.category==='task'?'任务':'通用',brand:item.logo.assetId,icon:preset.icon,color:preset.color,mode,mobile:platform==='ios'||platform==='android',copy:template.notes,featured:item.featured,platformStatus:status,officialUrl:item.officialUrl,logoMime:item.logo.mime,logoSha256:item.logo.sha256,adapter:template.adapter,templateRevision:template.templateRevision,account:template.account??null,template,platforms:{[platform]:template}};
-    }).filter(Boolean);
+      const family=familyMetaForApp(item.appId,idx);
+      return {id:item.appId,name:item.name,short:item.name,category:item.category==='coding'?'编程':item.category==='task'?'任务':'通用',familyId:family.familyId,familyLabel:family.familyLabel,brand:item.logo.assetId,icon:preset.icon,color:preset.color,mode,mobile:platform==='ios'||platform==='android',copy:template.notes,featured:item.featured,platformStatus:status,officialUrl:item.officialUrl,logoMime:item.logo.mime,logoSha256:item.logo.sha256,adapter:template.adapter,templateRevision:template.templateRevision,account:template.account??null,template,platforms:{[platform]:template}};
+    }).filter(Boolean).sort((a,b)=>{
+      const oa=familyMetaForApp(a.id,0).order;
+      const ob=familyMetaForApp(b.id,0).order;
+      return oa-ob;
+    });
     const out={data_source:'real',catalogRevision:payload.catalogRevision,generatedAt:payload.generatedAt,checksum:payload.checksum,platform,apps:Object.freeze(apps)};
     if(payload.clientRelease!==undefined)out.clientRelease=payload.clientRelease?clone(payload.clientRelease):null;
     return Object.freeze(out);
   }
   const previewApps=[
-    // Retained 17 Core AI Apps & Containers (100% Cockpit Parity)
-    ['antigravity','Antigravity','coding','gemini','https://antigravity.google/',false,'spark','blue'],
-    ['codex','Codex','coding','openai','https://github.com/openai/codex',false,'terminal','blue'],
-    ['codex-desktop','Codex Desktop','coding','openai','https://chatgpt.com/codex',false,'code','blue'],
-    ['copilot','GitHub Copilot','coding','copilot','https://github.com/features/copilot',false,'code','purple'],
-    ['windsurf','Windsurf','coding',null,'https://windsurf.com/',false,'cursor','cyan'],
-    ['kiro','Kiro','coding',null,'https://kiro.dev/',false,'spark','purple'],
-    ['cursor','Cursor','coding','cursor','https://cursor.com/downloads',false,'cursor','blue'],
-    ['grok-cli','Grok CLI','coding','grok','https://grok.com/',false,'terminal','orange'],
-    ['claude-code','Claude Code','coding','claude','https://code.claude.com/docs/en/overview',false,'terminal','orange'],
-    ['gemini-cli','Gemini CLI','coding','gemini','https://geminicli.com/',false,'terminal','blue'],
+    // Retained 17 Core AI Apps & Containers ordered by 5 Official Product Families
+    // 1. Anthropic · Claude
     ['claude-desktop','Claude Desktop','general','claude','https://claude.ai/download',false,'spark','orange'],
-    ['metamuse','Meta Muse','task','meta','https://muse.ai/',true,'spark','blue'],
-    ['manus','Manus','task','manus','https://manus.im/',true,'layers','purple'],
-    ['chatgpt','ChatGPT','general','openai','https://chatgpt.com/',true,'spark','green'],
+    ['claude-code','Claude Code','coding','claude','https://code.claude.com/docs/en/overview',false,'terminal','orange'],
     ['claude','Claude Web','general','claude','https://claude.ai/',true,'spark','orange'],
+    // 2. OpenAI · Codex & ChatGPT
+    ['codex-desktop','Codex Desktop','coding','openai','https://chatgpt.com/codex',false,'code','blue'],
+    ['codex','Codex','coding','openai','https://github.com/openai/codex',false,'terminal','blue'],
+    ['chatgpt','ChatGPT','general','openai','https://chatgpt.com/',true,'spark','green'],
+    // 3. Google · Antigravity & Gemini
+    ['antigravity','Antigravity','coding','gemini','https://antigravity.google/',false,'spark','blue'],
+    ['gemini-cli','Gemini CLI','coding','gemini','https://geminicli.com/',false,'terminal','blue'],
     ['gemini-web','Gemini','general','gemini','https://gemini.google.com/',true,'spark','blue'],
-    ['grok','Grok','general','grok','https://grok.com/',true,'spark','purple']
-  ].map(([id,name,category,brand,officialUrl,mobile,icon,color])=>({id,name,short:name,category:category==='coding'?'编程':category==='task'?'任务':'通用',brand,icon:icon||'grid',color:color||'blue',mode:'unverified',mobile,copy:id==='metamuse'?'Windows 安全独立应用容器 (https://muse.ai/) · macOS 双态适配':'独立实例目录隔离 · 支持账号快速切换与多开',featured:['antigravity','claude-code','claude-desktop','codex','cursor','windsurf','kiro','metamuse','chatgpt','grok'].includes(id),platformStatus:'unverified',officialUrl,logoMime:brand?(['cursor','copilot','meta','manus'].includes(brand)?'image/svg+xml':'image/png'):'',logoSha256:'',adapter:'https-web',templateRevision:1,template:null}));
-  root.AssistantCatalog=Object.freeze({platforms:Object.freeze(PLATFORMS),normalize,previewApps:()=>clone(previewApps),assetPath(app){if(!app||!safeId(app.brand)||!BUNDLED_LOGO_BRANDS.has(app.brand))return null;const ext=ASSET_MIME[app.logoMime]||(['cursor','copilot','meta','manus'].includes(app.brand)?'svg':'png');return `./assets/app-logos/${app.brand}.${ext}`;}});
+    // 4. xAI · Grok
+    ['grok','Grok','general','grok','https://grok.com/',true,'spark','purple'],
+    ['grok-cli','Grok CLI','coding','grok','https://grok.com/',false,'terminal','orange'],
+    // 5. AI 编程 IDE & 智能体
+    ['cursor','Cursor','coding','cursor','https://cursor.com/downloads',false,'cursor','blue'],
+    ['windsurf','Windsurf','coding',null,'https://windsurf.com/',false,'cursor','cyan'],
+    ['copilot','GitHub Copilot','coding','copilot','https://github.com/features/copilot',false,'code','purple'],
+    ['kiro','Kiro','coding',null,'https://kiro.dev/',false,'spark','purple'],
+    ['manus','Manus','task','manus','https://manus.im/',true,'layers','purple'],
+    ['metamuse','Meta Muse','task','meta','https://muse.ai/',true,'spark','blue']
+  ].map(([id,name,category,brand,officialUrl,mobile,icon,color],idx)=>{
+    const family=familyMetaForApp(id,idx);
+    return {id,name,short:name,category:category==='coding'?'编程':category==='task'?'任务':'通用',familyId:family.familyId,familyLabel:family.familyLabel,brand,icon:icon||'grid',color:color||'blue',mode:'unverified',mobile,copy:id==='metamuse'?'Windows 安全独立应用容器 (https://muse.ai/) · macOS 双态适配':'独立实例目录隔离 · 支持账号快速切换与多开',featured:['antigravity','claude-code','claude-desktop','codex','cursor','windsurf','kiro','metamuse','chatgpt','grok'].includes(id),platformStatus:'unverified',officialUrl,logoMime:brand?(['cursor','copilot','meta','manus'].includes(brand)?'image/svg+xml':'image/png'):'',logoSha256:'',adapter:'https-web',templateRevision:1,template:null};
+  });
+  root.AssistantCatalog=Object.freeze({platforms:Object.freeze(PLATFORMS),productFamilies:()=>clone(PRODUCT_FAMILIES),normalize,previewApps:()=>clone(previewApps),assetPath(app){if(!app||!safeId(app.brand)||!BUNDLED_LOGO_BRANDS.has(app.brand))return null;const ext=ASSET_MIME[app.logoMime]||(['cursor','copilot','meta','manus'].includes(app.brand)?'svg':'png');return `./assets/app-logos/${app.brand}.${ext}`;}});
 })(globalThis);

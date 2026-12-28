@@ -1326,11 +1326,11 @@ function scanClaudeCodeNative({ platform, homeDir, execMacKeychain = null }) {
     ? claudeAiOauth.refreshToken.trim()
     : null;
   const tokenExpiry = epochToIso(claudeAiOauth?.expiresAt);
+  if (!oauthToken && !refreshToken) return [];
   if (!email && claudeAiOauth?.email) email = cleanEmail(claudeAiOauth.email);
   if (!plan && claudeAiOauth?.subscriptionType) {
     plan = cleanText(claudeAiOauth.subscriptionType, 48) || null;
   }
-  if (!email && !oauthToken && !refreshToken) return [];
 
   return [{
     appId: 'claude-code',
@@ -1338,7 +1338,7 @@ function scanClaudeCodeNative({ platform, homeDir, execMacKeychain = null }) {
     label: email || 'Claude Code 本机账号',
     plan,
     source: 'local-import',
-    quotaState: (oauthToken || refreshToken) ? 'local_detected' : 'session_only',
+    quotaState: 'local_detected',
     oauthToken,
     refreshToken,
     idToken: null,

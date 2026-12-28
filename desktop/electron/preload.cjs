@@ -142,6 +142,27 @@ contextBridge.exposeInMainWorld('NoyaDesktop', Object.freeze({
         try { ipcRenderer.removeListener?.('noya:accounts-updated', wrapped); } catch {}
       };
     },
+    onClaudeStickyEvent(listener) {
+      if (typeof listener !== 'function' || typeof ipcRenderer.on !== 'function') return () => {};
+      const wrapped = (_event, payload) => {
+        try {
+          if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;
+          listener({
+            appId: typeof payload.appId === 'string' && /^[a-z0-9-]{1,32}$/.test(payload.appId) ? payload.appId : 'claude',
+            accountId: typeof payload.accountId === 'string' && /^[a-z0-9_-]{0,32}$/.test(payload.accountId) ? payload.accountId : '',
+            code: typeof payload.code === 'string' && /^[A-Z0-9_]{1,64}$/.test(payload.code) ? payload.code : 'CLAUDE_EXIT_STICKY_BROKEN',
+            reason: typeof payload.reason === 'string' && payload.reason.length <= 64 ? payload.reason : null,
+            cooldownUntil: typeof payload.cooldownUntil === 'string' && payload.cooldownUntil.length <= 64 ? payload.cooldownUntil : null,
+            regionLabel: typeof payload.regionLabel === 'string' && payload.regionLabel.length <= 64 ? payload.regionLabel : null,
+            egressIpMasked: typeof payload.egressIpMasked === 'string' && payload.egressIpMasked.length <= 64 ? payload.egressIpMasked : null,
+          });
+        } catch {}
+      };
+      ipcRenderer.on('noya:claude-sticky-event', wrapped);
+      return () => {
+        try { ipcRenderer.removeListener?.('noya:claude-sticky-event', wrapped); } catch {}
+      };
+    },
   }),
   telemetry: Object.freeze({ invoke(operation, args = {}) {
     if (typeof operation !== 'string' || !/^telemetry\.(?:status|sync)$/.test(operation)

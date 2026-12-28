@@ -14,6 +14,7 @@ import { createTelemetrySyncer,
   measureProxyHttpLatency,
   TELEMETRY_STAGES,
   extractSanitizedMainFrameCode,
+  buildSanitizedUncaughtErrorCode,
 } from './telemetry-sync.mjs';
 import { createControlClient } from './control-client.mjs';
 import { createDeviceAuthHost } from './device-auth.mjs';
@@ -694,7 +695,7 @@ test('telemetry-sync classifies LOCAL_PROXY_NOT_READY as warn and survives abrup
   await new Promise(resolve => proxyServer.close(resolve));
 });
 
-test('v0.3.2 extractSanitizedMainFrameCode extracts only built-in electron basename and line number', () => {
+test('v0.3.3 extractSanitizedMainFrameCode supports app.asar/node:* frames, classifyProcessErrorCode handles ERR_* and destroyed messages, and buildSanitizedUncaughtErrorCode stays bounded', () => {
   const err = new Error('sensitive secret path C:\\Users\\Alice\\secret.txt');
   err.stack = [
     'TypeError: sensitive secret',
@@ -702,7 +703,22 @@ test('v0.3.2 extractSanitizedMainFrameCode extracts only built-in electron basen
     '    at bar (file:///C:/Users/Alice/app/electron/production-proxy.mjs:142:9)',
   ].join('\n');
   assert.equal(extractSanitizedMainFrameCode(err), 'production-proxy.mjs.l142');
+
+  const asarErr = new Error('packaged boom');
+  asarErr.stack = 'Error: boom\n    at tick (C:\\Program Files\\Dingtu\\resources\\app.asar\\main.mjs:1460:11)';
+  assert.equal(extractSanitizedMainFrameCode(asarErr), 'main.mjs.l1460');
+
   const nodeOnlyErr = new Error('no electron frame');
   nodeOnlyErr.stack = 'Error: x\n    at baz (node:internal/process/task_queues:95:5)';
-  assert.equal(extractSanitizedMainFrameCode(nodeOnlyErr), null);
+  assert.equal(extractSanitizedMainFrameCode(nodeOnlyErr), 'node-internal-process-task_queues.l95');
+
+  assert.equal(classifyProcessErrorCode({ code: 'epipe' }), 'EPIPE');
+  assert.equal(classifyProcessErrorCode({ code: 'ERR_STREAM_DESTROYED' }), 'ERR_STREAM_DESTROYED');
+  assert.equal(classifyProcessErrorCode(new Error('Object has been destroyed')), 'ELECTRON_OBJECT_DESTROYED');
+  assert.equal(classifyProcessErrorCode(new Error('Render frame was disposed before IPC')), 'ELECTRON_FRAME_DISPOSED');
+  assert.equal(classifyProcessErrorCode(new Error('WebContents was destroyed')), 'ELECTRON_WEBCONTENTS_DESTROYED');
+
+  assert.equal(buildSanitizedUncaughtErrorCode('UNCAUGHT_EXCEPTION', 'main.mjs.l1460'), 'UNCAUGHT_MAIN_L1460');
+  assert.equal(buildSanitizedUncaughtErrorCode('UNHANDLED_REJECTION', 'node-net.l123'), 'UNHANDLED_NODE_NET_L123');
+  assert.equal(buildSanitizedUncaughtErrorCode('EPIPE', 'main.mjs.l1460'), 'EPIPE');
 });

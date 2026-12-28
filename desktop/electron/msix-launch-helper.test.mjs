@@ -14,6 +14,7 @@ import {
   getDefaultMsixJobDir,
   isAllowedMsixArg,
   isAllowedMsixExecutable,
+  isClaudeDesktopMsixExecutable,
   runMsixLaunchHelperFromArgv,
   stripForbiddenMsixEnv,
   writeMsixLaunchJob,
@@ -180,12 +181,13 @@ test('msix launch helper rejects arbitrary jobPath, non-UUID filenames, non-MSIX
     assert.equal(existsSync(spoofedReceipt), false, 'spoofed JSON receiptPath must be ignored');
     assert.equal(existsSync(path.join(tmp, `msix-receipt-${uuid}.json`)), true, 'receipt only written deterministically in allowedJobDir');
 
-    // 4. Ignores spoofed JSON receiptPath even on valid launch and filters args strictly
+    // 4. Ignores spoofed JSON receiptPath even on valid launch and filters args strictly (codex-desktop permits CDP; claude-desktop strips CDP)
     const uuid2 = '33333333-3333-4333-8333-333333333333';
     const validJobPath = path.join(tmp, `msix-job-${uuid2}.json`);
+    const codexAlias = 'C:\\Users\\Demo\\AppData\\Local\\Microsoft\\WindowsApps\\codex-desktop.exe';
     writeFileSync(validJobPath, JSON.stringify({
       version: 1,
-      executable: allowedAlias,
+      executable: codexAlias,
       args: [
         '--no-proxy-server',
         '--remote-debugging-address=127.0.0.1',
@@ -341,4 +343,32 @@ test('msix launch helper handles 8.3 short paths, family subdir aliases, missing
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('v0.3.3 isClaudeDesktopMsixExecutable and filterMsixSafeArgs strip forbidden switches for Claude Desktop 4.x/19.x MSIX', () => {
+  const claudeWinApps = 'C:\\Program Files\\WindowsApps\\Claude_4.23118.0_x64__abc123\\app\\Claude.exe';
+  const claudeAlias = 'C:\\Users\\Alice\\AppData\\Local\\Microsoft\\WindowsApps\\claude-desktop.exe';
+  const codexWinApps = 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_1.2.3_x64__xyz\\app\\Codex.exe';
+  assert.equal(isClaudeDesktopMsixExecutable(claudeWinApps), true);
+  assert.equal(isClaudeDesktopMsixExecutable(claudeAlias), true);
+  assert.equal(isClaudeDesktopMsixExecutable(codexWinApps), false);
+
+  const rawArgs = [
+    '--proxy-server=http://127.0.0.1:17899',
+    '--remote-debugging-port=9222',
+    '--remote-debugging-address=127.0.0.1',
+    '--host-resolver-rules=MAP * ~NOTFOUND',
+    '--user-data-dir=C:\\Users\\Alice\\AppData\\Roaming\\Claude-Dingtu-Default',
+  ];
+  assert.deepEqual(
+    filterMsixSafeArgs(rawArgs, { executable: claudeWinApps }),
+    [
+      '--proxy-server=http://127.0.0.1:17899',
+      '--user-data-dir=C:\\Users\\Alice\\AppData\\Roaming\\Claude-Dingtu-Default',
+    ],
+  );
+  assert.deepEqual(
+    filterMsixSafeArgs(rawArgs, { executable: codexWinApps }),
+    rawArgs,
+  );
 });

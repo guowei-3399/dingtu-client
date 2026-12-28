@@ -17,7 +17,12 @@ test('real proxy failures and auth sync events never carry mock connection text'
   assert.equal(failed.simulated,false);
   assert.match(log.add('connection_failed').message,/模拟/);
   assert.ok(log.add('account_sync_failed',{simulated:false}));
-  assert.ok(log.add('browser_started',{simulated:false}));
+  assert.equal(log.add('browser_started',{simulated:false}),null);
+  assert.equal(log.add('agent_instance_started',{simulated:false}),null);
+  assert.equal(log.add('preferences_saved',{simulated:false}),null);
+  assert.equal(log.add('app_opened',{simulated:false}),null);
+  const launched=log.add('app_launched',{simulated:false,platform:'windows',appId:'codex',mode:'safe_tunnel',exitRegion:'US-Los Angeles',exitIp:'203.0.113.10'});
+  assert.match(launched.message,/已启动 Codex · 出口 US-Los Angeles \(203\.0\.113\.10\)/);
 });
 function memoryStorage(initial = {}) {
   const values = new Map(Object.entries(initial));
@@ -442,13 +447,77 @@ test('local event history is bounded, copied on read, and tracks read state with
   assert.equal(log.unreadCount(), 2);
   log.markAllRead();
   assert.equal(log.unreadCount(), 0);
-  log.add('preferences_saved', { read: true, simulated: false });
+  log.add('mode_switched', { read: true, simulated: false, mode: 'safe_tunnel' });
   assert.equal(log.list().length, 2);
   assert.equal(log.unreadCount(), 0);
   const copy = log.list(); copy[0].message = 'SECRET';
   assert.doesNotMatch(JSON.stringify(log.list()), /SECRET|private/);
   log.clear();
   assert.equal(log.list().length, 0);
+});
+
+test('local event log records all 3 high-value event classes cleanly and strips any intermediate-hop leakage', () => {
+  const log = api.createEventLog({ limit: 30, now: () => Date.UTC(2026, 11, 13, 10, 0, 0) });
+
+  // Class 1: exit switches (server failover & manual per-account binding)
+  const autoSwitch = log.add('exit_switched', {
+    simulated: false,
+    platform: 'windows',
+    reason: 'auto',
+    prevExitRegion: 'US-West',
+    prevExitIp: '203.0.113.10',
+    exitRegion: 'US-East',
+    exitIp: '198.51.100.20',
+  });
+  assert.equal(autoSwitch.message, '出口已切换：US-West (203.0.113.10) → US-East (198.51.100.20)');
+
+  const manualSwitch = log.add('exit_switched', {
+    simulated: false,
+    platform: 'windows',
+    reason: 'manual',
+    appId: 'codex',
+    exitRegion: 'JP-Tokyo',
+    exitIp: '192.0.2.*',
+  });
+  assert.equal(manualSwitch.message, '已设置 Codex 绑定出口：JP-Tokyo (192.0.2.*)');
+
+  // Class 2: connection status & runtime failures
+  const connected = log.add('connection_connected', {
+    simulated: false,
+    platform: 'windows',
+    mode: 'safe_tunnel',
+    exitRegion: 'US-West',
+    exitIp: '203.0.113.10',
+  });
+  assert.equal(connected.message, '隧道已连接（专属线路） · 出口 US-West (203.0.113.10)');
+  assert.equal(log.add('connection_disconnected', { simulated: false }).message, '已手动断开隧道连接');
+  assert.match(log.add('connection_interrupted', { simulated: false, reasonCode: 'PROXY_BACKEND_EXITED' }).message, /隧道运行异常中断：出口通道异常断开/);
+  assert.match(log.add('connection_expired', { simulated: false, reasonCode: 'SUBSCRIPTION_EXPIRED' }).message, /套餐已到期，连接已阻断/);
+
+  // Class 3: manual key actions
+  assert.equal(log.add('mode_switched', { simulated: false, mode: 'safe_tunnel' }).message, '已切换网络接入模式为「专属线路」');
+  assert.equal(log.add('portal_navigated', { simulated: false, portalTarget: 'recharge' }).message, '已前往定途官网办理「立即充值」');
+  assert.equal(log.add('portal_navigated', { simulated: false, portalTarget: 'topup' }).message, '已前往定途官网办理「流量增购」');
+  assert.equal(
+    log.add('account_switched', { simulated: false, platform: 'windows', appId: 'codex', accountSlot: 'work@example.com', mode: 'safe_tunnel', exitRegion: 'US-West', exitIp: '203.0.113.10' }).message,
+    '已切换 Codex 当前账号（wo***@example.com） · 出口 US-West (203.0.113.10)',
+  );
+  assert.equal(
+    log.add('app_launched', { simulated: false, platform: 'windows', appId: 'claude-code', mode: 'own_network' }).message,
+    '已启动 Claude Code · 自有网络',
+  );
+
+  // Zero intermediate-hop leakage even when injected into optional metadata
+  for (const poisoned of ['CF Worker us-1', 'Worker proxy', '入口服务器 node-hk-01', 'node-jy-02 VLESS REALITY DeviceSlot', '127.0.0.1:17901', '127.0.0.1:17899']) {
+    const ev = log.add('connection_interrupted', {
+      simulated: false,
+      platform: 'windows',
+      exitRegion: poisoned,
+      exitIp: '127.0.0.1',
+      reasonText: poisoned,
+    });
+    assert.doesNotMatch(ev.message, /\bCF\s*[-_]?\s*Worker\b|\bWorker\b|入口服务器|\bnode-[a-z0-9-]+|\bvless\b|\breality\b|\bdeviceslot\b|127\.0\.0\.1:179\d{2}|127\.0\.0\.1:17899/i);
+  }
 });
 
 test('diagnostic export rejects injected account, session, URLs, IP addresses and arbitrary log text', () => {
@@ -460,4 +529,20 @@ test('diagnostic export rejects injected account, session, URLs, IP addresses an
   assert.deepEqual(plain(report.environment.viewport), { width: 375, height: 812 });
   assert.equal(report.events.length, 1);
   assert.doesNotMatch(JSON.stringify(report), /TOKEN|private|198\.51|csrfToken|userAgent/);
+
+  const reportWithExitIp = api.buildDiagnostic({
+    platform: 'windows',
+    theme: 'light',
+    selectedApp: 'codex',
+    status: 'connected',
+    online: true,
+    storageAvailable: true,
+    viewport: { width: 1360, height: 900 },
+    events: [
+      { code: 'exit_switched', simulated: false, at: '2026-12-13T10:00:00Z', prevExitRegion: 'US-West', prevExitIp: '203.0.113.10', exitRegion: 'JP-Tokyo', exitIp: '198.51.100.77', platform: 'windows' },
+      { code: 'connection_connected', simulated: false, at: '2026-12-13T10:01:00Z', mode: 'safe_tunnel', exitRegion: 'JP-Tokyo', exitIp: '198.51.100.77', platform: 'windows' },
+    ],
+  });
+  assert.equal(reportWithExitIp.events.length, 2);
+  assert.doesNotMatch(JSON.stringify(reportWithExitIp), /203\.0\.113\.10|198\.51\.100\.77/);
 });

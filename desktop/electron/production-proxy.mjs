@@ -145,6 +145,7 @@ export function createProductionProxyController({
   heartbeatIntervalMs = 45_000,
   degradedHeartbeatIntervalMs = 20_000,
   hasDegradedExitProvider = () => false,
+  pinnedExitAllocationIdsProvider = null,
   emergencyFailoverCooldownMs = 30_000,
   heartbeatDebounceMs = 0,
   shutdownHeartbeatTimeoutMs = 800,
@@ -487,6 +488,27 @@ export function createProductionProxyController({
 
   const validHeartbeatStates = new Set(['unknown', 'stopped', 'starting', 'running', 'degraded', 'failed', 'error']);
 
+  function readPinnedExitAllocationIds() {
+    if (typeof pinnedExitAllocationIdsProvider !== 'function') return [];
+    try {
+      const raw = pinnedExitAllocationIdsProvider();
+      if (!Array.isArray(raw)) return [];
+      const seen = new Set();
+      const out = [];
+      for (const item of raw) {
+        if (typeof item !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(item.trim())) continue;
+        const clean = item.trim().toLowerCase();
+        if (seen.has(clean)) continue;
+        seen.add(clean);
+        out.push(clean);
+        if (out.length >= 16) break;
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
   function drainHeartbeatQueue() {
     if (heartbeatInFlight || !queuedHeartbeat || shuttingDown || suppressHeartbeatDuringStop) return;
     if (typeof auth?.sendTunnelHeartbeat !== 'function') {
@@ -497,7 +519,8 @@ export function createProductionProxyController({
     queuedHeartbeat = null;
     const revSnapshot = currentConfigRevision;
     const envMode = resolveEnvironmentMode();
-    const key = `${next.state}|${revSnapshot ?? ''}|${next.errorCode ?? ''}|${envMode}`;
+    const pinnedIds = readPinnedExitAllocationIds();
+    const key = `${next.state}|${revSnapshot ?? ''}|${next.errorCode ?? ''}|${envMode}|${pinnedIds.join(',')}`;
     if (!next.allowDuplicate && key === lastReportedHeartbeatKey) {
       return;
     }
@@ -508,6 +531,7 @@ export function createProductionProxyController({
         localProxyState: next.state,
         errorCode: next.errorCode,
         environmentMode: envMode,
+        ...(pinnedIds.length > 0 ? { pinnedExitAllocationIds: pinnedIds } : {}),
       }))
       .then(result => {
         if (result?.invalidated === true) {
@@ -754,12 +778,14 @@ export function createProductionProxyController({
         resolve({ ok: false, timedOut: true, errorCode: 'REQUEST_TIMEOUT', retryable: true });
       }, boundedTimeoutMs);
     });
+    const pinnedIds = readPinnedExitAllocationIds();
     const send = Promise.resolve()
       .then(() => auth.sendTunnelHeartbeat({
         configRevision: revisionSnapshot,
         localProxyState: 'stopped',
         errorCode: null,
         environmentMode: envMode,
+        ...(pinnedIds.length > 0 ? { pinnedExitAllocationIds: pinnedIds } : {}),
         timeoutMs: requestTimeoutMs,
         skipRefresh: true,
       }))

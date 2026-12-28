@@ -347,34 +347,263 @@
     });
   }
 
+  const INTERMEDIATE_HOP_RE = /(?:\bcf\s*[-_]?\s*worker\b|\bworker\b|入口服务器|\bnode-[a-z0-9-]+|\bvless\b|\breality\b|\bdeviceslot\b|127\.0\.0\.1:179\d{2}|127\.0\.0\.1:17899)/i;
+  const CANONICAL_APP_LABELS = Object.freeze({
+    'claude-desktop': 'Claude Desktop',
+    'claude-code': 'Claude Code',
+    claude: 'Claude Web',
+    'codex-desktop': 'Codex Desktop',
+    codex: 'Codex',
+    'codex-cli': 'Codex',
+    chatgpt: 'ChatGPT',
+    antigravity: 'Antigravity',
+    'gemini-cli': 'Gemini CLI',
+    'gemini-web': 'Gemini',
+    gemini: 'Gemini',
+    grok: 'Grok',
+    'grok-cli': 'Grok CLI',
+    cursor: 'Cursor',
+    windsurf: 'Windsurf',
+    copilot: 'GitHub Copilot',
+    kiro: 'Kiro',
+    manus: 'Manus',
+    metamuse: 'Meta Muse',
+    'muse-desktop': 'Meta Muse',
+  });
+  let appLabelDirectory = new Map();
+
+  const MODE_LABELS = Object.freeze({
+    safe_tunnel: '专属线路',
+    own_network: '自有网络',
+  });
+
+  const PORTAL_LABELS = Object.freeze({
+    recharge: '立即充值',
+    renew: '套餐开通 / 续费',
+    topup: '流量增购',
+    register: '账号注册',
+  });
+
+  const REASON_CODE_LABELS = Object.freeze({
+    SUBSCRIPTION_EXPIRED: '套餐已到期或未开通',
+    SUBSCRIPTION_DISABLED: '套餐已到期或未开通',
+    TRAFFIC_QUOTA_EXHAUSTED: '周期流量额度已用尽',
+    ACCOUNT_DISABLED: '账号已被停用',
+    DEVICE_REVOKED: '当前设备授权已被撤销',
+    DEVICE_LIMIT_REACHED: '在线设备数已达套餐上限',
+    DEVICE_LIMIT_NOT_CONFIGURED: '在线设备数已达套餐上限',
+    THIRD_PARTY_TUN_CONFLICT: '检测到第三方 TUN 冲突',
+    PROXY_CONFIG_UNAVAILABLE: '服务端隧道配置暂不可用',
+    PROXY_CONNECT_FAILED: '安全通道建立失败',
+    PRIMARY_EXIT_UNAVAILABLE: '当前出口不可用且暂无可用备用出口',
+    NO_SPARE_EXIT: '当前出口不可用且暂无可用备用出口',
+    PROXY_DNS_ERROR: 'DNS 初始化失败，请检查网卡设置',
+    PROXY_WINTUN_ERROR: '虚拟网卡创建失败，请稍候重试',
+    PROXY_ACCESS_DENIED: '访问被拒绝，请检查本机权限设置',
+    PROXY_ROUTE_ERROR: '系统路由配置失败',
+    PROXY_PORT_IN_USE: '本机代理端口被占用',
+    PROXY_CONFIG_INVALID: '隧道运行配置校验未通过',
+    PROXY_SPAWN_ERROR: '无法拉起本机代理内核',
+    PROXY_LISTEN_TIMEOUT: '本机代理启动超时',
+    PROXY_BACKEND_EXITED: '出口通道异常断开',
+    PROXY_FRONTEND_EXITED: '本机代理通道意外退出',
+  });
+
   const EVENTS = Object.freeze({
+    exit_switched: ['warning', '服务端备用出口已接管'],
+    failover: ['warning', '模拟专属备用已接管'],
     connection_started: ['info', '开始模拟连接'],
     connection_connected: ['success', '模拟连接已建立'],
     connection_cancelled: ['info', '已取消模拟连接'],
     connection_disconnected: ['info', '模拟连接已断开'],
+    connection_interrupted: ['error', '隧道运行异常中断，请检查网络后重试'],
     connection_failed: ['error', '模拟连接失败，请检查网络后重试'],
     connection_expired: ['warning', '演示套餐已到期'],
     no_spare: ['error', '演示出口不可用，暂无备用'],
-    failover: ['warning', '模拟专属备用已接管'],
     permission_cancelled: ['info', '已取消模拟权限授权'],
-    account_sync_failed: ['error', '账号授权同步未完成，请查看授权提示后重试'],
-    agent_instance_started: ['success', '应用实例已提交启动'],
-    browser_started: ['success', '隔离浏览器已启动，授权页面沿用同一代理链路'],
-    app_opened: ['info', '已选择应用官方入口'],
+    account_sync_failed: ['error', '设备授权会话已失效，请重新登录'],
+    mode_switched: ['info', '已切换网络接入模式'],
+    portal_navigated: ['info', '已前往定途官网'],
+    account_switched: ['info', '已切换应用当前账号'],
+    app_launched: ['success', '已启动应用'],
+    agent_instance_started: ['success', '已启动应用'],
+    browser_started: ['success', '已启动应用'],
     app_demo: ['info', '已演示应用接入与启动'],
-    preferences_saved: ['info', '已更新本机偏好'],
     storage_unavailable: ['warning', '浏览器偏好存储不可用'],
     copy_failed: ['warning', '自动复制未完成，可手动复制'],
   });
 
-  function safeEvent(code, details, id, at) {
+  function scrubIntermediateHops(value) {
+    return String(value || '')
+      .replace(new RegExp(INTERMEDIATE_HOP_RE.source, 'gi'), '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+  }
+
+  function safeAppName(appId) {
+    if (typeof appId !== 'string' || !appId.trim()) return '';
+    const cleanId = appId.trim().toLowerCase();
+    if (own(CANONICAL_APP_LABELS, cleanId)) return CANONICAL_APP_LABELS[cleanId];
+    const dirName = appLabelDirectory.get(cleanId);
+    if (dirName && !INTERMEDIATE_HOP_RE.test(dirName) && !/[<>]/.test(dirName)) return dirName;
+    return '';
+  }
+
+  function safeModeLabel(mode) {
+    return typeof mode === 'string' && own(MODE_LABELS, mode) ? MODE_LABELS[mode] : '';
+  }
+
+  function safePortalLabel(target) {
+    return typeof target === 'string' && own(PORTAL_LABELS, target) ? PORTAL_LABELS[target] : '';
+  }
+
+  function safeExitRegion(value) {
+    if (typeof value !== 'string') return '';
+    const text = value.trim();
+    if (!text || text.length > 40) return '';
+    if (INTERMEDIATE_HOP_RE.test(text)) return '';
+    if (/[<>@]|https?:|^\d{1,3}(?:\.\d{1,3}){3}$/i.test(text)) return '';
+    if (/^(?:token|secret|private|null|undefined)$/i.test(text)) return '';
+    if (!/^[A-Za-z0-9\u4e00-\u9fa5][A-Za-z0-9\u4e00-\u9fa5\s·\-_/]{0,39}$/.test(text)) return '';
+    return text;
+  }
+
+  function safeExitIp(value) {
+    if (typeof value !== 'string') return '';
+    const text = value.trim();
+    const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3}|\*+)$/.exec(text);
+    if (!match) return '';
+    const a = Number(match[1]);
+    const b = Number(match[2]);
+    const c = Number(match[3]);
+    if (a < 1 || a > 255 || b > 255 || c > 255) return '';
+    if (a === 127) return '';
+    if (a === 198 && b === 19) return '';
+    if (/^\d+$/.test(match[4])) {
+      const d = Number(match[4]);
+      if (d > 255) return '';
+    }
+    return text;
+  }
+
+  function formatExitEndpoint(region, exitIp, stripIp) {
+    const safeReg = safeExitRegion(region);
+    const safeIp = stripIp ? '' : safeExitIp(exitIp);
+    if (safeReg && safeIp) return `${safeReg} (${safeIp})`;
+    return safeReg || safeIp || '';
+  }
+
+  function safeAccountSlot(value, forDiagnostic) {
+    if (forDiagnostic || typeof value !== 'string') return '';
+    const text = value.trim();
+    if (!text || text.length > 80) return '';
+    if (INTERMEDIATE_HOP_RE.test(text) || /https?:|^(?:sk-|eyJ|TOKEN|SECRET)/i.test(text)) return '';
+    if (/^[a-z0-9][a-z0-9_-]{0,31}$/i.test(text)) return text;
+    if (/^[^\s@<>]{1,40}@[^\s@<>]{1,40}$/.test(text)) {
+      const [localPart, domain] = text.split('@');
+      const maskedLocal = localPart.length <= 2 ? `${localPart[0]}***` : `${localPart.slice(0, 2)}***`;
+      return `${maskedLocal}@${domain}`;
+    }
+    if (/^[\u4e00-\u9fa5A-Za-z0-9 ._-]{1,32}$/.test(text)) return text;
+    return '';
+  }
+
+  function safeReasonText(reasonCode, reasonText, forDiagnostic) {
+    if (typeof reasonCode === 'string' && own(REASON_CODE_LABELS, reasonCode)) {
+      return REASON_CODE_LABELS[reasonCode];
+    }
+    if (forDiagnostic || typeof reasonText !== 'string') return '';
+    if (INTERMEDIATE_HOP_RE.test(reasonText)) return '';
+    const text = scrubIntermediateHops(reasonText)
+      .replace(/[。.;；\s]+$/, '')
+      .trim();
+    if (!text || text.length > 64) return '';
+    if (/[<>@]|https?:|\b(?:sk-|eyJ)|sing-box|(?:\d{1,3}\.){3}\d{1,3}/i.test(text)) return '';
+    if (/^(?:TOKEN|SECRET|private)$/i.test(text)) return '';
+    return text;
+  }
+
+  function safeEvent(code, details, id, at, options = {}) {
     if (!own(EVENTS, code) || typeof code !== 'string') return null;
+    const forDiagnostic = Boolean(options?.forDiagnostic);
     const [level, previewMessage] = EVENTS[code];
-    const realMessages={connection_started:'正在启动本机代理',connection_connected:'本机代理已启动',connection_cancelled:'已取消连接',connection_disconnected:'本机代理已停止',connection_failed:'本机代理启动失败，请查看连接提示后重试',connection_expired:'连接权限已到期',no_spare:'服务端没有可用备用出口',failover:'服务端备用出口已接管'};
-    const message=get(details,'simulated')===false?(realMessages[code]||previewMessage):previewMessage;
-    const output = { id, at, code, level, message, simulated: get(details, 'simulated') !== false, read: get(details, 'read') === true };
+    const simulated = get(details, 'simulated') !== false;
+    const appId = typeof get(details, 'appId') === 'string' ? details.appId : '';
+    const appName = safeAppName(appId);
+    const mode = typeof get(details, 'mode') === 'string' ? details.mode : '';
+    const modeLabel = safeModeLabel(mode);
+    const prevEndpoint = formatExitEndpoint(get(details, 'prevExitRegion'), get(details, 'prevExitIp'), forDiagnostic);
+    const nextEndpoint = formatExitEndpoint(get(details, 'exitRegion'), get(details, 'exitIp'), forDiagnostic);
+    const portalLabel = safePortalLabel(get(details, 'portalTarget'));
+    const acctHint = safeAccountSlot(get(details, 'accountSlot'), forDiagnostic);
+    const reason = safeReasonText(get(details, 'reasonCode'), get(details, 'reasonText'), forDiagnostic);
+    const switchReason = typeof get(details, 'reason') === 'string' ? details.reason : '';
+
+    if (!simulated && (code === 'connection_started' || code === 'connection_cancelled')) {
+      return null;
+    }
+
+    let message = previewMessage;
+    if (code === 'exit_switched' || (!simulated && code === 'failover')) {
+      if (prevEndpoint && nextEndpoint) {
+        message = appName && switchReason === 'manual'
+          ? `已切换 ${appName} 绑定出口：${prevEndpoint} → ${nextEndpoint}`
+          : `出口已切换：${prevEndpoint} → ${nextEndpoint}`;
+      } else if (nextEndpoint) {
+        if (switchReason === 'manual_auto' && appName) {
+          message = `已将 ${appName} 设为自动均衡出口 · 当前 ${nextEndpoint}`;
+        } else {
+          message = appName && switchReason === 'manual'
+            ? `已设置 ${appName} 绑定出口：${nextEndpoint}`
+            : `出口已切换至 ${nextEndpoint}`;
+        }
+      } else if (switchReason === 'manual_auto' && appName) {
+        message = `已将 ${appName} 设为自动均衡出口`;
+      } else {
+        message = '服务端备用出口已接管';
+      }
+    } else if (!simulated && code === 'connection_connected') {
+      const modeSuffix = modeLabel ? `（${modeLabel}）` : '（专属线路）';
+      message = `隧道已连接${modeSuffix}${nextEndpoint ? ` · 出口 ${nextEndpoint}` : ''}`;
+    } else if (!simulated && code === 'connection_disconnected') {
+      message = '已手动断开隧道连接';
+    } else if (!simulated && code === 'connection_interrupted') {
+      message = reason ? `隧道运行异常中断：${reason}` : '隧道运行异常中断，请检查网络后重试';
+    } else if (!simulated && code === 'connection_failed') {
+      message = reason ? `本机代理启动失败：${reason}` : '本机代理启动失败，请查看连接提示后重试';
+    } else if (!simulated && code === 'connection_expired') {
+      message = reason ? `套餐已到期，连接已阻断（${reason}）` : '套餐已到期或未开通，连接已阻断';
+    } else if (!simulated && code === 'no_spare') {
+      message = '当前出口不可用且暂无可用备用出口';
+    } else if (!simulated && code === 'account_sync_failed') {
+      message = '设备授权会话已失效，请重新登录';
+    } else if (code === 'mode_switched') {
+      if (!modeLabel) return null;
+      message = `已切换网络接入模式为「${modeLabel}」`;
+    } else if (code === 'portal_navigated') {
+      if (!portalLabel) return null;
+      message = `已前往定途官网办理「${portalLabel}」`;
+    } else if (code === 'account_switched') {
+      if (!appName) return null;
+      const routeSuffix = mode === 'own_network'
+        ? ' · 自有网络'
+        : (nextEndpoint ? ` · 出口 ${nextEndpoint}` : '');
+      message = `已切换 ${appName} 当前账号${acctHint ? `（${acctHint}）` : ''}${routeSuffix}`;
+    } else if (code === 'app_launched' || code === 'agent_instance_started' || code === 'browser_started') {
+      if (!appName) return null;
+      const routeSuffix = mode === 'own_network'
+        ? ' · 自有网络'
+        : (nextEndpoint ? ` · 出口 ${nextEndpoint}` : ' · 专属出口');
+      message = `已启动 ${appName}${routeSuffix}`;
+    }
+
+    if (INTERMEDIATE_HOP_RE.test(message)) {
+      message = scrubIntermediateHops(message);
+    }
+
+    const output = { id, at, code, level, message, simulated, read: get(details, 'read') === true };
     if (member(get(details, 'platform'), PLATFORMS)) output.platform = details.platform;
-    if (typeof get(details, 'appId') === 'string' && appAllowed(get(details, 'platform'), get(details, 'appId'))) output.appId = details.appId;
+    if (appId && appAllowed(get(details, 'platform'), appId)) output.appId = appId;
     return output;
   }
 
@@ -408,7 +637,7 @@
     const events = Array.isArray(get(input, 'events')) ? input.events.slice(0, 80).map((event, index) => {
       const at = get(event, 'at');
       if (typeof at !== 'string' || at.length > 40 || !Number.isFinite(Date.parse(at))) return null;
-      return safeEvent(get(event, 'code'), event, 'local-' + (index + 1), new Date(at).toISOString());
+      return safeEvent(get(event, 'code'), event, 'local-' + (index + 1), new Date(at).toISOString(), { forDiagnostic: true });
     }).filter(Boolean) : [];
     return {
       schemaVersion: 1,
@@ -429,6 +658,7 @@
   function configureAppDirectory(apps) {
     if (!Array.isArray(apps)) throw new Error('APP_DIRECTORY_INVALID');
     const next = new Map();
+    const nextLabels = new Map();
     for (const app of apps) {
       const id = typeof app === 'string' ? app : app?.id;
       if (!opaqueId(id, 64)) continue;
@@ -436,8 +666,15 @@
         ? Object.entries(app.platforms).filter(([, template]) => template?.status !== 'hidden').map(([platform]) => platform)
         : typeof app === 'object' && app?.mobile ? ['ios', 'android'] : ['windows', 'macos', 'linux'];
       next.set(id, new Set(platforms));
+      if (typeof app === 'object' && typeof app?.name === 'string') {
+        const cleanName = app.name.trim();
+        if (cleanName && cleanName.length <= 64 && !/[<>]/.test(cleanName)) {
+          nextLabels.set(id.toLowerCase(), cleanName);
+        }
+      }
     }
     appDirectory = next;
+    appLabelDirectory = nextLabels;
     return { count: appDirectory.size };
   }
   root.AssistantLocal = Object.freeze({ configureAppDirectory, createPreferences, createCredentialPool, createCredentialRouter, createEventLog, buildDiagnostic });

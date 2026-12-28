@@ -520,9 +520,15 @@ dialog#add-account-dialog{width:min(540px,calc(100% - 32px))}
 .platform-dropdown-trigger:hover { background: #dce7ff; }
 .platform-dropdown-menu {
   position: absolute; top: calc(100% + 8px); left: 0;
-  min-width: 248px; max-height: 440px; overflow-y: auto;
+  min-width: 264px; max-height: 480px; overflow-y: auto;
   background: #ffffff; border: 1px solid var(--line); border-radius: 16px;
   box-shadow: 0 12px 32px rgba(15, 23, 42, .14); padding: 6px; z-index: 80;
+}
+.platform-dropdown-group { display: flex; flex-direction: column; gap: 1px; }
+.platform-dropdown-group-title {
+  padding: 7px 12px 4px;
+  font-size: 11px; font-weight: 650; line-height: 1.35; letter-spacing: .02em;
+  color: var(--subtle); pointer-events: none; user-select: none; white-space: nowrap;
 }
 .platform-dropdown-item {
   width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 10px;
@@ -532,6 +538,15 @@ dialog#add-account-dialog{width:min(540px,calc(100% - 32px))}
 .platform-dropdown-item:hover { background: #f3f6fc; }
 .platform-dropdown-item.active { background: #eff4ff; color: #2563eb; font-weight: 600; }
 .platform-dropdown-divider { height: 1px; background: var(--line); margin: 4px 6px; }
+:root[data-theme=dark] .platform-dropdown-trigger {
+  background: rgba(59, 130, 246, .18); color: var(--accent-ink); border-color: rgba(96, 165, 250, .3);
+}
+:root[data-theme=dark] .platform-dropdown-trigger:hover { background: rgba(59, 130, 246, .28); }
+:root[data-theme=dark] .platform-dropdown-menu {
+  background: var(--panel); border-color: var(--line-strong); box-shadow: 0 14px 36px rgba(0, 0, 0, .42);
+}
+:root[data-theme=dark] .platform-dropdown-item:hover { background: var(--hover); }
+:root[data-theme=dark] .platform-dropdown-item.active { background: rgba(59, 130, 246, .22); color: var(--accent-ink); }
 
 .workspace-tabs-pill {
   display: inline-flex; align-items: center; gap: 4px; padding: 5px;
@@ -2074,6 +2089,29 @@ dialog#add-account-dialog{width:min(540px,calc(100% - 32px))}
   background: var(--danger-soft);
   color: var(--danger);
   border-color: rgba(220, 38, 38, 0.28);
+}
+.exit-taint-warning {
+  margin-top: 5px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  font-size: 11px;
+  line-height: 1.45;
+  font-weight: 500;
+  background: var(--danger-soft);
+  color: var(--danger);
+  border: 1px solid rgba(220, 38, 38, 0.28);
+}
+.claude-sticky-alert-actions {
+  margin-top: 5px;
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.claude-sticky-resume-btn {
+  min-height: 22px;
+  height: 22px;
+  padding: 0 8px;
+  font-size: 11px;
 }
 .exit-binding-select {
   min-height: 24px;
