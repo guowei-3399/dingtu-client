@@ -336,10 +336,22 @@ export function measureProxyHttpLatency({
         return;
       }
       tlsSocket = tls.connect({ socket, servername: targetHost, rejectUnauthorized: true }, () => {
-        if (settled) return;
-        tlsSocket.write(
-          `GET ${targetPath} HTTP/1.1\r\nHost: ${targetHost}\r\nUser-Agent: DingtuDesktop/0.3.3\r\nConnection: close\r\n\r\n`,
-        );
+        if (settled || !tlsSocket || tlsSocket.destroyed || !tlsSocket.writable || tlsSocket.writableEnded) return;
+        try {
+          tlsSocket.write(
+            `GET ${targetPath} HTTP/1.1\r\nHost: ${targetHost}\r\nUser-Agent: DingtuDesktop/0.3.4\r\nConnection: close\r\n\r\n`,
+          );
+        } catch {
+          finish({
+            ok: false,
+            status: 'error',
+            durationMs: clampDurationMs(Date.now() - startedAt),
+            ttfbMs: null,
+            httpStatus: null,
+            errorCode: 'TLS_WRITE_FAILED',
+            errno: null,
+          });
+        }
       });
       let ttfbMs = null;
       let headerBuf = '';
@@ -391,7 +403,7 @@ export function createTelemetrySyncer({
   proxy,
   accounts,
   platform = ({ win32: 'windows', darwin: 'macos', linux: 'linux' }[process.platform] || 'windows'),
-  appVersion = '0.3.3',
+  appVersion = '0.3.4',
   now = Date.now,
   fastFlushDebounceMs = FAST_FLUSH_DEBOUNCE_MS,
   dataPlaneDedupWindowMs = DATA_PLANE_DEDUP_WINDOW_MS,
@@ -413,7 +425,7 @@ export function createTelemetrySyncer({
   const safePlatform = PLATFORM_SET.has(platform) ? platform : 'windows';
   const safeVersion = typeof appVersion === 'string' && appVersion.trim()
     ? appVersion.trim().slice(0, 32)
-    : '0.3.3';
+    : '0.3.4';
   const boundedDedupWindowMs = Number.isFinite(dataPlaneDedupWindowMs) && dataPlaneDedupWindowMs >= 0
     ? Math.min(300_000, Math.round(dataPlaneDedupWindowMs))
     : DATA_PLANE_DEDUP_WINDOW_MS;

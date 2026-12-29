@@ -31,11 +31,14 @@ export async function startPkceLoopback({ timeoutMs = 120000 } = {}) {
   }
 
   function respond(res, status, body) {
-    res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8',
-      'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer',
-      'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
-      'X-Content-Type-Options': 'nosniff', Connection: 'close' });
-    res.end(body);
+    if (!res || res.writableEnded || res.destroyed || res.socket?.destroyed) return;
+    try {
+      res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer',
+        'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
+        'X-Content-Type-Options': 'nosniff', Connection: 'close' });
+      res.end(body);
+    } catch {}
   }
 
   const server = http.createServer({ maxHeaderSize: 8192 }, (req, res) => {
@@ -65,11 +68,12 @@ export async function startPkceLoopback({ timeoutMs = 120000 } = {}) {
   server.requestTimeout = 5000;
   server.headersTimeout = 5000;
   server.on('connection', socket => {
+    socket.on('error', () => {});
     sockets.add(socket);
     socket.setTimeout(5000, () => socket.destroy());
     socket.once('close', () => sockets.delete(socket));
   });
-  server.on('clientError', (_error, socket) => socket.destroy());
+  server.on('clientError', (_error, socket) => { try { socket?.destroy?.(); } catch {} });
 
   try {
     await new Promise((resolve, reject) => {

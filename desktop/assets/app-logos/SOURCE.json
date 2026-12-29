@@ -44,6 +44,11 @@
       "page": "https://manus.im/",
       "url": "https://manus.im/icon.svg?icon.2kbcs13ndm9it.svg",
       "sha256": "ee7825396fb63d32477c6f4728cbdc4e6e31963effc961542e9be326955c77bf"
+    },
+    "opencode.svg": {
+      "page": "https://opencode.ai/",
+      "url": "https://opencode.ai/favicon.svg",
+      "sha256": "60fc749f8a9d1154200c5ad7ebea27394915952059e63a1d4dad9eabebfbcacc"
     }
   }
 }

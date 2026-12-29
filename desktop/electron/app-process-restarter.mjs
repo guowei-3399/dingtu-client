@@ -1,5 +1,5 @@
 import { execFile as defaultExecFile, spawn as defaultSpawn } from 'node:child_process';
-import fsSync from 'node:fs';
+import { originalFs as fsSync } from './original-fs.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as defaultPause } from 'node:timers/promises';
@@ -75,6 +75,24 @@ export const APP_PROCESS_ALLOWLIST = Object.freeze({
     win32: Object.freeze([Object.freeze({ image: 'Code.exe' })]),
     darwin: Object.freeze(['Code']),
     linux: Object.freeze(['code']),
+  }),
+  'opencode-desktop': Object.freeze({
+    win32: Object.freeze([
+      Object.freeze({ image: 'OpenCode.exe', pathPattern: 'Programs[\\\\/]OpenCode|Programs[\\\\/]opencode|OpenCode' }),
+      Object.freeze({ image: 'opencode-desktop.exe' }),
+    ]),
+    darwin: Object.freeze(['OpenCode']),
+    linux: Object.freeze(['opencode-desktop', 'OpenCode']),
+  }),
+  'gemini-desktop': Object.freeze({
+    win32: Object.freeze([
+      Object.freeze({ image: 'Gemini.exe', pathPattern: 'Google[\\\\/]Gemini|Programs[\\\\/]Gemini' }),
+      Object.freeze({ image: 'GeminiAppLauncher.exe', pathPattern: 'Google[\\\\/]Gemini|Programs[\\\\/]Gemini' }),
+      Object.freeze({ image: 'GeminiConnector.exe', pathPattern: 'Google[\\\\/]Gemini|Programs[\\\\/]Gemini' }),
+      Object.freeze({ image: 'gemini-desktop.exe' }),
+    ]),
+    darwin: Object.freeze(['Gemini']),
+    linux: Object.freeze(['gemini-desktop', 'Gemini']),
   }),
   'muse-desktop': Object.freeze({
     win32: Object.freeze([]),

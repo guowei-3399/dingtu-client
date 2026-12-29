@@ -20,16 +20,23 @@ function validateHttpsBaseUrl(raw) {
   return parsed.toString().replace(/\/$/, '');
 }
 
+const SECRET_KEY_RE = /secret|token|password|api.?key|cookie|credential|private.?key|vless/i;
+
+function assertForwardCompatRelayObject(value, message) {
+  if (!object(value)) throw fail('INVALID_RESPONSE', message);
+  for (const key of Object.keys(value)) {
+    if (SECRET_KEY_RE.test(key)) {
+      throw fail('INVALID_RESPONSE', message);
+    }
+  }
+}
+
 /**
  * Validates and projects Operator-managed Dingtu Self-Hosted Relay Directory responses.
  * Never accepts raw API keys, tokens, or third-party credentials in directory payloads.
  */
 export function projectRelayDirectory(payload) {
-  if (!object(payload)) throw fail('INVALID_RESPONSE', '中转站目录返回格式无效。');
-  const allowedTop = ['data_source', 'generatedAt', 'relays'];
-  if (Object.keys(payload).some(key => !allowedTop.includes(key))) {
-    throw fail('INVALID_RESPONSE', '中转站目录包含未知字段。');
-  }
+  assertForwardCompatRelayObject(payload, '中转站目录返回格式无效。');
   if (payload.data_source !== 'real'
       || typeof payload.generatedAt !== 'string' || !Number.isFinite(Date.parse(payload.generatedAt))
       || !Array.isArray(payload.relays) || payload.relays.length > 64) {
@@ -38,13 +45,7 @@ export function projectRelayDirectory(payload) {
 
   const seen = new Set();
   const relays = payload.relays.map(item => {
-    if (!object(item)) throw fail('INVALID_RESPONSE', '中转站条目无效。');
-    const allowedKeys = ['relayId', 'name', 'protocol', 'baseUrl', 'models', 'eligibleLevels', 'status', 'notes', 'updatedAt'];
-    for (const key of Object.keys(item)) {
-      if (/secret|token|password|api.?key|cookie|credential/i.test(key) || !allowedKeys.includes(key)) {
-        throw fail('INVALID_RESPONSE', '中转站条目包含未授权字段。');
-      }
-    }
+    assertForwardCompatRelayObject(item, '中转站条目包含未授权字段。');
     if (!RELAY_ID_PATTERN.test(item.relayId || '') || seen.has(item.relayId)) {
       throw fail('INVALID_RESPONSE', '中转站标识无效或重复。');
     }

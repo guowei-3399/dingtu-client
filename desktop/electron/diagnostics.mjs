@@ -14,7 +14,7 @@ export function probeLocalPort({ connect = net.createConnection, timeoutMs = 800
     catch { finish('closed'); return; }
     const timer = setTimeout(() => { socket.destroy(); finish('timeout'); }, Math.max(100, Math.min(5000, timeoutMs)));
     socket.once('connect', () => { clearTimeout(timer); socket.destroy(); finish('open'); });
-    socket.once('error', () => { clearTimeout(timer); finish('closed'); });
+    socket.on('error', () => { clearTimeout(timer); finish('closed'); });
   });
 }
 

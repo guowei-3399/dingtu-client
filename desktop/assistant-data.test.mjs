@@ -439,3 +439,50 @@ test('a real read that resolves after reset() never lands in the new account cac
   await pending;
   assert.equal(data.snapshot('tenant').data, null, 'stale result dropped after reset');
 });
+
+test('v1.79 §66.4: overviewPayload forwards valid exitTaints safely, ignores when omitted, and rejects malformed exitTaints', async () => {
+  const base = {
+    data_source: 'real',
+    generatedAt: '2026-12-16T08:00:00.000Z',
+    customer: { id: 'customer-1', type: 'personal', role: 'owner' },
+    subscription: { status: 'known', primaryIpQuota: 1, standbyIpQuota: 1, expiresAt: null },
+    devices: { status: 'known', authorized: 1, online: 1, limit: 2 },
+    egress: { status: 'known', binding: 'server', primaryAllocated: 1, standbyAllocated: 1 },
+    identities: [],
+    identitiesTotal: 0,
+    identitiesTruncated: false,
+  };
+  const alloc = 'bbbbbbbb-2222-4222-8222-222222222222';
+  const okRes = await createAssistantData({
+    mainSite: true,
+    clientApiReady: true,
+    fetch: fakeFetch({
+      'GET /api/v1/assistant/overview': response(200, {
+        ...base,
+        exitTaints: {
+          [alloc]: {
+            aiTaintStatus: 'clean',
+            aiTaintProviders: [],
+            aiTaintScore: 0,
+            aiTaintCooldownUntil: null,
+            aiTaintSource: 'external_probe',
+            externalRiskCheckedAt: '2026-12-16T08:00:00Z',
+          },
+        },
+      }),
+    }).fetch,
+  }).overview();
+  assert.equal(plain(okRes).exitTaints[alloc].aiTaintStatus, 'clean');
+
+  for (const badTaints of [
+    { bad: { aiTaintStatus: 'clean' } },
+    { [alloc]: { aiTaintStatus: 'evil' } },
+  ]) {
+    const failing = createAssistantData({
+      mainSite: true,
+      clientApiReady: true,
+      fetch: fakeFetch({ 'GET /api/v1/assistant/overview': response(200, { ...base, exitTaints: badTaints }) }).fetch,
+    });
+    await assert.rejects(failing.overview(), error => error.code === 'INVALID_RESPONSE');
+  }
+});

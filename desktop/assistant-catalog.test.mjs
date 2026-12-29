@@ -13,7 +13,7 @@ test('catalog accepts operator-defined account rotation metadata and websocket p
 test('catalog rejects operator templates that contain arbitrary scripts, unknown proxy variables or unsafe account modes',()=>{for(const mutate of [x=>{x.apps[0].platforms.linux.launch.env.PATH='{{local.path}'},x=>{x.apps[0].platforms.linux.launch.env.WS_PROXY='https://operator.example'},x=>{x.apps[0].platforms.linux.account={provider:'x',mode:'shell',rotation:'request-boundary',restart:'required'}},x=>{x.apps[0].platforms.linux.launch.argv=['powershell','-Command','evil'] }]){const copy=structuredClone(good);copy.apps[0].platforms.linux={status:'beta',adapter:'app-server',templateRevision:2,detect:null,launch:{kind:'exec',argv:['codex'],env:{HTTP_PROXY:'{{local.http}}'}},packageName:null,openUri:null,verifiedAt:null,verifiedClientVersion:null,notes:'test'};mutate(copy);assert.throws(()=>api.normalize(copy,'linux'));}});
 test('catalog rejects unsafe URLs, ids, checksums and malformed templates',()=>{const escapedName=structuredClone(good);escapedName.apps[0].name='<img src=x onerror=alert(1)>';assert.equal(api.normalize(escapedName,'linux').apps[0].name,escapedName.apps[0].name);for(const mutate of [x=>{x.apps[0].officialUrl='javascript:alert(1)'},x=>{x.apps[0].logo.sha256='short'},x=>{x.apps[0].platforms.linux.status='verified'},x=>{x.apps[0].platforms.linux.launch={kind:'exec',argv:['sh -c evil'],env:{}}}]){const copy=structuredClone(good);mutate(copy);assert.throws(()=>api.normalize(copy,'linux'));}});
 
-test('previewApps orders all 17 apps into the 5 official product families and normalize sorts remote apps into family order',()=>{
+test('previewApps orders all 17 apps into the 5 official product families, drops 3 removed IDEs, and normalize excludes hidden apps',()=>{
   const families=api.productFamilies();
   assert.deepEqual(families.map(f=>f.label),[
     'Anthropic · Claude',
@@ -25,18 +25,27 @@ test('previewApps orders all 17 apps into the 5 official product families and no
   const expectedOrder=[
     'claude-desktop','claude-code','claude',
     'codex-desktop','codex','chatgpt',
-    'antigravity','gemini-cli','gemini-web',
+    'antigravity','gemini-desktop','gemini-cli','gemini-web',
     'grok','grok-cli',
-    'cursor','windsurf','copilot','kiro','manus','metamuse',
+    'kiro','manus','metamuse','opencode-desktop','opencode',
   ];
   const preview=api.previewApps();
   assert.equal(preview.length,17);
   assert.deepEqual(preview.map(a=>a.id),expectedOrder);
+  assert.equal(preview.find(a=>a.id==='gemini-desktop')?.name,'Gemini');
+  assert.equal(preview.find(a=>a.id==='gemini-web')?.name,'Gemini Web');
+  assert.equal(preview.find(a=>a.id==='kiro')?.name,'Kiro');
+  for(const droppedId of ['cursor','windsurf','copilot']){
+    assert.equal(preview.some(a=>a.id===droppedId),false,`Dropped app ${droppedId} must not appear in previewApps`);
+    assert.equal(families.some(f=>f.appIds.includes(droppedId)),false,`Dropped app ${droppedId} must not appear in productFamilies`);
+  }
   assert.equal(preview[0].familyLabel,'Anthropic · Claude');
   assert.equal(preview[3].familyLabel,'OpenAI · Codex & ChatGPT');
   assert.equal(preview[6].familyLabel,'Google · Antigravity & Gemini');
-  assert.equal(preview[9].familyLabel,'xAI · Grok');
-  assert.equal(preview[11].familyLabel,'AI 编程 IDE & 智能体');
+  assert.equal(preview[10].familyLabel,'xAI · Grok');
+  assert.equal(preview[12].familyLabel,'AI 编程 IDE & 智能体');
+  assert.equal(api.assetPath(preview[15]),'./assets/app-logos/opencode.svg');
+  assert.equal(api.assetPath(preview[16]),'./assets/app-logos/opencode.svg');
 
   const shuffled=structuredClone(good);
   shuffled.platform='windows';
@@ -51,4 +60,11 @@ test('previewApps orders all 17 apps into the 5 official product families and no
   }));
   const normalized=api.normalize(shuffled,'windows');
   assert.deepEqual(normalized.apps.map(a=>a.id),expectedOrder);
+
+  const hiddenCopy=structuredClone(shuffled);
+  const manusItem=hiddenCopy.apps.find(a=>a.appId==='manus');
+  manusItem.platforms.windows={...template,status:'hidden'};
+  const normalizedWithoutHidden=api.normalize(hiddenCopy,'windows');
+  assert.equal(normalizedWithoutHidden.apps.length,16);
+  assert.equal(normalizedWithoutHidden.apps.some(a=>a.id==='manus'),false);
 });

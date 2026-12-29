@@ -17,8 +17,8 @@ test('built-in adapters are client-owned metadata and contain only local proxy p
 
 test('workbench adapters cover retained platforms and exclude dropped IDEs', () => {
   const requiredWinLinux = [
-    'antigravity', 'antigravity-cli', 'codex-cli', 'codex-desktop', 'copilot', 'windsurf', 'kiro',
-    'cursor', 'grok-cli', 'claude-code', 'claude-desktop', 'gemini-cli',
+    'antigravity', 'antigravity-cli', 'gemini-desktop', 'codex-cli', 'codex-desktop', 'copilot', 'windsurf', 'kiro',
+    'cursor', 'grok-cli', 'claude-code', 'claude-desktop', 'gemini-cli', 'opencode-desktop', 'opencode',
   ];
   const dropped = ['codebuddy', 'codebuddy-cn', 'qoder', 'trae', 'traework', 'trae-cn', 'traework-cn', 'zed', 'zcode'];
   for (const platform of ['windows', 'macos', 'linux']) {
@@ -39,6 +39,18 @@ test('workbench adapters cover retained platforms and exclude dropped IDEs', () 
       if (id === 'antigravity-cli') {
         assert.equal(adapter.template.adapter, 'env-launch');
         assert.equal(adapter.template.launch.argv[0], 'agy');
+      }
+      if (id === 'opencode') {
+        assert.equal(adapter.template.adapter, 'env-launch');
+        assert.equal(adapter.template.launch.argv[0], 'opencode');
+      }
+      if (id === 'gemini-desktop') {
+        assert.equal(adapter.template.adapter, 'electron-launch');
+        assert.equal(adapter.template.launch.argv[0], 'Gemini');
+      }
+      if (id === 'opencode-desktop') {
+        assert.equal(adapter.template.adapter, 'electron-launch');
+        assert.equal(adapter.template.launch.argv[0], 'OpenCode');
       }
     }
     assert.equal(ids.has('muse-desktop'), platform === 'macos');

@@ -146,6 +146,7 @@ export function createProductionProxyController({
   degradedHeartbeatIntervalMs = 20_000,
   hasDegradedExitProvider = () => false,
   pinnedExitAllocationIdsProvider = null,
+  bindingSnapshotProvider = null,
   emergencyFailoverCooldownMs = 30_000,
   heartbeatDebounceMs = 0,
   shutdownHeartbeatTimeoutMs = 800,
@@ -525,6 +526,10 @@ export function createProductionProxyController({
       return;
     }
     lastReportedHeartbeatKey = key;
+    let bindingSnapshot = null;
+    if (['running', 'degraded'].includes(next.state) && envMode !== 'own_network' && proxy.isRunning()) {
+      try { bindingSnapshot = bindingSnapshotProvider?.(revSnapshot) || null; } catch {}
+    }
     const run = Promise.resolve()
       .then(() => auth.sendTunnelHeartbeat({
         configRevision: revSnapshot,
@@ -532,8 +537,10 @@ export function createProductionProxyController({
         errorCode: next.errorCode,
         environmentMode: envMode,
         ...(pinnedIds.length > 0 ? { pinnedExitAllocationIds: pinnedIds } : {}),
+        ...(bindingSnapshot ? { bindingSnapshot } : {}),
       }))
       .then(result => {
+        try { bindingSnapshot?.complete(result); } catch {}
         if (result?.invalidated === true) {
           queuedHeartbeat = null;
           clearHeartbeatTimers();
@@ -568,6 +575,7 @@ export function createProductionProxyController({
         }
       })
       .catch(() => {
+        try { bindingSnapshot?.complete(null); } catch {}
         if (lastReportedHeartbeatKey === key) lastReportedHeartbeatKey = null;
       })
       .finally(() => {
@@ -623,20 +631,38 @@ export function createProductionProxyController({
 
   function getActiveAvoidedEntryHosts() {
     pruneAvoidedEntryHosts(now());
-    return avoidedEntryHosts.map(item => item.host);
+    const cap = Number.isInteger(dpiAvoidEntryMax) && dpiAvoidEntryMax >= 1 ? Math.min(4, dpiAvoidEntryMax) : 4;
+    const unique = [];
+    for (let i = avoidedEntryHosts.length - 1; i >= 0; i -= 1) {
+      const host = avoidedEntryHosts[i]?.host;
+      if (!host || unique.includes(host)) continue;
+      unique.unshift(host);
+      if (unique.length >= cap) break;
+    }
+    return unique;
   }
 
-  function recordAvoidedEntryHost(host) {
+  function recordAvoidedEntryHost(host, reason = 'dpi_reset') {
     const clean = typeof host === 'string' ? host.trim().toLowerCase() : '';
     if (!clean) return;
+    const normalizedReason = reason === 'tcp_timeout' ? 'tcp_timeout' : 'dpi_reset';
     const t = now();
     pruneAvoidedEntryHosts(t);
     const maxCount = Number.isInteger(dpiAvoidEntryMax) && dpiAvoidEntryMax >= 1 ? dpiAvoidEntryMax : 4;
     const existingIdx = avoidedEntryHosts.findIndex(item => item.host === clean);
     if (existingIdx >= 0) avoidedEntryHosts.splice(existingIdx, 1);
-    avoidedEntryHosts.push({ host: clean, addedAt: t });
+    avoidedEntryHosts.push({ host: clean, addedAt: t, reason: normalizedReason });
     while (avoidedEntryHosts.length > maxCount) {
       avoidedEntryHosts.shift();
+    }
+  }
+
+  function clearAvoidedEntryHostsByReason(reason) {
+    if (!reason) return;
+    for (let i = avoidedEntryHosts.length - 1; i >= 0; i -= 1) {
+      if (avoidedEntryHosts[i]?.reason === reason) {
+        avoidedEntryHosts.splice(i, 1);
+      }
     }
   }
 
@@ -720,6 +746,7 @@ export function createProductionProxyController({
     renewAtMs = null;
     cachedPhysicalDns = null;
     resetRuntimeWatchers();
+    clearAvoidedEntryHostsByReason('tcp_timeout');
     try { onExitPoolUpdated?.([], { stopped: true }); } catch {}
     try { Promise.resolve(closeBrowsers()).catch(() => {}); } catch {}
     return proxy.stop();
@@ -942,6 +969,7 @@ export function createProductionProxyController({
         pendingTopologyFingerprint = null;
         cachedPhysicalDns = null;
         cachedHostIps.clear();
+        clearAvoidedEntryHostsByReason('tcp_timeout');
         audit('proxy_network_topology_changed', { reason: 'host_network_changed' });
         emitTelemetry({
           category: 'tunnel',
@@ -1099,6 +1127,11 @@ export function createProductionProxyController({
       }
       consecutiveOriginTcpTimeouts += 1;
       if (consecutiveOriginTcpTimeouts >= 2) {
+        if (activeOriginInfo?.originHost) {
+          recordAvoidedEntryHost(activeOriginInfo.originHost, 'tcp_timeout');
+        } else if (activeOriginInfo?.originIp) {
+          recordAvoidedEntryHost(activeOriginInfo.originIp, 'tcp_timeout');
+        }
         const res = triggerFastRenew(`upstream_slot_timeout:${effectiveReason}`);
         return { slotAlive: false, refused: false, ...res };
       }

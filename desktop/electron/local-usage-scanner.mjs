@@ -1,9 +1,10 @@
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import fsp from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
-import { setImmediate } from 'node:timers';
+import { originalFs } from './original-fs.mjs';
+
+const { existsSync, readdirSync, readFileSync, statSync } = originalFs;
 
 const requireFromHere = createRequire(import.meta.url);
 
@@ -289,7 +290,7 @@ const CODEX_NEEDLES = [
 ];
 const CLAUDE_USAGE_NEEDLES = [Buffer.from('"usage"')];
 const GENERIC_USAGE_NEEDLES = [Buffer.from('"usage"')];
-const yieldEventLoop = () => new Promise(resolve => setImmediate(resolve));
+const yieldEventLoop = () => new Promise(resolve => globalThis.setImmediate(resolve));
 
 function extractMatchingLinesFromBuffer(buf, needles) {
   const out = [];

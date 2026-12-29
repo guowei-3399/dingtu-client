@@ -203,8 +203,16 @@ test('v1.26 projectTelemetrySyncResult accepts both 3-key and 4-key responses an
   assert.throws(() => projectTelemetrySyncResult({
     acceptedBuckets: 0, acceptedEvents: 0, acceptedLatencySamples: -1, syncedAt: '2026-11-24T05:01:00Z',
   }), { code: 'INVALID_RESPONSE' });
-  assert.throws(() => projectTelemetrySyncResult({
+  assert.deepEqual(projectTelemetrySyncResult({
     acceptedBuckets: 0, acceptedEvents: 0, acceptedLatencySamples: 0, syncedAt: '2026-11-24T05:01:00Z', extraKey: true,
+  }), {
+    acceptedBuckets: 0,
+    acceptedEvents: 0,
+    acceptedLatencySamples: 0,
+    syncedAt: '2026-11-24T05:01:00.000Z',
+  });
+  assert.throws(() => projectTelemetrySyncResult({
+    acceptedBuckets: 0, acceptedEvents: 0, acceptedLatencySamples: 0, syncedAt: '2026-11-24T05:01:00Z', secretToken: 'drop',
   }), { code: 'INVALID_RESPONSE' });
 
   const tktId = 'tkt_' + 'ef56'.repeat(8);
@@ -373,7 +381,7 @@ test('v1.29 projectOverview supports optional traffic projection, enforces unkno
     { ...baseOverview, traffic: { status: 'known', limitBytes: -1, usedBytes: 0, remainingBytes: 0, period: 'monthly', resetAt: null, lastReportedAt: null } },
     { ...baseOverview, traffic: { status: 'known', limitBytes: 100, usedBytes: 0, remainingBytes: 100, period: 'weekly', resetAt: null, lastReportedAt: null } },
     { ...baseOverview, traffic: { status: 'known', limitBytes: 100, usedBytes: 0, remainingBytes: 100, period: 'monthly', resetAt: 'bad-date', lastReportedAt: null } },
-    { ...baseOverview, traffic: { status: 'known', limitBytes: 100, usedBytes: 0, remainingBytes: 100, period: 'monthly', resetAt: null, lastReportedAt: null, extraKey: true } },
+    { ...baseOverview, traffic: { status: 'known', limitBytes: 100, usedBytes: 0, remainingBytes: 100, period: 'monthly', resetAt: null, lastReportedAt: null, secretToken: 'drop' } },
     { ...baseOverview, activeEnvironmentMode: 'cf_worker' },
     { ...baseOverview, activeEnvironmentMode: 'strong_tun' },
     { ...baseOverview, activeEnvironmentMode: 'tun' },
@@ -525,7 +533,7 @@ test('projectTicketList accepts null, omitted, and valid nextCursor while reject
 test('projectMarketingHub / projectClientRead("marketingHub") rejects secret keys, sanitizes URLs, and ignores forward-compatible fields', () => {
   const projected = projectClientRead('marketingHub', {
     data_source: 'real',
-    latestVersions: { windows: '0.3.3' },
+    latestVersions: { windows: '0.3.4' },
     referralCode: 'DINGTU9X',
     pendingRewardDays: 7,
     futureServerBadge: 'ignored-forward-compat',
@@ -618,7 +626,7 @@ test('projectMarketingHub / projectClientRead("marketingHub") rejects secret key
   }
 });
 
-test('v0.3.3 projectProxyStatus projects safe fields including ispDpiResetDetected and drops unknown keys', () => {
+test('v0.3.4 projectProxyStatus projects safe fields including ispDpiResetDetected and drops unknown keys', () => {
   const projected = projectProxyStatus({
     state: 'running',
     host: '127.0.0.1',

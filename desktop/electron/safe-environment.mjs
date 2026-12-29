@@ -188,6 +188,55 @@ export function isClaudeDesktopForbiddenCliSwitch(arg) {
   return CLAUDE_DESKTOP_FORBIDDEN_CLI_SWITCHES.some(sw => normalized.startsWith(sw));
 }
 
+export const GEMINI_DESKTOP_FORBIDDEN_CLI_SWITCHES = Object.freeze([
+  'remote-debugging-port',
+  'remote-debugging-pipe',
+  'remote-allow-origins',
+  'auto-open-devtools-for-tabs',
+  'inspect',
+  'inspect-brk',
+  'inspect-brk-node',
+  'inspect-wait',
+  'inspect-port',
+  'inspect-publish-uid',
+  'js-flags',
+  'no-sandbox',
+  'disable-gpu-sandbox',
+  'renderer-cmd-prefix',
+  'utility-cmd-prefix',
+  'gpu-launcher',
+  'browser-subprocess-path',
+  'proxy-server',
+  'proxy-pac-url',
+  'host-rules',
+  'host-resolver-rules',
+  'ignore-certificate-errors',
+  'ignore-certificate-errors-spki-list',
+  'allow-running-insecure-content',
+  'disable-web-security',
+  'load-extension',
+  'disable-extensions-except',
+  'bundled-web-dir',
+]);
+
+const GEMINI_DESKTOP_FORBIDDEN_CLI_SWITCH_SET = new Set(GEMINI_DESKTOP_FORBIDDEN_CLI_SWITCHES);
+
+/**
+ * Returns true if `arg` matches a switch rejected by Google Gemini Desktop v1.28.1+ startup security gate.
+ */
+export function isGeminiDesktopForbiddenCliSwitch(arg) {
+  if (typeof arg !== 'string') return false;
+  const trimmed = arg.trim();
+  if (!trimmed.startsWith('-') && !trimmed.startsWith('/')) return false;
+  const withoutPrefix = trimmed.replace(/^[-/]+/, '');
+  if (!withoutPrefix) return false;
+  const eqIdx = withoutPrefix.search(/[=:]/);
+  const switchName = (eqIdx >= 0 ? withoutPrefix.slice(0, eqIdx) : withoutPrefix)
+    .toLowerCase()
+    .replace(/_/g, '-');
+  return GEMINI_DESKTOP_FORBIDDEN_CLI_SWITCH_SET.has(switchName);
+}
+
 export const SAFE_LAUNCH_RELAY_ENV_KEYS = Object.freeze([
   'ANTHROPIC_BASE_URL',
   'OPENAI_BASE_URL',
@@ -315,6 +364,9 @@ export function buildSafeLaunchAugmentation({
       envPatch.GROK_HOME = profileDir;
     } else if (appId === 'gemini-cli') {
       envPatch.GEMINI_CLI_HOME = profileDir;
+    } else if (appId === 'opencode') {
+      envPatch.XDG_CONFIG_HOME = path.join(profileDir, 'config');
+      envPatch.XDG_DATA_HOME = path.join(profileDir, 'data');
     }
   } else if (mode !== 'own_network' && (appId === 'codex-cli' || appId === 'codex' || appId === 'codex-desktop')) {
     stripEnvKeys.push('CODEX_HOME');

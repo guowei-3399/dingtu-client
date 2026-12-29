@@ -23,16 +23,56 @@ const logoMimes = new Set(['image/png', 'image/svg+xml']);
 function ownKeys(value, allowed) {
   if (!object(value) || Object.keys(value).some(key => !allowed.includes(key))) throw fail('INVALID_RESPONSE', '服务返回的数据格式无效。');
 }
+// §69.5: Forward-compatible object validator that rejects secret-like keys (unless explicitly
+// allowlisted for legacy discard) while ignoring benign server-added metadata fields so older
+// or mid-rollout clients never explode with diagnostic/read_failed INVALID_RESPONSE.
+function assertForwardCompatObject(value, { allowLegacySecretKeys = [] } = {}) {
+  if (!object(value)) throw fail('INVALID_RESPONSE', '服务返回的数据格式无效。');
+  const legacySet = allowLegacySecretKeys.length ? new Set(allowLegacySecretKeys) : null;
+  for (const key of Object.keys(value)) {
+    if (secretKeyRe.test(key) && !(legacySet && legacySet.has(key))) {
+      throw fail('INVALID_RESPONSE', '服务返回的数据格式无效。');
+    }
+  }
+}
 function nullableText(value, max = 512) { return value === null || text(value, max); }
+function readOptText(v, max = 1000) {
+  return v === null || v === undefined ? null : (text(v, max, true) ? (v.trim() || null) : projectionError());
+}
+function projectReleaseHotPatch(hp) {
+  if (hp === undefined) return undefined;
+  if (hp === null) return null;
+  if (!object(hp)) projectionError();
+  for (const k of Object.keys(hp)) {
+    if (secretKeyRe.test(k)) projectionError();
+  }
+  const hpSha = typeof hp.sha256 === 'string' && /^[0-9a-f]{64}$/i.test(hp.sha256) ? hp.sha256.toLowerCase() : projectionError();
+  const hpAsarSha = typeof hp.asarSha256 === 'string' && /^[0-9a-f]{64}$/i.test(hp.asarSha256) ? hp.asarSha256.toLowerCase() : projectionError();
+  const hpAbi = typeof hp.runtimeAbiHash === 'string' && /^[0-9a-f]{64}$/i.test(hp.runtimeAbiHash) ? hp.runtimeAbiHash.toLowerCase() : projectionError();
+  const hpFilename = text(hp.filename, 200) ? hp.filename.trim() : projectionError();
+  const hpBytes = integer(hp.bytes) && hp.bytes > 0 ? hp.bytes : projectionError();
+  const hpSig = hp.ed25519Sig === null || hp.ed25519Sig === undefined
+    ? null
+    : (text(hp.ed25519Sig, 256) ? hp.ed25519Sig.trim() : projectionError());
+  return {
+    filename: hpFilename,
+    bytes: hpBytes,
+    sha256: hpSha,
+    asarSha256: hpAsarSha,
+    runtimeAbiHash: hpAbi,
+    ...(hpSig !== null ? { ed25519Sig: hpSig } : {}),
+    ...(hp.keyId !== undefined ? { keyId: readOptText(hp.keyId, 80) } : {}),
+    ...(hp.href !== undefined ? { href: safeDownloadHref(hp.href) } : {}),
+  };
+}
 function nullableBytes(value) { return value === null || (integer(value) && value >= 0); }
 function optionalNullableBytes(value) { return value === undefined || nullableBytes(value); }
 function optionalNullableDate(value) { return value === undefined || value === null || (text(value, 100) && date(value)); }
 function projectionError() { throw fail('INVALID_RESPONSE', '服务返回的数据格式无效。'); }
 
 function projectUser(user) {
-  const allowed = ['id', 'email', 'displayName', 'customerType', 'level', 'memberRole', 'role', 'emailVerified', 'status'];
-  ownKeys(user, [...allowed, 'accessToken', 'refreshToken', 'cookie', 'token']);
-  if (!text(user.id, 200) || !text(user.email, 254) || !text(user.displayName, 120)
+  assertForwardCompatObject(user, { allowLegacySecretKeys: ['accessToken', 'refreshToken', 'cookie', 'token'] });
+  if (!text(user.id, 200) || !text(user.email, 254) || !text(user.displayName, 120, true)
     || !['personal', 'enterprise'].includes(user.customerType) || ![null, 'silver', 'gold'].includes(user.level)
     || user.role !== 'customer' || !['owner', 'admin', 'member', null].includes(user.memberRole)
     || typeof user.emailVerified !== 'boolean' || user.status !== 'active') projectionError();
@@ -42,9 +82,9 @@ function projectUser(user) {
 
 function projectMe(payload) {
   // A defensive server may accidentally include legacy sensitive keys. They
-  // are accepted only so the projection can discard them; arbitrary keys are
-  // still rejected before anything reaches renderer.
-  ownKeys(payload, ['user', 'csrfToken', 'expiresAt', 'accessToken', 'cookie', 'refreshToken']);
+  // are accepted only so the projection can discard them; secret-like unknown
+  // keys are still rejected while benign forward-compatible keys are stripped.
+  assertForwardCompatObject(payload, { allowLegacySecretKeys: ['csrfToken', 'accessToken', 'cookie', 'refreshToken'] });
   if (payload.csrfToken !== null && !text(payload.csrfToken, 4096)) projectionError();
   if (!date(payload.expiresAt)) projectionError();
   return { user: projectUser(payload.user), csrfToken: payload.csrfToken, expiresAt: new Date(payload.expiresAt).toISOString() };
@@ -52,8 +92,7 @@ function projectMe(payload) {
 
 function projectAccountRelay(value) {
   if (value === null || value === undefined) return undefined;
-  const allowed = ['enabled', 'threshold5hPercent', 'threshold7dPercent', 'cooldownSeconds', 'maxAttemptsPerRequest', 'allowedProviders', 'allowTaskContinue'];
-  ownKeys(value, allowed);
+  assertForwardCompatObject(value);
   if (typeof value.enabled !== 'boolean' || !integer(value.threshold5hPercent) || value.threshold5hPercent < 1 || value.threshold5hPercent > 100
     || !integer(value.threshold7dPercent) || value.threshold7dPercent < 1 || value.threshold7dPercent > 100
     || !integer(value.cooldownSeconds) || value.cooldownSeconds < 0 || value.cooldownSeconds > 86400
@@ -67,18 +106,15 @@ function projectAccountRelay(value) {
 }
 
 function projectEntitlements(payload) {
-  ownKeys(payload, ['data_source', 'customer', 'entitlement', 'applicationAccountSlotLimit', 'accountRelay']);
+  assertForwardCompatObject(payload);
   if (payload.data_source !== undefined && payload.data_source !== 'real') projectionError();
   const customer = payload.customer;
-  ownKeys(customer, ['id', 'type', 'level', 'memberRole']);
+  assertForwardCompatObject(customer);
   if (!text(customer.id, 200) || !['personal', 'enterprise'].includes(customer.type) || ![null, 'silver', 'gold'].includes(customer.level ?? null)
     || !['owner', 'admin', 'member', null].includes(customer.memberRole)) projectionError();
   const entitlement = payload.entitlement;
   if (entitlement !== null) {
-    ownKeys(entitlement, [
-      'trafficQuotaBytes', 'trafficResetPeriod', 'effectiveTrafficQuotaBytes', 'expiresAt',
-      'usedTrafficBytes', 'remainingTrafficBytes', 'trafficResetAt', 'trafficMetered', 'trafficLastReportedAt',
-    ]);
+    assertForwardCompatObject(entitlement);
     if (!nullableBytes(entitlement.trafficQuotaBytes)
       || !['monthly', 'lifetime', null].includes(entitlement.trafficResetPeriod)
       || !nullableBytes(entitlement.effectiveTrafficQuotaBytes)
@@ -119,12 +155,14 @@ function projectEntitlements(payload) {
 }
 
 function projectMembers(payload) {
-  ownKeys(payload, ['data_source', 'members']);
+  assertForwardCompatObject(payload);
   if (payload.data_source !== undefined && payload.data_source !== 'real') projectionError();
   if (!Array.isArray(payload.members) || payload.members.length > 200) projectionError();
   const members = payload.members.map(member => {
-    ownKeys(member, ['userId', 'email', 'displayName', 'role', 'status', 'revision', 'joinedAt']);
-    if (!text(member.userId, 200) || !nullableText(member.email, 254) || !nullableText(member.displayName, 120) || !['owner', 'admin', 'member'].includes(member.role)
+    assertForwardCompatObject(member);
+    if (!text(member.userId, 200) || !nullableText(member.email, 254)
+      || !(member.displayName === null || text(member.displayName, 120, true))
+      || !['owner', 'admin', 'member'].includes(member.role)
       || !['active', 'disabled'].includes(member.status) || !integer(member.revision) || member.revision < 0 || !date(member.joinedAt)) projectionError();
     return { userId: member.userId, email: member.email, displayName: member.displayName, role: member.role, status: member.status,
       revision: member.revision, joinedAt: new Date(member.joinedAt).toISOString() };
@@ -133,17 +171,12 @@ function projectMembers(payload) {
 }
 
 function projectIdentities(payload) {
-  ownKeys(payload, ['data_source', 'identities', 'nextCursor']);
+  assertForwardCompatObject(payload);
   if (payload.data_source !== undefined && payload.data_source !== 'real') projectionError();
   if (!Array.isArray(payload.identities) || payload.identities.length > 200 || !(payload.nextCursor === null || text(payload.nextCursor, 2048))) projectionError();
   const identities = payload.identities.map(item => {
-    ownKeys(item, [
-      'id', 'userId', 'displayName', 'desiredStatus',
-      'appliedStatus', 'observedStatus', 'bindingRevision', 'configRevision',
-      'lastObservedAt', 'health', 'createdAt',
-      'revision', 'credential', 'subscription', 'updatedAt',
-    ]);
-    if (!text(item.id, 200) || !text(item.userId, 200) || !text(item.displayName, 200) || !['active', 'provision_pending', 'suspended'].includes(item.desiredStatus)
+    assertForwardCompatObject(item, { allowLegacySecretKeys: ['credential'] });
+    if (!text(item.id, 200) || !text(item.userId, 200) || !text(item.displayName, 200, true) || !['active', 'provision_pending', 'suspended'].includes(item.desiredStatus)
       || !['active', 'provision_pending', 'suspended', 'unknown'].includes(item.appliedStatus ?? 'unknown')
       || !['active', 'provision_pending', 'suspended', 'unknown'].includes(item.observedStatus ?? 'unknown')
       || !['known', 'unknown'].includes(item.health ?? 'unknown') || !date(item.createdAt)
@@ -153,7 +186,7 @@ function projectIdentities(payload) {
       || !(item.revision === undefined || (integer(item.revision) && item.revision >= 0))
       || !(item.updatedAt === undefined || item.updatedAt === null || date(item.updatedAt))) projectionError();
     if (item.credential !== undefined && item.credential !== null) {
-      ownKeys(item.credential, ['version', 'protocol', 'status', 'fingerprint', 'delivered']);
+      assertForwardCompatObject(item.credential);
       if (!integer(item.credential.version) || item.credential.version < 1
         || !text(item.credential.protocol, 64)
         || !text(item.credential.status, 64)
@@ -161,7 +194,7 @@ function projectIdentities(payload) {
         || typeof item.credential.delivered !== 'boolean') projectionError();
     }
     if (item.subscription !== undefined && item.subscription !== null) {
-      ownKeys(item.subscription, ['active', 'expiresAt']);
+      assertForwardCompatObject(item.subscription);
       if (typeof item.subscription.active !== 'boolean'
         || !(item.subscription.expiresAt === null || date(item.subscription.expiresAt))) projectionError();
     }
@@ -176,19 +209,19 @@ function projectIdentities(payload) {
 
 function projectTemplate(template) {
   if (template === null) return null;
-  const allowed = ['status', 'adapter', 'templateRevision', 'detect', 'launch', 'account', 'packageName', 'openUri', 'verifiedAt', 'verifiedClientVersion', 'notes'];
-  ownKeys(template, [...allowed, 'secret', 'password', 'token', 'credentials']);
-  if (!statusSet.has(template.status) || !adapterSet.has(template.adapter) || !integer(template.templateRevision) || template.templateRevision < 1 || !text(template.notes, 6000, true)) projectionError();
+  assertForwardCompatObject(template, { allowLegacySecretKeys: ['secret', 'password', 'token', 'credentials'] });
+  const normalizedNotes = template.notes === null || template.notes === undefined ? '' : template.notes;
+  if (!statusSet.has(template.status) || !adapterSet.has(template.adapter) || !integer(template.templateRevision) || template.templateRevision < 1 || !text(normalizedNotes, 6000, true)) projectionError();
   let detect = null;
   if (template.detect !== null && template.detect !== undefined) {
-    ownKeys(template.detect, ['kind', 'names']);
+    assertForwardCompatObject(template.detect);
     if (!['executable', 'bundle', 'package'].includes(template.detect.kind) || !Array.isArray(template.detect.names) || template.detect.names.length > 32
       || !template.detect.names.every(value => text(value, 160) && !/[\r\n]/.test(value))) projectionError();
     detect = { kind: template.detect.kind, names: [...template.detect.names] };
   }
   let launch = null;
   if (template.launch !== null && template.launch !== undefined) {
-    ownKeys(template.launch, ['kind', 'argv', 'env']);
+    assertForwardCompatObject(template.launch);
     if (template.launch.kind !== 'exec' || !Array.isArray(template.launch.argv) || template.launch.argv.length < 1 || template.launch.argv.length > 64
       || !template.launch.argv.every(value => text(value, 200) && !/[\s\r\n]/.test(value))) projectionError();
     if (!object(template.launch.env)) projectionError();
@@ -202,7 +235,7 @@ function projectTemplate(template) {
   }
   let account = null;
   if (template.account !== null && template.account !== undefined) {
-    ownKeys(template.account, ['provider', 'mode', 'rotation', 'restart']);
+    assertForwardCompatObject(template.account);
     if (!text(template.account.provider, 64) || !/^[a-z][a-z0-9._-]*$/.test(template.account.provider) || !accountModes.has(template.account.mode)
       || !rotations.has(template.account.rotation) || !restarts.has(template.account.restart)) projectionError();
     if (template.account.mode === 'none' && (template.account.rotation !== 'disabled' || template.account.restart !== 'none')) projectionError();
@@ -215,7 +248,7 @@ function projectTemplate(template) {
   if (template.status === 'verified' && (!template.verifiedAt || !template.verifiedClientVersion)) projectionError();
   return { status: template.status, adapter: template.adapter, templateRevision: template.templateRevision, detect, launch, account,
     packageName: template.packageName ?? null, openUri: template.openUri ?? null, verifiedAt: template.verifiedAt ? new Date(template.verifiedAt).toISOString() : null,
-    verifiedClientVersion: template.verifiedClientVersion ?? null, notes: template.notes };
+    verifiedClientVersion: template.verifiedClientVersion ?? null, notes: normalizedNotes };
 }
 
 function safeDownloadHref(raw) {
@@ -239,42 +272,52 @@ function projectClientRelease(raw) {
   if (raw === null) return null;
   if (!object(raw)) projectionError();
   for (const key of Object.keys(raw)) {
-    if (/secret|token|password|api.?key|cookie|credential/i.test(key) || !['minimumVersion', 'updateUrl', 'latest'].includes(key)) {
-      projectionError();
-    }
+    if (secretKeyRe.test(key)) projectionError();
   }
-  const minimumVersion = raw.minimumVersion === null || raw.minimumVersion === undefined
-    ? null
-    : (text(raw.minimumVersion, 64) ? raw.minimumVersion : projectionError());
+  const minimumVersion = readOptText(raw.minimumVersion, 64);
   const updateUrl = safeDownloadHref(raw.updateUrl);
   let latest = null;
   if (raw.latest !== null && raw.latest !== undefined) {
     if (!object(raw.latest)) projectionError();
     for (const key of Object.keys(raw.latest)) {
-      if (/secret|token|password|api.?key|cookie|credential/i.test(key)) {
-        projectionError();
-      }
+      if (secretKeyRe.test(key)) projectionError();
     }
     const item = raw.latest;
     latest = {
       href: safeDownloadHref(item.href),
-      filename: nullableText(item.filename ?? null, 256) ? (item.filename ?? null) : projectionError(),
-      version: nullableText(item.version ?? null, 64) ? (item.version ?? null) : projectionError(),
-      channel: nullableText(item.channel ?? null, 32) ? (item.channel ?? null) : projectionError(),
-      arch: nullableText(item.arch ?? null, 32) ? (item.arch ?? null) : projectionError(),
-      commit: nullableText(item.commit ?? null, 64) ? (item.commit ?? null) : projectionError(),
-      buttonLabel: nullableText(item.buttonLabel ?? null, 64) ? (item.buttonLabel ?? null) : projectionError(),
+      filename: readOptText(item.filename, 256),
+      version: readOptText(item.version, 64),
+      channel: readOptText(item.channel, 32),
+      arch: readOptText(item.arch, 32),
+      commit: readOptText(item.commit, 64),
+      buttonLabel: readOptText(item.buttonLabel, 64),
       bytes: item.bytes === null || item.bytes === undefined ? null : (integer(item.bytes) && item.bytes >= 0 ? item.bytes : projectionError()),
-      sizeLabel: nullableText(item.sizeLabel ?? null, 64) ? (item.sizeLabel ?? null) : projectionError(),
+      sizeLabel: readOptText(item.sizeLabel, 64),
       sha256: item.sha256 === null || item.sha256 === undefined ? null : (/^[0-9a-f]{64}$/i.test(item.sha256) ? item.sha256.toLowerCase() : projectionError()),
       publishedAt: item.publishedAt === null || item.publishedAt === undefined ? null : (date(item.publishedAt) ? new Date(item.publishedAt).toISOString() : projectionError()),
     };
+    if (item.archLabel !== undefined) latest.archLabel = readOptText(item.archLabel, 64);
+    if (item.channelLabel !== undefined) latest.channelLabel = readOptText(item.channelLabel, 64);
+    if (item.primary !== undefined) {
+      if (item.primary !== null && typeof item.primary !== 'boolean') projectionError();
+      latest.primary = item.primary;
+    }
+    if (item.keyId !== undefined) latest.keyId = readOptText(item.keyId, 80);
+    if (item.ed25519Sig !== undefined) latest.ed25519Sig = readOptText(item.ed25519Sig, 256);
+    if (item.runtimeAbiHash !== undefined) {
+      latest.runtimeAbiHash = item.runtimeAbiHash === null
+        ? null
+        : (typeof item.runtimeAbiHash === 'string' && /^[0-9a-f]{64}$/i.test(item.runtimeAbiHash) ? item.runtimeAbiHash.toLowerCase() : projectionError());
+    }
+    if (item.hotPatch !== undefined) {
+      latest.hotPatch = projectReleaseHotPatch(item.hotPatch);
+    }
   }
   return { minimumVersion, updateUrl, latest };
 }
 
 function projectCatalog(payload) {
-  ownKeys(payload, ['data_source', 'catalogRevision', 'generatedAt', 'checksum', 'platform', 'apps', 'clientRelease']);
+  assertForwardCompatObject(payload);
   const rawRevision = payload.catalogRevision;
   const catalogRevision = typeof rawRevision === 'string' && /^[1-9][0-9]{0,15}$/.test(rawRevision)
     ? Number(rawRevision)
@@ -283,7 +326,7 @@ function projectCatalog(payload) {
     || typeof payload.checksum !== 'string' || !/^[0-9a-f]{64}$/.test(payload.checksum) || !platformSet.has(payload.platform)
     || !Array.isArray(payload.apps) || payload.apps.length > 200) projectionError();
   const apps = payload.apps.map(item => {
-    ownKeys(item, ['appId', 'name', 'category', 'featured', 'officialUrl', 'logo', 'platforms']);
+    assertForwardCompatObject(item);
     if (!text(item.appId, 64) || !/^[a-z0-9-]+$/.test(item.appId) || !text(item.name, 160) || !categories.has(item.category) || typeof item.featured !== 'boolean'
       || !object(item.logo) || !text(item.logo.assetId, 64) || !/^[a-z0-9-]+$/.test(item.logo.assetId) || !/^[0-9a-f]{64}$/.test(item.logo.sha256) || !logoMimes.has(item.logo.mime)
       || !object(item.platforms)) projectionError();
@@ -319,7 +362,7 @@ function projectExitContext(raw) {
 
 function projectOverviewTraffic(raw, customerRole) {
   if (raw === undefined) return undefined;
-  ownKeys(raw, ['status', 'limitBytes', 'usedBytes', 'remainingBytes', 'period', 'resetAt', 'lastReportedAt']);
+  assertForwardCompatObject(raw);
   if (!['known', 'unknown'].includes(raw.status)
     || !nullableBytes(raw.limitBytes)
     || !nullableBytes(raw.usedBytes)
@@ -344,9 +387,77 @@ function projectOverviewTraffic(raw, customerRole) {
   };
 }
 
+const OVERVIEW_EXIT_TAINT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const OVERVIEW_EXIT_TAINT_PROVIDERS = new Set(['google', 'openai', 'anthropic']);
+
+function projectOverviewExitTaints(raw) {
+  if (raw === undefined) return undefined;
+  if (!object(raw)) projectionError();
+  const entries = Object.entries(raw);
+  if (entries.length > 128) projectionError();
+  const out = {};
+  for (const [k, v] of entries) {
+    if (!OVERVIEW_EXIT_TAINT_UUID_RE.test(k) || !object(v)) projectionError();
+    assertForwardCompatObject(v);
+    if (!['clean', 'watch', 'tainted'].includes(v.aiTaintStatus)) projectionError();
+    let providers = [];
+    if (v.aiTaintProviders !== undefined && v.aiTaintProviders !== null) {
+      if (!Array.isArray(v.aiTaintProviders) || v.aiTaintProviders.length > 8
+        || !v.aiTaintProviders.every(p => typeof p === 'string' && OVERVIEW_EXIT_TAINT_PROVIDERS.has(p))) {
+        projectionError();
+      }
+      providers = [...new Set(v.aiTaintProviders)];
+    }
+    if (v.aiTaintScore !== undefined && v.aiTaintScore !== null
+      && (typeof v.aiTaintScore !== 'number' || !Number.isFinite(v.aiTaintScore) || v.aiTaintScore < 0 || v.aiTaintScore > 1_000_000)) {
+      projectionError();
+    }
+    if (!optionalNullableDate(v.aiTaintCooldownUntil) || !optionalNullableDate(v.externalRiskCheckedAt)) {
+      projectionError();
+    }
+    if (v.aiTaintSource !== undefined && v.aiTaintSource !== null && !text(v.aiTaintSource, 64)) {
+      projectionError();
+    }
+    let appTosLocks;
+    if (v.appTosLocks !== undefined && v.appTosLocks !== null) {
+      if (!object(v.appTosLocks)) projectionError();
+      const lockEntries = Object.entries(v.appTosLocks);
+      if (lockEntries.length > 16) projectionError();
+      appTosLocks = {};
+      for (const [lockAppId, lockRaw] of lockEntries) {
+        if (!/^[a-z0-9][a-z0-9_-]{0,47}$/i.test(lockAppId) || !object(lockRaw)) projectionError();
+        assertForwardCompatObject(lockRaw);
+        if (!['clean', 'quarantined', 'pending_review'].includes(lockRaw.status)) projectionError();
+        if (lockRaw.actualEgressIp !== undefined && lockRaw.actualEgressIp !== null && !text(lockRaw.actualEgressIp, 64)) {
+          projectionError();
+        }
+        if (!optionalNullableDate(lockRaw.lockedUntil)) projectionError();
+        if (lockRaw.reason !== undefined && lockRaw.reason !== null && !text(lockRaw.reason, 160)) {
+          projectionError();
+        }
+        appTosLocks[lockAppId.toLowerCase()] = {
+          status: lockRaw.status,
+          actualEgressIp: lockRaw.actualEgressIp ?? null,
+          lockedUntil: lockRaw.lockedUntil ? new Date(lockRaw.lockedUntil).toISOString() : null,
+          reason: lockRaw.reason ?? null,
+        };
+      }
+    }
+    out[k.toLowerCase()] = {
+      aiTaintStatus: v.aiTaintStatus,
+      aiTaintProviders: providers,
+      aiTaintScore: v.aiTaintScore ?? null,
+      aiTaintCooldownUntil: v.aiTaintCooldownUntil ? new Date(v.aiTaintCooldownUntil).toISOString() : null,
+      aiTaintSource: v.aiTaintSource ?? null,
+      externalRiskCheckedAt: v.externalRiskCheckedAt ? new Date(v.externalRiskCheckedAt).toISOString() : null,
+      ...(appTosLocks ? { appTosLocks } : {}),
+    };
+  }
+  return out;
+}
+
 function projectOverview(payload) {
-  const allowed = ['data_source', 'generatedAt', 'customer', 'subscription', 'devices', 'egress', 'identities', 'identitiesTotal', 'identitiesTruncated', 'exitContext', 'traffic', 'activeEnvironmentMode'];
-  ownKeys(payload, allowed);
+  assertForwardCompatObject(payload);
   if (payload.data_source !== 'real' || !date(payload.generatedAt) || !object(payload.customer) || !text(payload.customer.id, 200)
     || !['personal', 'enterprise'].includes(payload.customer.type) || !['owner', 'admin', 'member'].includes(payload.customer.role)) projectionError();
   if (payload.activeEnvironmentMode !== undefined && payload.activeEnvironmentMode !== null
@@ -365,6 +476,7 @@ function projectOverview(payload) {
   if (identities.length > payload.identitiesTotal || payload.identitiesTruncated !== (payload.identitiesTotal > identities.length)) projectionError();
   const exitContext = projectExitContext(payload.exitContext);
   const traffic = projectOverviewTraffic(payload.traffic, payload.customer.role);
+  const exitTaints = projectOverviewExitTaints(payload.exitTaints);
   const output = { data_source: 'real', generatedAt: new Date(payload.generatedAt).toISOString(), customer: { id: payload.customer.id, type: payload.customer.type, role: payload.customer.role },
     subscription: { status: sub.status, primaryIpQuota: sub.primaryIpQuota, standbyIpQuota: sub.standbyIpQuota, expiresAt: sub.expiresAt },
     devices: { status: devices.status, authorized: devices.authorized, online: devices.online, limit: devices.limit },
@@ -373,12 +485,13 @@ function projectOverview(payload) {
   if (exitContext !== undefined) output.exitContext = exitContext;
   if (traffic !== undefined) output.traffic = traffic;
   if (payload.activeEnvironmentMode !== undefined) output.activeEnvironmentMode = payload.activeEnvironmentMode;
+  if (exitTaints !== undefined) output.exitTaints = exitTaints;
   return output;
 }
 function projectOverviewIdentities(list) {
   return list.map(item => {
-    ownKeys(item, ['id', 'assignedUserId', 'displayName', 'status', 'createdAt']);
-    if (!text(item.id, 200) || !text(item.assignedUserId, 200) || !text(item.displayName, 200) || !['active', 'provision_pending', 'suspended'].includes(item.status) || !date(item.createdAt)) projectionError();
+    assertForwardCompatObject(item);
+    if (!text(item.id, 200) || !text(item.assignedUserId, 200) || !text(item.displayName, 200, true) || !['active', 'provision_pending', 'suspended'].includes(item.status) || !date(item.createdAt)) projectionError();
     return { id: item.id, assignedUserId: item.assignedUserId, displayName: item.displayName, status: item.status, createdAt: new Date(item.createdAt).toISOString() };
   });
 }
@@ -394,16 +507,16 @@ export function projectClientRead(kind, payload) {
     case 'overview': return projectOverview(payload);
     case 'marketingHub': return projectMarketingHub(payload);
     case 'devices':
-      ownKeys(payload, ['devices']); if (!Array.isArray(payload.devices) || payload.devices.length > 200) projectionError();
+      assertForwardCompatObject(payload); if (!Array.isArray(payload.devices) || payload.devices.length > 200) projectionError();
       return { devices: payload.devices.map(device => {
-        ownKeys(device, ['id', 'deviceName', 'platform', 'appVersion', 'createdAt', 'lastSeenAt', 'revokedAt', 'identityId', 'proxyState']);
+        assertForwardCompatObject(device);
         if (!text(device.id, 200) || !platformSet.has(device.platform) || !text(device.appVersion, 64) || !date(device.createdAt)
           || !(device.lastSeenAt === null || date(device.lastSeenAt)) || !(device.revokedAt === null || date(device.revokedAt))) projectionError();
         return { id: device.id, platform: device.platform, appVersion: device.appVersion, status: device.revokedAt === null ? 'active' : 'revoked',
           createdAt: new Date(device.createdAt).toISOString(), lastHeartbeatAt: device.lastSeenAt ? new Date(device.lastSeenAt).toISOString() : null };
       }) };
     case 'tunnelStatus': {
-      ownKeys(payload, ['status', 'desired', 'applied', 'observed', 'observedAt', 'configRevision', 'bindingRevision', 'health', 'revoked', 'device', 'exitContext']);
+      assertForwardCompatObject(payload);
       const health = payload.health ?? 'unknown';
       const revoked = payload.revoked ?? false;
       if (!['unknown', 'stopped', 'starting', 'running', 'degraded', 'revoked'].includes(payload.status) || !['unknown', 'active', 'stopped', 'degraded'].includes(payload.desired) || !['unknown', 'active', 'stopped', 'degraded'].includes(payload.applied) || !['unknown', 'active', 'stopped', 'degraded'].includes(payload.observed) || !['known', 'unknown', 'degraded'].includes(health) || !(payload.observedAt === null || payload.observedAt === undefined || date(payload.observedAt)) || !(payload.configRevision === null || payload.configRevision === undefined || integer(payload.configRevision) || text(payload.configRevision, 128)) || !(payload.bindingRevision === null || payload.bindingRevision === undefined || text(payload.bindingRevision, 128)) || typeof revoked !== 'boolean') projectionError();
@@ -420,7 +533,7 @@ export function projectAuthSnapshot(value) {
   if (!object(value) || !['authenticated', 'signed_out'].includes(value.status) || !platformSet.has(value.platform)) projectionError();
   const output = { status: value.status, platform: value.platform, device: null };
   if (value.device !== null) {
-    ownKeys(value.device, ['id', 'platform', 'appVersion', 'status', 'createdAt']);
+    assertForwardCompatObject(value.device);
     if (!text(value.device.id, 200) || !platformSet.has(value.device.platform) || !text(value.device.appVersion, 64) || value.device.status !== 'active' || !date(value.device.createdAt)) projectionError();
     output.device = { id: value.device.id, platform: value.device.platform, appVersion: value.device.appVersion, status: value.device.status, createdAt: new Date(value.device.createdAt).toISOString() };
   }
@@ -435,7 +548,7 @@ const ticketPriorities = new Set(['normal', 'high', 'urgent']);
 const ticketAuthorRoles = new Set(['customer', 'ops', 'system']);
 
 export function projectTelemetrySyncResult(payload) {
-  ownKeys(payload, ['acceptedBuckets', 'acceptedEvents', 'acceptedLatencySamples', 'syncedAt']);
+  assertForwardCompatObject(payload);
   const acceptedLatencySamples = payload.acceptedLatencySamples === undefined ? 0 : payload.acceptedLatencySamples;
   if (!integer(payload.acceptedBuckets) || payload.acceptedBuckets < 0
     || !integer(payload.acceptedEvents) || payload.acceptedEvents < 0
@@ -452,12 +565,7 @@ export function projectTelemetrySyncResult(payload) {
 }
 
 function projectTicketRow(item) {
-  ownKeys(item, [
-    'ticketId', 'subject', 'category', 'priority', 'status',
-    'incidentId', 'deviceId', 'userReportId', 'unreadByCustomer',
-    'lastMessageAt', 'createdAt', 'updatedAt',
-    'customerConfirmedAt', 'satisfactionRating', 'satisfactionComment',
-  ]);
+  assertForwardCompatObject(item);
   if (!text(item.ticketId, 64) || !text(item.subject, 200)
     || !ticketCategories.has(item.category)
     || !(item.priority === undefined || ticketPriorities.has(item.priority))
@@ -493,7 +601,7 @@ function projectTicketRow(item) {
 }
 
 function projectTicketMessage(msg) {
-  ownKeys(msg, ['messageId', 'authorRole', 'authorName', 'body', 'createdAt']);
+  assertForwardCompatObject(msg);
   if (!text(msg.messageId, 128) || !ticketAuthorRoles.has(msg.authorRole)
     || !(msg.authorName === undefined || msg.authorName === null || text(msg.authorName, 120, true))
     || !text(msg.body, 8000, true) || !date(msg.createdAt)) {
@@ -509,7 +617,7 @@ function projectTicketMessage(msg) {
 }
 
 export function projectTicketList(payload) {
-  ownKeys(payload, ['data_source', 'tickets', 'nextCursor']);
+  assertForwardCompatObject(payload);
   if ((payload.data_source !== undefined && payload.data_source !== 'real')
     || !Array.isArray(payload.tickets) || payload.tickets.length > 100
     || !(payload.nextCursor === undefined || payload.nextCursor === null || (text(payload.nextCursor, 512) && !/[\r\n\t]/.test(payload.nextCursor)))) {
@@ -523,7 +631,7 @@ export function projectTicketList(payload) {
 }
 
 export function projectTicketDetail(payload) {
-  ownKeys(payload, ['data_source', 'ticket', 'diagnosticSnapshot', 'messages']);
+  assertForwardCompatObject(payload);
   if ((payload.data_source !== undefined && payload.data_source !== 'real')
     || !Array.isArray(payload.messages) || payload.messages.length > 500) {
     projectionError();
@@ -531,7 +639,7 @@ export function projectTicketDetail(payload) {
   let diagnosticSnapshot = null;
   if (payload.diagnosticSnapshot !== null && payload.diagnosticSnapshot !== undefined) {
     const snap = payload.diagnosticSnapshot;
-    ownKeys(snap, ['appVersion', 'platform', 'environmentMode', 'proxyState', 'recentErrorCodes', 'recentRequestIds']);
+    assertForwardCompatObject(snap);
     if (!nullableText(snap.appVersion ?? null, 64)
       || (snap.platform !== undefined && snap.platform !== null && !platformSet.has(snap.platform))
       || (snap.environmentMode !== undefined && snap.environmentMode !== null && !['safe_tunnel', 'own_network'].includes(snap.environmentMode))
@@ -558,7 +666,7 @@ export function projectTicketDetail(payload) {
 }
 
 export function projectTicketMutation(payload) {
-  ownKeys(payload, ['ticket', 'message']);
+  assertForwardCompatObject(payload);
   return {
     ticket: projectTicketRow(payload.ticket),
     message: payload.message ? projectTicketMessage(payload.message) : null,
@@ -591,7 +699,7 @@ function projectNotificationMeta(meta) {
 }
 
 function projectNotificationItem(item) {
-  ownKeys(item, ['notificationId', 'category', 'eventType', 'severity', 'title', 'body', 'meta', 'read', 'readAt', 'createdAt']);
+  assertForwardCompatObject(item);
   if (!text(item.notificationId, 64) || !notificationIdRe.test(item.notificationId)
     || !notificationCategories.has(item.category)
     || !text(item.eventType, 64)
@@ -618,7 +726,7 @@ function projectNotificationItem(item) {
 }
 
 export function projectNotificationsList(payload) {
-  ownKeys(payload, ['data_source', 'unreadCount', 'unreadTicketCount', 'items', 'nextCursor']);
+  assertForwardCompatObject(payload);
   const unreadTicketCount = payload.unreadTicketCount === undefined ? 0 : payload.unreadTicketCount;
   if ((payload.data_source !== undefined && payload.data_source !== 'real')
     || !integer(payload.unreadCount) || payload.unreadCount < 0
@@ -637,7 +745,7 @@ export function projectNotificationsList(payload) {
 }
 
 export function projectNotificationReadResult(payload) {
-  ownKeys(payload, ['ok', 'unreadCount', 'markedCount']);
+  assertForwardCompatObject(payload);
   if (payload.ok !== true || !integer(payload.unreadCount) || payload.unreadCount < 0
     || (payload.markedCount !== undefined && (!integer(payload.markedCount) || payload.markedCount < 0))) {
     projectionError();
@@ -650,14 +758,14 @@ export function projectNotificationReadResult(payload) {
 }
 
 export function projectNotificationPreferences(payload) {
-  ownKeys(payload, ['data_source', 'preferences', 'lockedCategories']);
+  assertForwardCompatObject(payload);
   if ((payload.data_source !== undefined && payload.data_source !== 'real')
     || !object(payload.preferences)
     || !Array.isArray(payload.lockedCategories) || payload.lockedCategories.length > 16) {
     projectionError();
   }
   const prefs = payload.preferences;
-  ownKeys(prefs, ['emailTicketUpdates', 'emailSubscriptionNotices', 'emailQuotaWarnings', 'emailEnterpriseNotices']);
+  assertForwardCompatObject(prefs);
   if (typeof prefs.emailTicketUpdates !== 'boolean'
     || typeof prefs.emailSubscriptionNotices !== 'boolean'
     || typeof prefs.emailQuotaWarnings !== 'boolean'
@@ -687,7 +795,6 @@ export function projectPublicSiteConfig(payload) {
   }
   if (payload.data_source !== undefined && payload.data_source !== 'real') projectionError();
   const rawSite = object(payload.site) ? payload.site : {};
-  const readOptText = (v, max = 1000) => (v === null || v === undefined ? null : (text(v, max, true) ? (v.trim() || null) : projectionError()));
   const site = {
     brand: readOptText(rawSite.brand, 120),
     announcement: readOptText(rawSite.announcement, 2000),
@@ -723,6 +830,15 @@ export function projectPublicSiteConfig(payload) {
         sha256: item.sha256 === null || item.sha256 === undefined ? null : (/^[0-9a-f]{64}$/i.test(item.sha256) ? item.sha256.toLowerCase() : projectionError()),
         publishedAt: item.publishedAt === null || item.publishedAt === undefined ? null : (date(item.publishedAt) ? new Date(item.publishedAt).toISOString() : projectionError()),
       };
+      if (item.keyId !== undefined) {
+        release.keyId = readOptText(item.keyId, 80);
+      }
+      if (item.ed25519Sig !== undefined) {
+        release.ed25519Sig = readOptText(item.ed25519Sig, 256);
+      }
+      if (item.hotPatch !== undefined) {
+        release.hotPatch = projectReleaseHotPatch(item.hotPatch);
+      }
     }
     return {
       platform: entry.platform,
@@ -742,7 +858,6 @@ export function projectPublicSiteConfig(payload) {
     },
   };
 }
-
 
 const marketingForbiddenKeyRe = /token|secret|cookie|password/i;
 const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/i;
@@ -950,7 +1065,7 @@ export function projectMarketingHub(payload) {
 }
 
 export const ALLOWED_PROXY_EXIT_CATEGORIES = Object.freeze([
-  'PROXY_DNS_ERROR', 'PROXY_ACCESS_DENIED', 'PROXY_ROUTE_ERROR',
+  'PROXY_DNS_ERROR', 'PROXY_WINTUN_ERROR', 'PROXY_ACCESS_DENIED', 'PROXY_ROUTE_ERROR',
   'PROXY_PORT_IN_USE', 'PROXY_CONFIG_INVALID', 'PROXY_SPAWN_ERROR', 'PROXY_LISTEN_TIMEOUT',
   'PROXY_FRONTEND_EXITED', 'PROXY_BACKEND_EXITED',
 ]);

@@ -1,18 +1,20 @@
 import { EventEmitter } from 'node:events';
 import crypto from 'node:crypto';
 import { spawn as defaultSpawn, execFile as defaultExecFile } from 'node:child_process';
-import {
-  existsSync as defaultExists,
-  lstatSync as defaultLstat,
-  mkdirSync as defaultMkdir,
-  readFileSync as defaultReadFile,
-  readdirSync as defaultReadDir,
-  renameSync as defaultRename,
-  unlinkSync as defaultUnlink,
-  writeFileSync as defaultWriteFile,
-} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { originalFs } from './original-fs.mjs';
+
+const {
+  existsSync: defaultExists,
+  lstatSync: defaultLstat,
+  mkdirSync: defaultMkdir,
+  readFileSync: defaultReadFile,
+  readdirSync: defaultReadDir,
+  renameSync: defaultRename,
+  unlinkSync: defaultUnlink,
+  writeFileSync: defaultWriteFile,
+} = originalFs;
 import { LOCAL_PROXY, isAllowedDingtuProxyUrl } from './runtime-contract.mjs';
 import { FORBIDDEN_DETECTED_SHELL_EXES, isForbiddenDetectedShellPath } from './app-launch-paths.mjs';
 import { MSIX_FORBIDDEN_CAGE_ENV_KEYS, getDefaultMsixJobDir, stripForbiddenMsixEnv, writeMsixLaunchJob } from './msix-launch-helper.mjs';
@@ -21,6 +23,7 @@ import {
   SAFE_LAUNCH_AUGMENTATION_ENV_KEYS,
   isClaudeDesktopForbiddenCliSwitch,
   isDingtuProxyEnvValue,
+  isGeminiDesktopForbiddenCliSwitch,
 } from './safe-environment.mjs';
 
 const allowedEnv = new Set([
@@ -217,6 +220,10 @@ function windowsStandardPaths(name, baseEnv = {}, appId = '', extraContext = {})
   const isCodexCli = appId === 'codex-cli' || (!isCodexDesktop && (lower === 'codex.cmd' || lower === 'codex'));
   const isClaudeDesktop = appId === 'claude-desktop' || (appId !== 'claude-code' && lower === 'claude-desktop.exe');
   const isClaudeCode = appId === 'claude-code' || (!isClaudeDesktop && (lower === 'claude.exe' || lower === 'claude.cmd'));
+  const isOpenCodeDesktop = appId === 'opencode-desktop' || (appId !== 'opencode' && lower === 'opencode-desktop.exe');
+  const isOpenCodeCli = appId === 'opencode' || (!isOpenCodeDesktop && (lower === 'opencode.exe' || lower === 'opencode.cmd' || lower === 'opencode'));
+  const isGeminiDesktop = appId === 'gemini-desktop' || (appId !== 'gemini-cli' && lower === 'gemini-desktop.exe');
+  const isGeminiCli = appId === 'gemini-cli' || (!isGeminiDesktop && (lower === 'gemini.cmd' || lower === 'gemini' || lower === 'gemini.exe'));
 
   if (lower === 'cursor.exe' || lower === 'cursor') {
     pushLocal('Programs', 'cursor', 'Cursor.exe');
@@ -258,7 +265,13 @@ function windowsStandardPaths(name, baseEnv = {}, appId = '', extraContext = {})
     pushProg('Codex', 'Codex.exe');
   } else if (isCodexCli) {
     collectPackageManagerCliCandidates(candidates, ['codex.cmd', 'codex.exe'], baseEnv);
-  } else if (lower === 'gemini.cmd' || lower === 'gemini' || lower === 'gemini.exe') {
+  } else if (isGeminiDesktop) {
+    pushLocal('Google', 'Gemini', 'Gemini.exe');
+    pushLocal('Programs', 'Google', 'Gemini', 'Gemini.exe');
+    pushLocal('Programs', 'Gemini', 'Gemini.exe');
+    pushProg('Google', 'Gemini', 'Gemini.exe');
+    pushProg('Gemini', 'Gemini.exe');
+  } else if (isGeminiCli) {
     collectPackageManagerCliCandidates(candidates, ['gemini.cmd', 'gemini.exe'], baseEnv);
   } else if (lower === 'grok.cmd' || lower === 'grok' || lower === 'grok.exe') {
     collectPackageManagerCliCandidates(candidates, ['grok.cmd', 'grok.exe'], baseEnv);
@@ -270,24 +283,57 @@ function windowsStandardPaths(name, baseEnv = {}, appId = '', extraContext = {})
     pushLocal('AnthropicClaude', 'Claude.exe');
     pushLocal('Programs', 'Claude', 'Claude.exe');
     pushProg('Claude', 'Claude.exe');
+  } else if (isOpenCodeDesktop) {
+    pushLocal('Programs', 'OpenCode', 'OpenCode.exe');
+    pushLocal('Programs', 'opencode', 'OpenCode.exe');
+    pushLocal('OpenCode', 'OpenCode.exe');
+    pushProg('OpenCode', 'OpenCode.exe');
+  } else if (isOpenCodeCli) {
+    const userProfile = typeof baseEnv.USERPROFILE === 'string' ? baseEnv.USERPROFILE.trim() : '';
+    if (userProfile) {
+      candidates.push(
+        path.win32.join(userProfile, '.opencode', 'bin', 'opencode.exe'),
+        path.win32.join(userProfile, '.opencode', 'bin', 'opencode.cmd'),
+      );
+    }
+    collectPackageManagerCliCandidates(candidates, ['opencode.exe', 'opencode.cmd'], baseEnv);
+    pushLocal('Programs', 'opencode', 'opencode.exe');
   }
   return dedupeStrings(candidates);
 }
 
-function posixStandardPaths(name, baseEnv = {}, extraContext = {}) {
+function posixStandardPaths(name, baseEnv = {}, extraContext = {}, appId = '') {
   const home = typeof baseEnv?.HOME === 'string' && baseEnv.HOME.trim()
     ? baseEnv.HOME.trim()
     : (baseEnv === process.env ? os.homedir() : '');
   const lower = String(name || '').toLowerCase();
   const baseName = lower.replace(/\.(?:exe|cmd|bat)$/, '');
   const candidates = [];
+  if (appId === 'gemini-desktop' || (!appId && name === 'Gemini')) {
+    candidates.push('/Applications/Gemini.app/Contents/MacOS/Gemini');
+    if (home) {
+      candidates.push(path.posix.join(home, 'Applications', 'Gemini.app', 'Contents/MacOS/Gemini'));
+    }
+    if (appId === 'gemini-desktop') {
+      return dedupeStrings(candidates);
+    }
+  }
   if (baseName === 'agy') {
     if (extraContext.antigravityDir) {
       candidates.push(path.posix.join(extraContext.antigravityDir, 'Contents', 'Resources', 'app', 'bin', 'agy'));
     }
     candidates.push('/Applications/Antigravity.app/Contents/Resources/app/bin/agy');
   }
+  if (lower === 'opencode-desktop' || name === 'OpenCode') {
+    candidates.push('/Applications/OpenCode.app/Contents/MacOS/OpenCode');
+    if (home) {
+      candidates.push(path.posix.join(home, 'Applications', 'OpenCode.app', 'Contents', 'MacOS', 'OpenCode'));
+    }
+  }
   if (home) {
+    if (baseName === 'opencode') {
+      candidates.push(path.posix.join(home, '.opencode', 'bin', 'opencode'));
+    }
     candidates.push(
       path.posix.join(home, '.local', 'bin', baseName),
       path.posix.join(home, '.npm-global', 'bin', baseName),
@@ -340,14 +386,24 @@ function filterWhereStdoutForApp(stdout, appId) {
       if (/[\\/]WindowsApps[\\/]OpenAI\.Codex/i.test(line) || /[\\/]chatgpt-desktop\.exe$/i.test(line)) {
         return false;
       }
-    } else if (appId === 'claude-desktop' || appId === 'codex-desktop') {
-      if (/[\\/](?:\.local[\\/]bin|npm|pnpm|bun|volta|\.cargo[\\/]bin|node_modules)[\\/]/i.test(line)) {
+    } else if (appId === 'claude-desktop' || appId === 'codex-desktop' || appId === 'opencode-desktop' || appId === 'gemini-desktop') {
+      if (/[\\/](?:\.local[\\/]bin|\.opencode[\\/]bin|npm|pnpm|bun|volta|\.cargo[\\/]bin|node_modules)[\\/]/i.test(line)) {
         return false;
       }
       if (/\.(?:cmd|bat|ps1)$/i.test(line)) {
         return false;
       }
       if (/[\\/]WindowsApps[\\/]/i.test(line)) {
+        return false;
+      }
+    } else if (appId === 'gemini-cli') {
+      if (/[\\/]Google[\\/]Gemini[\\/]/i.test(line)
+        || /[\\/](?:GeminiAppLauncher|GeminiConnector|gemini-desktop)\.exe$/i.test(line)
+        || /[\\/]Programs[\\/](?:Google[\\/])?Gemini[\\/]Gemini\.exe$/i.test(line)) {
+        return false;
+      }
+    } else if (appId === 'opencode') {
+      if (/[\\/]Programs[\\/]OpenCode[\\/]OpenCode\.exe$/i.test(line) || /[\\/]opencode-desktop\.exe$/i.test(line)) {
         return false;
       }
     }
@@ -396,6 +452,52 @@ export function resolveNativeCodexCliFromWrapper(candidatePath, existsFn = defau
   for (const nativeExe of nativeCandidates) {
     try {
       if (existsFn(nativeExe)) return nativeExe;
+    } catch {}
+  }
+  return candidatePath;
+}
+
+function parseGeminiSquirrelAppVersion(dirName) {
+  const m = /^app-(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:\.(\d+))?$/i.exec(String(dirName || '').trim());
+  if (!m) return null;
+  return [m[1], m[2], m[3], m[4]]
+    .filter(part => part !== undefined)
+    .map(part => Number.parseInt(part, 10) || 0);
+}
+
+/**
+ * Resolves a Windows Squirrel stub (`...\Google\Gemini\Gemini.exe`) to the newest sibling
+ * `app-<semver>\Gemini.exe` real Electron/Chromium binary so `--user-data-dir` is honoured.
+ */
+export function resolveGeminiDesktopSquirrelExe(candidatePath, existsFn = defaultExists, readDirFn = defaultReadDir) {
+  if (typeof candidatePath !== 'string' || !candidatePath.trim()) return candidatePath;
+  const trimmed = candidatePath.trim();
+  const base = path.win32.basename(trimmed).toLowerCase();
+  if (base !== 'gemini.exe') return candidatePath;
+  const parentDir = path.win32.dirname(trimmed);
+  if (/^app-\d+/i.test(path.win32.basename(parentDir))) return candidatePath;
+  if (typeof existsFn !== 'function' || typeof readDirFn !== 'function') return candidatePath;
+  let entries;
+  try {
+    entries = readDirFn(parentDir, { withFileTypes: true });
+  } catch {
+    return candidatePath;
+  }
+  if (!Array.isArray(entries)) return candidatePath;
+  const appDirs = [];
+  for (const entry of entries) {
+    const name = typeof entry === 'string' ? entry : (typeof entry?.name === 'string' ? entry.name : '');
+    if (!name) continue;
+    if (entry && typeof entry === 'object' && typeof entry.isDirectory === 'function' && !entry.isDirectory()) continue;
+    const versionParts = parseGeminiSquirrelAppVersion(name);
+    if (!versionParts) continue;
+    appDirs.push({ name, versionParts });
+  }
+  appDirs.sort((a, b) => compareAppxVersionsDesc(a.versionParts, b.versionParts) || b.name.localeCompare(a.name));
+  for (const item of appDirs) {
+    const resolvedExe = path.win32.join(parentDir, item.name, 'Gemini.exe');
+    try {
+      if (existsFn(resolvedExe)) return resolvedExe;
     } catch {}
   }
   return candidatePath;
@@ -609,6 +711,18 @@ const REGISTRY_SEARCH_SPECS = Object.freeze({
     appPathExes: ['Codex.exe'],
     protocols: ['codex'],
   }),
+  'opencode-desktop': Object.freeze({
+    keywords: ['OpenCode'],
+    exeNames: ['OpenCode.exe'],
+    appPathExes: ['OpenCode.exe', 'opencode-desktop.exe'],
+    protocols: ['opencode'],
+  }),
+  'gemini-desktop': Object.freeze({
+    keywords: ['Gemini'],
+    exeNames: ['Gemini.exe'],
+    appPathExes: ['Gemini.exe', 'gemini-desktop.exe'],
+    protocols: ['gemini'],
+  }),
 });
 
 const MSIX_PACKAGE_SPECS = Object.freeze({
@@ -803,8 +917,10 @@ export function createAppLauncher({
   }
 
   function maybeUpgradeCodexBinary(appId, candidatePath, isManual = false) {
-    if (platform !== 'win32' || isManual || appId !== 'codex-cli') return candidatePath;
-    return resolveNativeCodexCliFromWrapper(candidatePath, exists, arch);
+    if (platform !== 'win32' || isManual) return candidatePath;
+    if (appId === 'codex-cli') return resolveNativeCodexCliFromWrapper(candidatePath, exists, arch);
+    if (appId === 'gemini-desktop') return resolveGeminiDesktopSquirrelExe(candidatePath, exists, readDir);
+    return candidatePath;
   }
 
   function getAntigravityInstallDir() {
@@ -1303,7 +1419,7 @@ export function createAppLauncher({
           }
         }
       } else {
-        for (const candidatePath of posixStandardPaths(name, env, extraCtx)) {
+        for (const candidatePath of posixStandardPaths(name, env, extraCtx, app.id)) {
           if (exists(candidatePath)) {
             detectedPaths.set(app.id, candidatePath);
             detectedMeta.delete(app.id);
@@ -1431,7 +1547,7 @@ export function createAppLauncher({
       return rawCommand;
     }
     for (const candidateName of namesToProbe) {
-      for (const fullPath of posixStandardPaths(candidateName, env, extraCtx)) {
+      for (const fullPath of posixStandardPaths(candidateName, env, extraCtx, appId)) {
         if (exists(fullPath)) return fullPath;
       }
     }
@@ -1781,12 +1897,15 @@ export function createAppLauncher({
         throwFail('SAFE_ENV_AUGMENTATION_INVALID', '安全沙箱附加参数无效。');
       }
     }
-    const extraArgs = app.id === 'claude-desktop'
-      ? rawExtraArgs.filter(arg => !isClaudeDesktopForbiddenCliSwitch(arg))
+    const isForbiddenSwitchForApp = app.id === 'claude-desktop'
+      ? isClaudeDesktopForbiddenCliSwitch
+      : (app.id === 'gemini-desktop' ? isGeminiDesktopForbiddenCliSwitch : null);
+    const extraArgs = isForbiddenSwitchForApp
+      ? rawExtraArgs.filter(arg => !isForbiddenSwitchForApp(arg))
       : rawExtraArgs;
     const extraHasProxyServer = extraArgs.some(arg => arg.startsWith('--proxy-server='));
     const extraHasProxyBypass = extraArgs.some(arg => arg.startsWith('--proxy-bypass-list='));
-    const baseArgs = mode === 'own_network'
+    const baseArgs = (mode === 'own_network'
       ? argv.slice(1).filter(arg => !arg.startsWith('--proxy-server=') && !arg.startsWith('--proxy-bypass-list='))
       : argv.slice(1)
         .filter(arg => {
@@ -1794,7 +1913,8 @@ export function createAppLauncher({
           if (extraHasProxyBypass && arg.startsWith('--proxy-bypass-list=')) return false;
           return true;
         })
-        .map(arg => (arg.startsWith('--proxy-server=') ? `--proxy-server=${effectiveHttpProxyUrl}` : arg));
+        .map(arg => (arg.startsWith('--proxy-server=') ? `--proxy-server=${effectiveHttpProxyUrl}` : arg))
+    ).filter(arg => (app.id === 'gemini-desktop' ? !isGeminiDesktopForbiddenCliSwitch(arg) : true));
 
     const mergedEnv = mode === 'own_network'
       ? resolveEnvironment({}, env, { platform })
@@ -2181,7 +2301,7 @@ export function createAppLauncher({
         || detectedPaths.get(app.id)
         || cachedEntry?.path
         || resolveExecutableCommand(argv[0], template.detect?.names, app.id);
-      return rawExecutable || argv[0];
+      return maybeUpgradeCodexBinary(app.id, rawExecutable, cachedEntry?.source === 'manual') || argv[0];
     } catch {
       return null;
     }

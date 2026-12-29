@@ -66,6 +66,7 @@ export function buildAntigravityCredentialJson({
   expiry = null,
   email = null,
   omitIdToken = false,
+  enforceWinCap = true,
 } = {}) {
   const cleanRefresh = typeof refreshToken === 'string' ? refreshToken.trim() : '';
   if (!cleanRefresh) {
@@ -89,13 +90,13 @@ export function buildAntigravityCredentialJson({
     payload.id_token = idToken.trim();
   }
   let serialized = JSON.stringify(payload);
-  if (Buffer.byteLength(serialized, 'utf8') > MAX_WINDOWS_CREDENTIAL_BYTES && payload.id_token) {
+  if (enforceWinCap && Buffer.byteLength(serialized, 'utf8') > MAX_WINDOWS_CREDENTIAL_BYTES && payload.id_token) {
     // Drop optional heavy id_token JWT first (preserving ~35B id_token_email) to stay well under
     // Windows CredWriteW 2560-byte cap.
     delete payload.id_token;
     serialized = JSON.stringify(payload);
   }
-  if (Buffer.byteLength(serialized, 'utf8') > MAX_WINDOWS_CREDENTIAL_BYTES && payload.id_token_email) {
+  if (enforceWinCap && Buffer.byteLength(serialized, 'utf8') > MAX_WINDOWS_CREDENTIAL_BYTES && payload.id_token_email) {
     delete payload.id_token_email;
     serialized = JSON.stringify(payload);
   }
@@ -838,10 +839,33 @@ export async function writeAntigravityCredential({
   now = Date.now,
   retryDelayMs = 200,
 } = {}) {
-  let payloadJson = buildAntigravityCredentialJson({ accessToken, refreshToken, idToken, expiry, email });
-  const byteLength = Buffer.byteLength(payloadJson, 'utf8');
-  if (byteLength > MAX_WINDOWS_CREDENTIAL_BYTES) {
-    throw fail('ANTIGRAVITY_CREDENTIAL_TOO_LARGE', `Antigravity 凭据体积 (${byteLength} 字节) 超出 Windows 凭据管理器上限 (2560 字节)。`);
+  const enforceWindowsLimit = isWindowsPlatform(platform) && !skipWindowsCredential;
+  let payloadJson = buildAntigravityCredentialJson({
+    accessToken,
+    refreshToken,
+    idToken,
+    expiry,
+    email,
+    enforceWinCap: false,
+  });
+  if (enforceWindowsLimit) {
+    // §69.4: Only enforce Windows CredMan 2560B cap on win32; proactively compact (omitIdToken: true)
+    // before validating against the 2560B ceiling so oversized JWT id_tokens never fail needlessly.
+    if (Buffer.byteLength(payloadJson, 'utf8') > MAX_WINDOWS_CREDENTIAL_BYTES) {
+      payloadJson = buildAntigravityCredentialJson({
+        accessToken,
+        refreshToken,
+        idToken,
+        expiry,
+        email,
+        omitIdToken: true,
+        enforceWinCap: true,
+      });
+    }
+    const byteLength = Buffer.byteLength(payloadJson, 'utf8');
+    if (byteLength > MAX_WINDOWS_CREDENTIAL_BYTES) {
+      throw fail('ANTIGRAVITY_CREDENTIAL_TOO_LARGE', `Antigravity 凭据体积 (${byteLength} 字节) 超出 Windows 凭据管理器上限 (2560 字节)。`);
+    }
   }
 
   const isCapacityErr = err => err?.code === 'ANTIGRAVITY_WINDOWS_CREDENTIAL_STORE_CAPACITY'
@@ -853,7 +877,7 @@ export async function writeAntigravityCredential({
     || err?.nativeCode === 1783;
 
   const writtenTargets = [];
-  if (isWindowsPlatform(platform) && !skipWindowsCredential) {
+  if (enforceWindowsLimit) {
     const boundedRetryDelayMs = Math.max(0, Math.min(2000, Number(retryDelayMs) || 0));
     const attemptWindowsWriteOnce = async candidateJson => {
       const res = await execWindowsCred({

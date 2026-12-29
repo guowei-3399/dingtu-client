@@ -11,7 +11,10 @@ const APP_DISPLAY_NAMES = Object.freeze({
   kiro: 'Kiro',
   copilot: 'Copilot',
   'grok-cli': 'Grok CLI',
+  'gemini-desktop': 'Gemini',
   'gemini-cli': 'Gemini CLI',
+  'opencode-desktop': 'OpenCode Desktop',
+  opencode: 'OpenCode CLI',
 });
 
 function cleanText(value, maxLen = 80) {

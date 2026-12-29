@@ -357,9 +357,10 @@
     'codex-cli': 'Codex',
     chatgpt: 'ChatGPT',
     antigravity: 'Antigravity',
+    'gemini-desktop': 'Gemini',
     'gemini-cli': 'Gemini CLI',
-    'gemini-web': 'Gemini',
-    gemini: 'Gemini',
+    'gemini-web': 'Gemini Web',
+    gemini: 'Gemini Web',
     grok: 'Grok',
     'grok-cli': 'Grok CLI',
     cursor: 'Cursor',
@@ -369,6 +370,8 @@
     manus: 'Manus',
     metamuse: 'Meta Muse',
     'muse-desktop': 'Meta Muse',
+    'opencode-desktop': 'OpenCode Desktop',
+    opencode: 'OpenCode CLI',
   });
   let appLabelDirectory = new Map();
 

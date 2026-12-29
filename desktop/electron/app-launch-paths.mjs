@@ -1,14 +1,16 @@
 import crypto from 'node:crypto';
-import {
-  existsSync as defaultExists,
-  mkdirSync as defaultMkdir,
-  readFileSync as defaultReadFile,
-  renameSync as defaultRename,
-  statSync as defaultStat,
-  unlinkSync as defaultUnlink,
-  writeFileSync as defaultWriteFile,
-} from 'node:fs';
 import path from 'node:path';
+import { originalFs } from './original-fs.mjs';
+
+const {
+  existsSync: defaultExists,
+  mkdirSync: defaultMkdir,
+  readFileSync: defaultReadFile,
+  renameSync: defaultRename,
+  statSync: defaultStat,
+  unlinkSync: defaultUnlink,
+  writeFileSync: defaultWriteFile,
+} = originalFs;
 
 export const MANAGED_LOCAL_LAUNCH_APP_IDS = Object.freeze([
   'antigravity',
@@ -20,9 +22,12 @@ export const MANAGED_LOCAL_LAUNCH_APP_IDS = Object.freeze([
   'copilot',
   'claude-code',
   'codex-cli',
+  'gemini-desktop',
   'gemini-cli',
   'grok-cli',
   'antigravity-cli',
+  'opencode',
+  'opencode-desktop',
 ]);
 
 const managedAppIdSet = new Set(MANAGED_LOCAL_LAUNCH_APP_IDS);

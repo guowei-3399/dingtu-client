@@ -206,6 +206,38 @@
           ||(payload.customer.role==='member'&&(tr.status!=='unknown'||tr.limitBytes!==null||tr.usedBytes!==null||tr.remainingBytes!==null)))throw fail(200,'INVALID_RESPONSE');
         output.traffic={status:tr.status,limitBytes:tr.limitBytes,usedBytes:tr.usedBytes,remainingBytes:tr.remainingBytes,period:tr.period,resetAt:tr.resetAt===null?null:new Date(tr.resetAt).toISOString(),lastReportedAt:tr.lastReportedAt===null?null:new Date(tr.lastReportedAt).toISOString()};
       }
+      if(payload.exitTaints!==undefined){
+        const rawTaints=payload.exitTaints;
+        if(!rawTaints||typeof rawTaints!=='object'||Array.isArray(rawTaints))throw fail(200,'INVALID_RESPONSE');
+        const entries=Object.entries(rawTaints);
+        if(entries.length>128)throw fail(200,'INVALID_RESPONSE');
+        const uuidRe=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+        const secretKeyRe=/secret|token|password|api.?key|cookie|credential|private.?key|vless/i;
+        const provSet=new Set(['google','openai','anthropic']);
+        const outTaints={};
+        for(const [k,v] of entries){
+          if(!uuidRe.test(k)||!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).some(key=>secretKeyRe.test(key)))throw fail(200,'INVALID_RESPONSE');
+          if(!['clean','watch','tainted'].includes(v.aiTaintStatus))throw fail(200,'INVALID_RESPONSE');
+          let providers=[];
+          if(v.aiTaintProviders!==undefined&&v.aiTaintProviders!==null){
+            if(!Array.isArray(v.aiTaintProviders)||v.aiTaintProviders.length>8||!v.aiTaintProviders.every(p=>typeof p==='string'&&provSet.has(p)))throw fail(200,'INVALID_RESPONSE');
+            providers=[...new Set(v.aiTaintProviders)];
+          }
+          if(v.aiTaintScore!==undefined&&v.aiTaintScore!==null&&(typeof v.aiTaintScore!=='number'||!Number.isFinite(v.aiTaintScore)||v.aiTaintScore<0||v.aiTaintScore>1_000_000))throw fail(200,'INVALID_RESPONSE');
+          if(v.aiTaintCooldownUntil!==undefined&&v.aiTaintCooldownUntil!==null&&!date(v.aiTaintCooldownUntil))throw fail(200,'INVALID_RESPONSE');
+          if(v.externalRiskCheckedAt!==undefined&&v.externalRiskCheckedAt!==null&&!date(v.externalRiskCheckedAt))throw fail(200,'INVALID_RESPONSE');
+          if(v.aiTaintSource!==undefined&&v.aiTaintSource!==null&&(typeof v.aiTaintSource!=='string'||v.aiTaintSource.length===0||v.aiTaintSource.length>64))throw fail(200,'INVALID_RESPONSE');
+          outTaints[k.toLowerCase()]={
+            aiTaintStatus:v.aiTaintStatus,
+            aiTaintProviders:providers,
+            aiTaintScore:v.aiTaintScore??null,
+            aiTaintCooldownUntil:v.aiTaintCooldownUntil?new Date(v.aiTaintCooldownUntil).toISOString():null,
+            aiTaintSource:v.aiTaintSource??null,
+            externalRiskCheckedAt:v.externalRiskCheckedAt?new Date(v.externalRiskCheckedAt).toISOString():null,
+          };
+        }
+        output.exitTaints=outTaints;
+      }
       return output;
     }
     async function overview(){if(!clientApiReady)throw fail(0,'NOT_INTEGRATED');return overviewPayload(await api(REAL_PATHS.assistantOverview));}

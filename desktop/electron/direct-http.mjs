@@ -1,6 +1,31 @@
 import http from 'node:http';
 import https from 'node:https';
 
+function createUnrefKeepAliveAgent(protocol) {
+  const AgentCtor = protocol === 'https:' ? https.Agent : http.Agent;
+  const agent = new AgentCtor({
+    keepAlive: true,
+    keepAliveMsecs: 15_000,
+    maxSockets: 16,
+    maxFreeSockets: 4,
+  });
+  agent.on('free', socket => {
+    try { socket?.unref?.(); } catch {}
+  });
+  return agent;
+}
+
+let sharedHttpKeepAliveAgent = null;
+let sharedHttpsKeepAliveAgent = null;
+function getKeepAliveAgent(protocol) {
+  if (protocol === 'https:') {
+    if (!sharedHttpsKeepAliveAgent) sharedHttpsKeepAliveAgent = createUnrefKeepAliveAgent('https:');
+    return sharedHttpsKeepAliveAgent;
+  }
+  if (!sharedHttpKeepAliveAgent) sharedHttpKeepAliveAgent = createUnrefKeepAliveAgent('http:');
+  return sharedHttpKeepAliveAgent;
+}
+
 /**
  * Direct HTTP/HTTPS fetch built strictly on node:http / node:https.
  * Completely bypasses inherited HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / NODE_USE_ENV_PROXY
@@ -60,10 +85,17 @@ export function directFetch(rawUrl, init = {}) {
   if (signal?.aborted) {
     return Promise.reject(Object.assign(new Error('The operation was aborted'), { name: 'AbortError' }));
   }
+  const idleTimeoutMs = Number.isFinite(Number(safeInit.idleTimeoutMs)) && Number(safeInit.idleTimeoutMs) > 0
+    ? Math.floor(Number(safeInit.idleTimeoutMs))
+    : 0;
+  const resolvedAgent = safeInit.agent !== undefined
+    ? safeInit.agent
+    : (safeInit.keepAlive === true ? getKeepAliveAgent(parsed.protocol) : false);
 
   return new Promise((resolve, reject) => {
     let settled = false;
     let req = null;
+    let activeStreamError = null;
     const cleanupAbort = () => {
       try {
         if (signal && typeof signal.removeEventListener === 'function') {
@@ -72,21 +104,27 @@ export function directFetch(rawUrl, init = {}) {
       } catch {}
     };
     const failOnce = err => {
-      if (settled) return;
+      if (settled) {
+        if (typeof activeStreamError === 'function') {
+          try { activeStreamError(err); } catch {}
+        }
+        return;
+      }
       settled = true;
       cleanupAbort();
       reject(err);
     };
     const onAbort = () => {
-      try { req?.destroy?.(Object.assign(new Error('The operation was aborted'), { name: 'AbortError' })); } catch {}
-      failOnce(Object.assign(new Error('The operation was aborted'), { name: 'AbortError' }));
+      const abortErr = Object.assign(new Error('The operation was aborted'), { name: 'AbortError' });
+      try { req?.destroy?.(abortErr); } catch {}
+      failOnce(abortErr);
     };
 
     try {
       req = transport.request(parsed, {
         method,
         headers: reqHeaders,
-        agent: false,
+        agent: resolvedAgent,
       }, res => {
         try {
           if (settled || !res) {
@@ -116,10 +154,41 @@ export function directFetch(rawUrl, init = {}) {
           }
 
           let streamClosed = false;
+          let idleTimer = null;
+          const clearIdleTimer = () => {
+            if (idleTimer !== null) {
+              clearTimeout(idleTimer);
+              idleTimer = null;
+            }
+          };
           const bodyStream = new ReadableStream({
             start(controller) {
+              const failStream = err => {
+                if (streamClosed) return;
+                streamClosed = true;
+                clearIdleTimer();
+                cleanupAbort();
+                activeStreamError = null;
+                try { controller.error(err); } catch {}
+              };
+              activeStreamError = failStream;
+              const armIdleTimer = () => {
+                if (!idleTimeoutMs || streamClosed) return;
+                clearIdleTimer();
+                idleTimer = setTimeout(() => {
+                  const timeoutErr = Object.assign(new Error('Response idle timeout'), {
+                    name: 'TimeoutError',
+                    code: 'ETIMEDOUT',
+                  });
+                  try { res.destroy(timeoutErr); } catch {}
+                  try { req?.destroy?.(timeoutErr); } catch {}
+                  failStream(timeoutErr);
+                }, idleTimeoutMs);
+                idleTimer?.unref?.();
+              };
               const onData = chunk => {
                 if (streamClosed) return;
+                armIdleTimer();
                 try {
                   const bytes = chunk instanceof Uint8Array
                     ? chunk
@@ -127,35 +196,43 @@ export function directFetch(rawUrl, init = {}) {
                   controller.enqueue(bytes);
                 } catch {
                   streamClosed = true;
+                  clearIdleTimer();
+                  activeStreamError = null;
                   try { res.destroy(); } catch {}
                 }
               };
               const onEnd = () => {
                 if (streamClosed) return;
                 streamClosed = true;
+                clearIdleTimer();
                 cleanupAbort();
+                activeStreamError = null;
                 try { controller.close(); } catch {}
               };
               const onError = err => {
-                if (streamClosed) return;
-                streamClosed = true;
-                cleanupAbort();
-                try { controller.error(err); } catch {}
+                failStream(err);
               };
               const onAborted = () => {
+                failStream(Object.assign(new Error('Response aborted'), { name: 'AbortError', code: 'ECONNRESET' }));
+              };
+              const onClose = () => {
                 if (streamClosed) return;
-                streamClosed = true;
-                cleanupAbort();
-                try { controller.error(Object.assign(new Error('Response aborted'), { name: 'AbortError' })); } catch {}
+                if (!res.complete) {
+                  failStream(Object.assign(new Error('Premature close'), { code: 'ERR_STREAM_PREMATURE_CLOSE' }));
+                }
               };
               res.on('data', onData);
               res.once('end', onEnd);
-              res.once('error', onError);
+              res.on('error', onError);
               res.once('aborted', onAborted);
+              res.once('close', onClose);
+              armIdleTimer();
             },
             cancel() {
               streamClosed = true;
+              clearIdleTimer();
               cleanupAbort();
+              activeStreamError = null;
               try { res.destroy(); } catch {}
               try { req?.destroy?.(); } catch {}
             },
@@ -202,12 +279,24 @@ export function directFetch(rawUrl, init = {}) {
       if (signal && typeof signal.addEventListener === 'function') {
         signal.addEventListener('abort', onAbort, { once: true });
       }
+      if (idleTimeoutMs > 0) {
+        req.setTimeout(idleTimeoutMs, () => {
+          const timeoutErr = Object.assign(new Error('Request idle timeout'), {
+            name: 'TimeoutError',
+            code: 'ETIMEDOUT',
+          });
+          try { req?.destroy?.(timeoutErr); } catch {}
+          failOnce(timeoutErr);
+        });
+      }
 
-      req.once('error', failOnce);
-      if (bodyBuffer && bodyBuffer.byteLength > 0) {
+      req.on('error', failOnce);
+      if (bodyBuffer && bodyBuffer.byteLength > 0 && !req.destroyed && req.writable) {
         req.write(bodyBuffer);
       }
-      req.end();
+      if (!req.destroyed && !req.writableEnded) {
+        req.end();
+      }
     } catch (err) {
       failOnce(err);
     }

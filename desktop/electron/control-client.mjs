@@ -330,6 +330,8 @@ export function observeServerDateHeader(dateHeader, {
   return sampleOffsetMs;
 }
 
+import { encodeBindingReport, parseBindingReview } from './exit-binding-sync.mjs';
+
 export function createControlClient({ baseUrl, fetch: fetchImpl = directFetch, tokenProvider, refreshTokenProvider, production = true, timeoutMs = 15000, onResponse, now = Date.now, onClockSkew } = {}) {
   const base = resolveControlBase(baseUrl, { production });
   if (!base) fail('CONFIGURATION_INVALID', '生产控制面必须配置 HTTPS 地址。');
@@ -347,7 +349,7 @@ export function createControlClient({ baseUrl, fetch: fetchImpl = directFetch, t
     return /^[a-f0-9]{64}$/.test(clean) ? clean : null;
   };
 
-  async function request(path, { method = 'GET', body, authenticated = true, expectedStatus, timeoutMs: requestTimeoutMs, returnMeta = false } = {}) {
+  async function request(path, { method = 'GET', body, authenticated = true, expectedStatus, timeoutMs: requestTimeoutMs, returnMeta = false, bindingReport } = {}) {
     if (!allowedPath(path)) fail('PATH_NOT_ALLOWED', '客户端路径不在合同内。');
     const effectiveTimeoutMs = requestTimeoutMs === undefined ? timeoutMs : requestTimeoutMs;
     if (!Number.isSafeInteger(effectiveTimeoutMs) || effectiveTimeoutMs < 1 || effectiveTimeoutMs > 60000) fail('VALIDATION_ERROR', '控制面请求超时无效。');
@@ -359,6 +361,9 @@ export function createControlClient({ baseUrl, fetch: fetchImpl = directFetch, t
       if (typeof token !== 'string' || token.length < 16 || token.length > 4096 || /[\s\x00-\x1f\x7f]/.test(token)) fail('AUTH_REQUIRED', '设备会话尚未就绪。');
       headers.Authorization = `Bearer ${token}`;
     }
+    const report = path === CLIENT_PATHS.tunnelHeartbeat && method === 'POST' && bindingReport
+      ? encodeBindingReport(bindingReport) : null;
+    if (report) headers['X-Noya-Binding-Report'] = report;
     const controller = new AbortController();
     const init = { method, headers, credentials: 'omit', cache: 'no-store', redirect: 'error', signal: controller.signal };
     if (body !== undefined) { headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(body); }
@@ -393,15 +398,36 @@ export function createControlClient({ baseUrl, fetch: fetchImpl = directFetch, t
       let payload = null;
       try {
         payload = response.status === 204 ? null : await response.json();
-      } catch {
-        if (response.status === 502 || response.status === 503 || response.status === 504) {
-          fail('SERVICE_UNAVAILABLE', '服务暂时不可用，请稍后重试。', { status: response.status });
+      } catch (parseErr) {
+        const status = Number(response.status) || 0;
+        const errCode = typeof parseErr?.code === 'string' ? parseErr.code : '';
+        const errName = typeof parseErr?.name === 'string' ? parseErr.name : '';
+        const isStreamOrNetErr = errName === 'AbortError'
+          || errName === 'TimeoutError'
+          || errCode === 'ERR_STREAM_PREMATURE_CLOSE'
+          || errCode === 'ECONNRESET'
+          || errCode === 'EPIPE'
+          || errCode === 'ETIMEDOUT'
+          || errCode === 'ECONNABORTED';
+        if (isStreamOrNetErr) {
+          fail('NETWORK_ERROR', '控制面响应在传输途中中断，请稍后重试。', { status });
         }
-        fail('INVALID_RESPONSE', '服务返回格式无效。', { status: response.status });
+        if (status === 429) {
+          fail('RATE_LIMITED', '请求过于频繁，请稍后重试。', { status });
+        }
+        if (status === 502 || status === 503 || status === 504 || (status >= 520 && status <= 526)) {
+          fail('SERVICE_UNAVAILABLE', '服务暂时不可用，请稍后重试。', { status });
+        }
+        fail('INVALID_RESPONSE', '服务返回格式无效。', { status });
       }
       if (!response.ok) { const problem = readProblem(payload, response.status, response.headers?.get?.('X-Request-Id')); fail(problem.code, problem.message, { status: response.status, requestId: problem.requestId, details: problem.details }); }
       if (expectedStatus !== undefined && response.status !== expectedStatus) fail('INVALID_RESPONSE', '服务响应状态无效。', { status: response.status });
       const projected = payload === null ? null : safeResponse(payload, response.status);
+      if (report && response.status === 204) {
+        let bindingReview = null;
+        try { bindingReview = parseBindingReview(response.headers?.get?.('X-Noya-Binding-Review')); } catch {}
+        return { data: { bindingReportSent: true, bindingReview }, exitPoolDigest };
+      }
       return returnMeta ? { data: projected, exitPoolDigest } : projected;
     };
     try { return await Promise.race([operation(), deadline]); }
@@ -532,7 +558,7 @@ export function createControlClient({ baseUrl, fetch: fetchImpl = directFetch, t
     },
     async getTunnelConfig() { return request(CLIENT_PATHS.tunnelConfig); },
     getLastExitPoolDigest() { return lastExitPoolDigest; },
-    async heartbeat({ deviceId, clientVersion, configRevision = null, localProxyState = 'unknown', errorCode = null, environmentMode, pinnedExitAllocationIds = undefined, timeoutMs: requestTimeoutMs } = {}) {
+    async heartbeat({ deviceId, clientVersion, configRevision = null, localProxyState = 'unknown', errorCode = null, environmentMode, pinnedExitAllocationIds = undefined, bindingReport, timeoutMs: requestTimeoutMs } = {}) {
       id(deviceId, '设备编号');
       if (typeof clientVersion !== 'string' || !/^[0-9A-Za-z.+_-]{1,64}$/.test(clientVersion)) fail('VALIDATION_ERROR', '客户端版本无效。');
       if (!validConfigRevision(configRevision)) fail('VALIDATION_ERROR', '配置版本无效。');
@@ -560,7 +586,7 @@ export function createControlClient({ baseUrl, fetch: fetchImpl = directFetch, t
         }
         if (normalizedPinned.length > 0) cleanPinnedIds = normalizedPinned;
       }
-      const res = await request(CLIENT_PATHS.tunnelHeartbeat, { method: 'POST', timeoutMs: requestTimeoutMs, returnMeta: true, body: {
+      const res = await request(CLIENT_PATHS.tunnelHeartbeat, { method: 'POST', timeoutMs: requestTimeoutMs, returnMeta: true, bindingReport, body: {
         deviceId, clientVersion: clientVersion.trim(), configRevision,
         localProxy: { host: LOCAL_PROXY.host, port: LOCAL_PROXY.port, state: localProxyState },
         errorCode: errorCode ?? null,
